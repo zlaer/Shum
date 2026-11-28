@@ -34,13 +34,13 @@ define Build/Compile
 endef
 
 define Package/shum/install
-	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/config $(1)/etc/init.d $(1)/etc/hotplug.d/iface $(1)/usr/share/shum
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/config $(1)/etc/init.d $(1)/etc/hotplug.d/firewall $(1)/usr/share/shum
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/shumd $(1)/usr/bin/shumd
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/shumctl $(1)/usr/bin/shumctl
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dist/$(RUST_ARCH)/nfqws2 $(1)/usr/bin/nfqws2
 	$(INSTALL_CONF) ./files/shum.config $(1)/etc/config/shum
 	$(INSTALL_BIN) ./files/shum.init $(1)/etc/init.d/shum
-	$(INSTALL_BIN) ./files/90-shum $(1)/etc/hotplug.d/iface/90-shum
+	$(INSTALL_BIN) ./files/90-shum $(1)/etc/hotplug.d/firewall/90-shum
 	$(CP) $(PKG_BUILD_DIR)/dist/$(RUST_ARCH)/lua $(1)/usr/share/shum/
 	$(CP) $(PKG_BUILD_DIR)/dist/$(RUST_ARCH)/bin $(1)/usr/share/shum/
 endef

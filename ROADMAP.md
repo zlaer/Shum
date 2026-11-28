@@ -17,15 +17,15 @@ This file is the working checklist for continuing the project in this repository
 
 ## Work in progress
 
-- [ ] `shumd` and `shumctl` crate: config validation, generated nftables rules, status/doctor/list/log CLI, and proxy/`nfqws2` startup have an initial implementation; lifecycle behavior and target builds still need verification and refinement.
+- [ ] `shumd` and `shumctl` crate: config validation, generated nftables rules, status/doctor/list/log CLI, and proxy/`nfqws2` supervision have an initial implementation; lifecycle behavior and target builds still need verification and refinement.
 - [ ] OpenWrt package: UCI defaults, procd init script, and hotplug reload hook have been added; SDK build and install behavior remain to be confirmed.
-- [ ] Packaging: deterministic `.ipk` and ADB container packers plus build scripts have been added; real OpenWrt package compatibility, cross-build output, and checksums remain to be confirmed.
+- [ ] Packaging: deterministic `.ipk` packaging and build scripts have been added. `.apk` output now delegates to the official `apk mkpkg` command and is optional; package compatibility, cross-build output, and checksums remain to be confirmed.
 - [ ] LuCI: menu, ACL, rpcd backend, and four ES6 views have been added; RPC and browser behavior remain to be confirmed.
 
 ## Remaining milestones
 
 - [ ] Finish daemon supervision, service reload/stop behavior, status telemetry, and fw4 rule lifecycle.
-- [ ] Build host and `aarch64-unknown-linux-musl` binaries and produce installable OpenWrt packages.
+- [ ] Build host and `aarch64-unknown-linux-musl` binaries and produce installable OpenWrt packages. OpenWrt 23.05/24.10 use `.ipk`; OpenWrt 25.12+ uses `.apk`.
 - [ ] Validate all offline E2E coverage and resolve failures.
 - [ ] Complete live-router verification with backups and recovery checks before changing router state.
 - [ ] Update this checklist with verified results and release limitations.

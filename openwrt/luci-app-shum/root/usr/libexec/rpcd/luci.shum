@@ -1,7 +1,7 @@
 #!/bin/sh
 # rpcd plugin for LuCI. Inputs are JSON and all external calls use fixed argv.
 
-methods='{"list":{"no_params":true},"status":{"no_params":true},"presets":{"no_params":true},"get_list":{"name":"string"},"save_list":{"name":"string","content":"string"},"action":{"op":"string"},"logs":{"source":"string","limit":"integer"}}'
+methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"}}'
 
 case "$1" in
 	list)

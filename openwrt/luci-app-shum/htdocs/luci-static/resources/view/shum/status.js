@@ -12,27 +12,29 @@ export default view.extend({
 	},
 
 	render: function(data) {
-		const fields = [
-			[ 'Service', data.running ? 'Running' : 'Stopped' ],
-			[ 'nfqws2', data.nfqws2_running ? ('Running (PID ' + (data.nfqws2_pid || '?') + ')') : 'Stopped' ],
-			[ 'tg_proxy', data.tg_proxy_running ? 'Running' : 'Stopped' ],
-			[ 'Preset', data.preset || 'unknown' ],
-			[ 'IP set mode', data.ipset_mode || 'none' ],
-			[ 'Game filter', data.game_filter || 'disabled' ],
-			[ 'fw4', data.fw4_active ? 'Active' : 'Inactive' ],
-			[ 'Telegram counters', JSON.stringify(data.tg_stats || {}) ]
-		];
-		if (data.error)
-			fields.push([ 'Error', String(data.error) ]);
-
-		const rows = fields.map(function(row) {
-			return E('tr', {}, [ E('th', {}, row[0]), E('td', {}, row[1]) ]);
-		});
-		const root = E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, _('Shum status')),
-			E('table', { 'class': 'table' }, [ E('tbody', {}, rows) ])
-		]);
-		poll.add(function() { callStatus().catch(function() {}); }, 5);
+		const root = E('div', { 'class': 'cbi-map' });
+		const update = function(value) {
+			const fields = [
+				[ 'Service', value.running ? 'Running' : 'Stopped' ],
+				[ 'nfqws2', value.nfqws2_running ? ('Running (PID ' + (value.nfqws2_pid || '?') + ')') : 'Stopped' ],
+				[ 'tg_proxy', value.tg_proxy_running ? 'Running' : 'Stopped' ],
+				[ 'Preset', value.preset || 'unknown' ],
+				[ 'IP set mode', value.ipset_mode || 'none' ],
+				[ 'Game filter', value.game_filter || 'disabled' ],
+				[ 'fw4', value.fw4_active ? 'Active' : 'Inactive' ],
+				[ 'Telegram counters', JSON.stringify(value.tg_stats || {}) ]
+			];
+			if (value.error)
+				fields.push([ 'Error', String(value.error) ]);
+			const rows = fields.map(function(row) {
+				return E('tr', {}, [ E('th', {}, row[0]), E('td', {}, row[1]) ]);
+			});
+			root.replaceChildren(E('h2', {}, _('Shum status')), E('table', { 'class': 'table' }, [ E('tbody', {}, rows) ]));
+		};
+		update(data || {});
+		poll.add(function() {
+			return callStatus().then(update).catch(function(error) { update({ error: String(error), tg_stats: {} }); });
+		}, 5);
 		poll.start();
 		return root;
 	}

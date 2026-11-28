@@ -22,7 +22,7 @@ export default view.extend({
 			event.preventDefault();
 			const count = Math.max(0, Math.min(10000, Number(limit.value) || 0));
 			getLogs({ source: source.value || 'all', limit: count }).then(function(result) {
-				output.replaceChildren((result.lines || []).map(function(line) { return E('div', {}, String(line)); }));
+				output.replaceChildren(...(result.lines || []).map(function(line) { return E('div', {}, String(line)); }));
 				message.textContent = '';
 			}).catch(function(error) { message.textContent = String(error); });
 		});

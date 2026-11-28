@@ -186,6 +186,9 @@ fn main() -> Result<()> {
             source,
         } => {
             let cfg = shumd::load_config(&cli.config)?;
+            if limit > 10_000 {
+                anyhow::bail!("log limit must be between 0 and 10000");
+            }
             let path = cfg.global.run_dir.join("shum.log");
             let mut lines = if let Ok(output) = StdCommand::new("logread").output() {
                 if output.status.success() {
@@ -214,6 +217,9 @@ fn main() -> Result<()> {
                 Vec::new()
             };
             let source = source.as_deref().unwrap_or("all");
+            if !["all", "shumd", "nfqws2", "tg", "logread"].contains(&source) {
+                anyhow::bail!("unknown log source {source:?}");
+            }
             if source != "all" {
                 lines.retain(|line| match source {
                     "shumd" => line.contains("shumd"),

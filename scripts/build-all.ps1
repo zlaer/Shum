@@ -4,7 +4,8 @@ param(
     [string]$Arch = "aarch64_cortex-a53",
     [string]$Version = "0.1.0",
     [string]$NfqwsTarget = "aarch64-linux-musl",
-    [string]$Linker = ""
+    [string]$Linker = "",
+    [string]$ApkTool = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,7 +18,7 @@ if ($LASTEXITCODE -ne 0) { throw "nfqws2 build failed" }
 $stage = Join-Path $RepoRoot "target\package-root"
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 $null = New-Item -ItemType Directory -Path $stage -Force
-foreach ($dir in @("usr\bin", "usr\share\shum", "etc\config", "etc\init.d", "etc\hotplug.d\iface", "etc\shum\lists")) {
+foreach ($dir in @("usr\bin", "usr\share\shum", "etc\config", "etc\init.d", "etc\hotplug.d\firewall", "etc\shum\lists")) {
     $null = New-Item -ItemType Directory -Path (Join-Path $stage $dir) -Force
 }
 $dist = Join-Path $RepoRoot "dist\aarch64"
@@ -28,7 +29,7 @@ Copy-Item -LiteralPath (Join-Path $dist "lua") -Destination (Join-Path $stage "u
 Copy-Item -LiteralPath (Join-Path $dist "bin") -Destination (Join-Path $stage "usr\share\shum\bin") -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\shum.config") -Destination (Join-Path $stage "etc\config\shum") -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\shum.init") -Destination (Join-Path $stage "etc\init.d\shum") -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\90-shum") -Destination (Join-Path $stage "etc\hotplug.d\iface\90-shum") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\90-shum") -Destination (Join-Path $stage "etc\hotplug.d\firewall\90-shum") -Force
 
 $luciStage = Join-Path $RepoRoot "target\package-root-luci"
 if (Test-Path -LiteralPath $luciStage) { Remove-Item -LiteralPath $luciStage -Recurse -Force }
@@ -44,22 +45,28 @@ Copy-Item -LiteralPath (Join-Path $luciRoot "libexec\rpcd\luci.shum") -Destinati
 
 $env:SOURCE_DATE_EPOCH = if ($env:SOURCE_DATE_EPOCH) { $env:SOURCE_DATE_EPOCH } else { "1700000000" }
 $ipk = Join-Path $dist "shum-$Version-$Arch.ipk"
-$apk = Join-Path $dist "shum-$Version-$Arch.apk"
 $luciIpk = Join-Path $dist "luci-app-shum-$Version-$Arch.ipk"
-$luciApk = Join-Path $dist "luci-app-shum-$Version-$Arch.apk"
 python (Join-Path $PSScriptRoot "pack-ipk.py") --root $stage --output $ipk --name shum --version $Version --arch $Arch
 if ($LASTEXITCODE -ne 0) { throw "IPK packaging failed" }
-python (Join-Path $PSScriptRoot "pack-apk.py") --root $stage --output $apk --name shum --version $Version --arch $Arch
-if ($LASTEXITCODE -ne 0) { throw "APK packaging failed" }
 python (Join-Path $PSScriptRoot "pack-ipk.py") --root $luciStage --output $luciIpk --name luci-app-shum --version $Version --arch all --description "LuCI control panel for Shum"
 if ($LASTEXITCODE -ne 0) { throw "LuCI IPK packaging failed" }
-python (Join-Path $PSScriptRoot "pack-apk.py") --root $luciStage --output $luciApk --name luci-app-shum --version $Version --arch all --description "LuCI control panel for Shum"
-if ($LASTEXITCODE -ne 0) { throw "LuCI APK packaging failed" }
+
+$apkCommand = if ($ApkTool) { $ApkTool } else { (Get-Command apk -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }
+$packages = @($ipk, $luciIpk)
+if ($apkCommand) {
+    python (Join-Path $PSScriptRoot "pack-apk.py") --root $stage --output (Join-Path $dist "shum-$Version-$Arch.apk") --name shum --version $Version --arch $Arch --apk-tool $apkCommand
+    if ($LASTEXITCODE -ne 0) { throw "APK packaging failed" }
+    python (Join-Path $PSScriptRoot "pack-apk.py") --root $luciStage --output (Join-Path $dist "luci-app-shum-$Version-all.apk") --name luci-app-shum --version $Version --arch noarch --description "LuCI control panel for Shum" --apk-tool $apkCommand
+    if ($LASTEXITCODE -ne 0) { throw "LuCI APK packaging failed" }
+    $packages += @((Join-Path $dist "shum-$Version-$Arch.apk"), (Join-Path $dist "luci-app-shum-$Version-all.apk"))
+} else {
+    Write-Warning "apk-tools 3 was not found; generated .ipk packages for OpenWrt 23.05/24.10. Pass -ApkTool with an OpenWrt 25.12+ SDK apk binary to also build .apk packages."
+}
 
 Push-Location $RepoRoot
 try {
     $hashes = @()
-    foreach ($path in @($ipk, $apk, $luciIpk, $luciApk, (Join-Path $dist "shumd"), (Join-Path $dist "shumctl"), (Join-Path $dist "nfqws2"))) {
+    foreach ($path in @($packages + @((Join-Path $dist "shumd"), (Join-Path $dist "shumctl"), (Join-Path $dist "nfqws2")))) {
         $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
         $relative = [IO.Path]::GetRelativePath($dist, $path).Replace('\', '/')
         $hashes += "$hash  $relative"

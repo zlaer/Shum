@@ -1,14 +1,16 @@
 use std::path::PathBuf;
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use shum_core::ListManager;
 use shum_tg_proxy::{start as start_tg_proxy, TgProxyMetrics};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
 #[command(name = "shumd", version, about = "Shum OpenWrt service daemon")]
@@ -59,31 +61,29 @@ async fn main() -> Result<()> {
         None
     };
 
-    let child: Option<Child> = if cfg.zapret.enabled {
+    let nfqws2_pid = Arc::new(AtomicU32::new(0));
+    let supervisor = if cfg.zapret.enabled {
         let plan = shumd::compile_plan(&cfg)?;
         let executable = std::env::var_os("SHUM_NFQWS2")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/usr/bin/nfqws2"));
-        let mut command = Command::new(&executable);
-        command
-            .args(plan.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
-        Some(
-            command
-                .spawn()
-                .with_context(|| format!("starting {}", executable.display()))?,
-        )
+        let args = plan.args;
+        let stop = cancel.clone();
+        let pid = nfqws2_pid.clone();
+        Some(tokio::spawn(async move {
+            supervise_nfqws2(executable, args, stop, pid).await;
+        }))
     } else {
         None
     };
 
     let mut status = shumd::DaemonStatus::stopped(&cfg);
     status.running = true;
-    status.nfqws2_running = child.is_some();
-    status.nfqws2_pid = child.as_ref().and_then(|c| c.id());
+    status.nfqws2_running = nfqws2_pid.load(Ordering::Relaxed) != 0;
+    status.nfqws2_pid = match nfqws2_pid.load(Ordering::Relaxed) {
+        0 => None,
+        pid => Some(pid),
+    };
     status.tg_proxy_running = proxy.is_some();
     status.fw4_active = true;
     status.tg_stats = serde_json::to_value(metrics.snapshot()).unwrap_or_default();
@@ -91,30 +91,44 @@ async fn main() -> Result<()> {
         &layout.run_dir.join("status.json"),
         serde_json::to_string_pretty(&status)?.as_bytes(),
     )?;
+    let mut refresh = tokio::time::interval(Duration::from_secs(2));
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut terminate = signal(SignalKind::terminate()).context("register SIGTERM handler")?;
         let mut hangup = signal(SignalKind::hangup()).context("register SIGHUP handler")?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => if let Err(e) = result { warn!("signal handler error: {e}"); },
-            _ = terminate.recv() => info!("received SIGTERM; shutting down"),
-            _ = hangup.recv() => info!("received SIGHUP; shutting down for procd restart"),
+        loop {
+            tokio::select! {
+                result = &mut ctrl_c => {
+                    if let Err(e) = result { warn!("signal handler error: {e}"); }
+                    break;
+                },
+                _ = terminate.recv() => { info!("received SIGTERM; shutting down"); break; },
+                _ = hangup.recv() => { info!("received SIGHUP; shutting down for procd restart"); break; },
+                _ = refresh.tick() => refresh_status(&mut status, &metrics, &nfqws2_pid, &layout.run_dir)?,
+            }
         }
     }
     #[cfg(not(unix))]
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        tracing::warn!("signal handler error: {e}");
+    loop {
+        tokio::select! {
+            result = &mut ctrl_c => {
+                if let Err(e) = result { warn!("signal handler error: {e}"); }
+                break;
+            },
+            _ = refresh.tick() => refresh_status(&mut status, &metrics, &nfqws2_pid, &layout.run_dir)?,
+        }
     }
     cancel.cancel();
     if let Some(handle) = proxy {
         handle.join().await;
     }
-    if let Some(mut process) = child {
-        if let Err(e) = process.kill().await {
-            error!("failed to stop nfqws2: {e}");
+    if let Some(task) = supervisor {
+        if let Err(e) = task.await {
+            error!("nfqws2 supervisor task failed: {e}");
         }
-        let _ = process.wait().await;
     }
     remove_managed_nft();
     let _ = ListManager::new(&layout.lists_dir).ensure_defaults();
@@ -122,6 +136,73 @@ async fn main() -> Result<()> {
     shumd::atomic_write(
         &layout.run_dir.join("status.json"),
         serde_json::to_string_pretty(&stopped)?.as_bytes(),
+    )?;
+    Ok(())
+}
+
+async fn supervise_nfqws2(
+    executable: PathBuf,
+    args: Vec<String>,
+    cancel: CancellationToken,
+    pid: Arc<AtomicU32>,
+) {
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let mut command = Command::new(&executable);
+        command
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                warn!("failed to start {}: {e}", executable.display());
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
+            }
+        };
+        pid.store(child.id().unwrap_or(0), Ordering::Relaxed);
+        info!("started nfqws2 pid={}", pid.load(Ordering::Relaxed));
+        let result = tokio::select! {
+            _ = cancel.cancelled() => {
+                if let Err(e) = child.kill().await { warn!("failed to stop nfqws2: {e}"); }
+                let _ = child.wait().await;
+                break;
+            },
+            result = child.wait() => result,
+        };
+        pid.store(0, Ordering::Relaxed);
+        if let Err(e) = result {
+            warn!("error waiting for nfqws2: {e}");
+        } else if !cancel.is_cancelled() {
+            warn!("nfqws2 exited; restarting after a short delay");
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+        }
+    }
+}
+
+fn refresh_status(
+    status: &mut shumd::DaemonStatus,
+    metrics: &TgProxyMetrics,
+    pid: &AtomicU32,
+    run_dir: &std::path::Path,
+) -> Result<()> {
+    let pid = pid.load(Ordering::Relaxed);
+    status.nfqws2_running = pid != 0;
+    status.nfqws2_pid = (pid != 0).then_some(pid);
+    status.tg_stats = serde_json::to_value(metrics.snapshot())?;
+    shumd::atomic_write(
+        &run_dir.join("status.json"),
+        serde_json::to_string_pretty(status)?.as_bytes(),
     )?;
     Ok(())
 }
@@ -142,9 +223,13 @@ fn apply_nft(path: &std::path::Path) -> Result<()> {
 fn remove_managed_nft() {
     let _ = StdCommand::new("nft")
         .args(["delete", "table", "inet", "shum_zapret"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
     let _ = StdCommand::new("nft")
         .args(["delete", "table", "inet", "shum_disabled"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
     if let Ok(existing) = StdCommand::new("nft")
         .args(["-a", "list", "chain", "inet", "fw4", "dstnat"])
@@ -159,6 +244,8 @@ fn remove_managed_nft() {
                 if let Some(handle) = line.rsplit_once("# handle ").map(|(_, h)| h.trim()) {
                     let _ = StdCommand::new("nft")
                         .args(["delete", "rule", "inet", "fw4", "dstnat", "handle", handle])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
                         .status();
                 }
             }
