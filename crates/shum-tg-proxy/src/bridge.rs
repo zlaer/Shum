@@ -1,0 +1,928 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aes::cipher::StreamCipher;
+use bytes::Bytes;
+use http::{header, Method, Request, StatusCode};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::error::{Result, TgProxyError};
+use crate::metrics::{LogLevel, TgProxyMetrics};
+use crate::mtproto::{
+    build_relay_init, encode_mtproto_reply, pop_h2_packet, Aes256Ctr, DecodedDc, MsgSplitter,
+    ProtoTag,
+};
+use crate::transport::{
+    H2Lane, PoolKey, TransportManager, H2_MAX_CHANNEL_BYTES, H2_MAX_CHANNEL_REQUESTS,
+    H2_MAX_LANE_REPLY_BYTES, H2_REQUEST_TIMEOUT,
+};
+use crate::ws_client::RawWebSocket;
+
+const BRIDGE_BUF_SIZE: usize = 65_536;
+const WS_SEND_INIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const REPLAY_IDLE_SECONDS: Duration = Duration::from_secs(1);
+const REPLAY_REQUEST_SECONDS: Duration = Duration::from_secs(3);
+const REPLAY_CHECK_SECONDS: Duration = Duration::from_millis(250);
+const REPLAY_MAX_AGE: Duration = Duration::from_secs(30);
+const REPLAY_HISTORY_BYTES: usize = 64 * 1024;
+const REPLAY_HISTORY_PACKETS: usize = 16;
+const MAX_CHANNEL_REPLAYS: usize = 2;
+const REPLAY_SLOT_SECONDS: Duration = Duration::from_secs(30);
+const REPLAY_RETRY_SECONDS: Duration = Duration::from_secs(2);
+const REPLAY_MAX_ATTEMPTS: usize = 3;
+
+pub struct ClientBridgeContext<S> {
+    pub stream: S,
+    pub initial_plain: Vec<u8>,
+    pub proto_tag: ProtoTag,
+    pub dc: DecodedDc,
+    pub clt_dec: Aes256Ctr,
+    pub clt_enc: Aes256Ctr,
+}
+
+/// Routes an authenticated MTProto client session through the 5-tier transport hierarchy:
+/// 1) Direct `WsPool` (+ Domain Fronting)
+/// 2) `CfWorkerPool` (`splitter = None`)
+/// 3) `CfH2Pool` (for `is_media` + `!is_test_dc` when eligible)
+/// 4) `CfWs` (Cloudflare domain balancer, `!is_test_dc`)
+/// 5) `TcpFallback` (direct obfuscated2 TCP with backoff)
+pub async fn dispatch_and_bridge<S>(
+    tm: Arc<TransportManager>,
+    metrics: Arc<TgProxyMetrics>,
+    mut ctx: ClientBridgeContext<S>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let dc_key = ctx.dc.relay_dc_idx();
+    metrics.record_dc_connection(dc_key);
+
+    let key = PoolKey {
+        dc: ctx.dc.dc_id,
+        is_media: ctx.dc.is_media,
+        is_test_dc: ctx.dc.is_test_dc,
+    };
+
+    // Tier 1: Direct WsPool + Domain Fronting
+    if let Some((ws, fronted)) = tm.acquire_ws(key).await {
+        let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
+        if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            metrics.inc_ws();
+            if fronted {
+                metrics.inc_front();
+            }
+            metrics.log(
+                LogLevel::Info,
+                "bridge",
+                format!(
+                    "DC{}{} bridged via WSS (fronted={})",
+                    ctx.dc.dc_id,
+                    if ctx.dc.is_media { " media" } else { "" },
+                    fronted
+                ),
+            );
+            let proto_tag = ctx.proto_tag;
+            return bridge_ws_session(
+                ctx,
+                ws,
+                tg_enc,
+                tg_dec,
+                Some(MsgSplitter::new(proto_tag)),
+                dc_key,
+                metrics,
+            )
+            .await;
+        }
+        ws.close().await;
+    }
+
+    // Tier 2: Cloudflare Worker Pool (splitter = None)
+    if let Some((ws, worker_host)) = tm
+        .connect_cf_worker(ctx.dc.dc_id, dc_key, ctx.dc.is_test_dc)
+        .await
+    {
+        let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
+        if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            metrics.inc_cf_worker();
+            metrics.log(
+                LogLevel::Info,
+                "bridge",
+                format!("DC{} bridged via CF Worker ({worker_host})", ctx.dc.dc_id),
+            );
+            return bridge_ws_session(ctx, ws, tg_enc, tg_dec, None, dc_key, metrics).await;
+        }
+        ws.close().await;
+    }
+
+    // Tier 3: Cloudflare H2 Media Pool
+    if tm.should_try_cf_h2(ctx.dc.is_media, ctx.dc.is_test_dc) {
+        match bridge_cf_h2(&tm, &metrics, &mut ctx, dc_key).await {
+            Ok(()) => return Ok(()),
+            Err(CfH2Outcome::CompletedWithError) => {
+                // Error already forwarded cleanly to client (e.g. -404) or client closed
+                return Ok(());
+            }
+            Err(CfH2Outcome::FallbackAllowed(e)) => {
+                metrics.log(
+                    LogLevel::Debug,
+                    "cf_h2",
+                    format!("DC{} CF H2 fallback triggered: {e}", ctx.dc.dc_id),
+                );
+            }
+        }
+    }
+
+    // Tier 4: Cloudflare Proxy WS Balancer
+    if !ctx.dc.is_test_dc {
+        if let Some((ws, cf_host)) = tm.connect_cf_ws(ctx.dc.dc_id).await {
+            let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
+            if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                metrics.inc_cf_ws();
+                metrics.log(
+                    LogLevel::Info,
+                    "bridge",
+                    format!("DC{} bridged via CF WS ({cf_host})", ctx.dc.dc_id),
+                );
+                let proto_tag = ctx.proto_tag;
+                return bridge_ws_session(
+                    ctx,
+                    ws,
+                    tg_enc,
+                    tg_dec,
+                    Some(MsgSplitter::new(proto_tag)),
+                    dc_key,
+                    metrics,
+                )
+                .await;
+            }
+            ws.close().await;
+        }
+    }
+
+    // Tier 5: Direct TCP Fallback
+    if let Some((mut tg_tcp, dst)) = tm.connect_tcp_fallback(ctx.dc.dc_id, ctx.dc.is_test_dc).await
+    {
+        let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
+        if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, tg_tcp.write_all(&relay_init))
+            .await
+            .is_ok_and(|r| r.is_ok())
+            && tg_tcp.flush().await.is_ok()
+        {
+            metrics.inc_tcp_fallback();
+            metrics.log(
+                LogLevel::Info,
+                "bridge",
+                format!("DC{} bridged via TCP fallback ({dst})", ctx.dc.dc_id),
+            );
+            return bridge_tcp_reencrypt(ctx, tg_tcp, tg_enc, tg_dec, dc_key, metrics).await;
+        }
+    }
+
+    metrics.record_dc_error(dc_key);
+    metrics.inc_errors();
+    let _ = ctx.stream.shutdown().await;
+    Err(TgProxyError::TransportsExhausted { dc: ctx.dc.dc_id })
+}
+
+async fn bridge_ws_session<S>(
+    ctx: ClientBridgeContext<S>,
+    ws: RawWebSocket,
+    mut tg_enc: Aes256Ctr,
+    mut tg_dec: Aes256Ctr,
+    mut splitter: Option<MsgSplitter>,
+    dc_key: i16,
+    metrics: Arc<TgProxyMetrics>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let ClientBridgeContext {
+        stream,
+        initial_plain,
+        mut clt_dec,
+        mut clt_enc,
+        ..
+    } = ctx;
+
+    let (mut clt_read, mut clt_write) = tokio::io::split(stream);
+    let (mut ws_read, ws_write) = ws.split();
+
+    // Flush any pre-decrypted initial bytes (if caller had buffered plaintext)
+    if !initial_plain.is_empty() {
+        let mut up_buf = initial_plain.clone();
+        tg_enc.apply_keystream(&mut up_buf);
+        let frames = match splitter {
+            Some(ref mut sp) => match sp.feed(&up_buf, &initial_plain) {
+                Ok(frames) => frames,
+                Err(e) => {
+                    let mut w = ws_write.lock().await;
+                    w.close(1002).await;
+                    return Err(e);
+                }
+            },
+            None => vec![up_buf],
+        };
+        let mut w = ws_write.lock().await;
+        for f in frames {
+            metrics.add_bytes_in(Some(dc_key), f.len() as u64);
+            w.send_binary(&f).await?;
+        }
+    }
+
+    let m_up = metrics.clone();
+    let ws_w_up = ws_write.clone();
+    let up_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
+        loop {
+            let n = clt_read.read(&mut buf).await?;
+            if n == 0 {
+                if let Some(ref mut sp) = splitter {
+                    if let Some(tail) = sp.flush() {
+                        m_up.add_bytes_in(Some(dc_key), tail.len() as u64);
+                        let mut w = ws_w_up.lock().await;
+                        w.send_binary(&tail).await?;
+                    }
+                }
+                let mut w = ws_w_up.lock().await;
+                w.close(1000).await;
+                return Ok::<(), TgProxyError>(());
+            }
+
+            let mut plain = buf[..n].to_vec();
+            clt_dec.apply_keystream(&mut plain);
+
+            let mut cipher = plain.clone();
+            tg_enc.apply_keystream(&mut cipher);
+
+            let frames = match splitter {
+                Some(ref mut sp) => match sp.feed(&cipher, &plain) {
+                    Ok(frames) => frames,
+                    Err(e) => {
+                        let mut w = ws_w_up.lock().await;
+                        w.close(1002).await;
+                        return Err(e);
+                    }
+                },
+                None => vec![cipher],
+            };
+
+            if !frames.is_empty() {
+                let mut w = ws_w_up.lock().await;
+                for frame in frames {
+                    m_up.add_bytes_in(Some(dc_key), frame.len() as u64);
+                    w.send_binary(&frame).await?;
+                }
+            }
+        }
+    });
+
+    let m_down = metrics.clone();
+    let down_task = tokio::spawn(async move {
+        loop {
+            match ws_read.recv_message().await? {
+                Some(mut data) => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    m_down.add_bytes_out(Some(dc_key), data.len() as u64);
+                    tg_dec.apply_keystream(&mut data);
+                    clt_enc.apply_keystream(&mut data);
+                    clt_write.write_all(&data).await?;
+                    clt_write.flush().await?;
+                }
+                None => {
+                    let _ = clt_write.shutdown().await;
+                    return Ok::<(), TgProxyError>(());
+                }
+            }
+        }
+    });
+
+    tokio::pin!(up_task);
+    tokio::pin!(down_task);
+
+    let res = tokio::select! {
+        r = &mut up_task => {
+            match r {
+                Ok(Ok(())) => {
+                    // Client closed cleanly (half-close); allow downlink to drain briefly
+                    match tokio::time::timeout(Duration::from_secs(5), &mut down_task).await {
+                        Ok(Ok(res)) => res,
+                        _ => {
+                            down_task.abort();
+                            Ok(())
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    down_task.abort();
+                    Err(e)
+                }
+                Err(_) => {
+                    down_task.abort();
+                    Ok(())
+                }
+            }
+        }
+        r = &mut down_task => {
+            up_task.abort();
+            match r {
+                Ok(inner) => inner,
+                Err(_) => Ok(()),
+            }
+        }
+    };
+
+    if let Err(ref e) = res {
+        metrics.record_dc_error(dc_key);
+        metrics.inc_errors();
+        metrics.log(
+            LogLevel::Debug,
+            "bridge",
+            format!("DC{} WS bridge ended with error: {e}", dc_key),
+        );
+    }
+
+    res
+}
+
+async fn bridge_tcp_reencrypt<S>(
+    ctx: ClientBridgeContext<S>,
+    tg_tcp: TcpStream,
+    mut tg_enc: Aes256Ctr,
+    mut tg_dec: Aes256Ctr,
+    dc_key: i16,
+    metrics: Arc<TgProxyMetrics>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let ClientBridgeContext {
+        stream,
+        initial_plain,
+        mut clt_dec,
+        mut clt_enc,
+        ..
+    } = ctx;
+
+    let (mut clt_read, mut clt_write) = tokio::io::split(stream);
+    let (mut tg_read, mut tg_write) = tg_tcp.into_split();
+
+    if !initial_plain.is_empty() {
+        let mut up = initial_plain;
+        tg_enc.apply_keystream(&mut up);
+        metrics.add_bytes_in(Some(dc_key), up.len() as u64);
+        tg_write.write_all(&up).await?;
+        tg_write.flush().await?;
+    }
+
+    let m_up = metrics.clone();
+    let up_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
+        loop {
+            let n = clt_read.read(&mut buf).await?;
+            if n == 0 {
+                let _ = tg_write.shutdown().await;
+                return Ok::<(), TgProxyError>(());
+            }
+            let chunk = &mut buf[..n];
+            clt_dec.apply_keystream(chunk);
+            tg_enc.apply_keystream(chunk);
+            m_up.add_bytes_in(Some(dc_key), n as u64);
+            tg_write.write_all(chunk).await?;
+            tg_write.flush().await?;
+        }
+    });
+
+    let m_down = metrics.clone();
+    let down_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
+        loop {
+            let n = tg_read.read(&mut buf).await?;
+            if n == 0 {
+                let _ = clt_write.shutdown().await;
+                return Ok::<(), TgProxyError>(());
+            }
+            let chunk = &mut buf[..n];
+            tg_dec.apply_keystream(chunk);
+            clt_enc.apply_keystream(chunk);
+            m_down.add_bytes_out(Some(dc_key), n as u64);
+            clt_write.write_all(chunk).await?;
+            clt_write.flush().await?;
+        }
+    });
+
+    let (r1, r2) = tokio::join!(up_task, down_task);
+    if let Ok(Err(e)) = r1 {
+        metrics.record_dc_error(dc_key);
+        metrics.inc_errors();
+        return Err(e);
+    }
+    if let Ok(Err(e)) = r2 {
+        metrics.record_dc_error(dc_key);
+        metrics.inc_errors();
+        return Err(e);
+    }
+    Ok(())
+}
+
+enum CfH2Outcome {
+    FallbackAllowed(TgProxyError),
+    CompletedWithError,
+}
+
+#[derive(Clone)]
+struct ReplayPacket {
+    body: Vec<u8>,
+    attempts: usize,
+    created_at: Instant,
+    last_sent_at: Instant,
+}
+
+struct CfH2Session<'a, S> {
+    tm: &'a Arc<TransportManager>,
+    metrics: &'a Arc<TgProxyMetrics>,
+    ctx: &'a mut ClientBridgeContext<S>,
+    dc_key: i16,
+    lane: H2Lane,
+    multi_domain: bool,
+    sent_any_reply_to_client: bool,
+    uncommitted_plain: Vec<u8>,
+    channel_requests: usize,
+    channel_bytes: usize,
+    replay_history: HashMap<[u8; 8], VecDeque<ReplayPacket>>,
+    replay_total_bytes: usize,
+    channel_replay_times: VecDeque<Instant>,
+    last_client_activity: Instant,
+    last_reply_at: Option<Instant>,
+}
+
+impl<'a, S> CfH2Session<'a, S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn fail_outcome(&mut self, e: TgProxyError) -> CfH2Outcome {
+        if self.sent_any_reply_to_client {
+            CfH2Outcome::CompletedWithError
+        } else {
+            self.ctx.initial_plain = std::mem::take(&mut self.uncommitted_plain);
+            CfH2Outcome::FallbackAllowed(e)
+        }
+    }
+
+    fn prune_replay_history(&mut self, now: Instant) {
+        self.replay_history.retain(|_, queue| {
+            while let Some(front) = queue.front() {
+                if now.duration_since(front.created_at) > REPLAY_MAX_AGE {
+                    if let Some(old) = queue.pop_front() {
+                        self.replay_total_bytes =
+                            self.replay_total_bytes.saturating_sub(old.body.len());
+                    }
+                } else {
+                    break;
+                }
+            }
+            !queue.is_empty()
+        });
+    }
+
+    fn record_replay_packet(&mut self, body: &[u8], now: Instant) {
+        if body.len() < 24 || body[0..8] == [0u8; 8] || body.len() > REPLAY_HISTORY_BYTES {
+            return;
+        }
+        self.prune_replay_history(now);
+
+        let mut auth_key_id = [0u8; 8];
+        auth_key_id.copy_from_slice(&body[0..8]);
+
+        {
+            let queue = self.replay_history.entry(auth_key_id).or_default();
+            while queue.len() >= REPLAY_HISTORY_PACKETS {
+                if let Some(old) = queue.pop_front() {
+                    self.replay_total_bytes =
+                        self.replay_total_bytes.saturating_sub(old.body.len());
+                } else {
+                    break;
+                }
+            }
+        }
+
+        while self.replay_total_bytes.saturating_add(body.len()) > REPLAY_HISTORY_BYTES {
+            let oldest_key = self
+                .replay_history
+                .iter()
+                .filter_map(|(k, q)| q.front().map(|p| (*k, p.created_at)))
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k);
+            let Some(k) = oldest_key else {
+                break;
+            };
+            if let Some(q) = self.replay_history.get_mut(&k) {
+                if let Some(old) = q.pop_front() {
+                    self.replay_total_bytes =
+                        self.replay_total_bytes.saturating_sub(old.body.len());
+                }
+                if q.is_empty() {
+                    self.replay_history.remove(&k);
+                }
+            }
+        }
+
+        let queue = self.replay_history.entry(auth_key_id).or_default();
+        self.replay_total_bytes += body.len();
+        queue.push_back(ReplayPacket {
+            body: body.to_vec(),
+            attempts: 1,
+            created_at: now,
+            last_sent_at: now,
+        });
+    }
+
+    fn has_pending_replays(&self, now: Instant) -> bool {
+        let active_slots = self
+            .channel_replay_times
+            .iter()
+            .filter(|t| now.duration_since(**t) < REPLAY_SLOT_SECONDS)
+            .count();
+        if active_slots >= MAX_CHANNEL_REPLAYS {
+            return false;
+        }
+        self.replay_history.values().any(|q| {
+            q.iter().any(|p| {
+                p.attempts > 0
+                    && p.attempts < REPLAY_MAX_ATTEMPTS
+                    && now.duration_since(p.created_at) <= REPLAY_MAX_AGE
+            })
+        })
+    }
+
+    fn next_due_replay(&mut self, now: Instant) -> Option<(Vec<u8>, usize)> {
+        self.prune_replay_history(now);
+        while let Some(&front) = self.channel_replay_times.front() {
+            if now.duration_since(front) >= REPLAY_SLOT_SECONDS {
+                self.channel_replay_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.channel_replay_times.len() >= MAX_CHANNEL_REPLAYS {
+            return None;
+        }
+        if now.duration_since(self.last_client_activity) < REPLAY_IDLE_SECONDS {
+            return None;
+        }
+        if self
+            .last_reply_at
+            .is_some_and(|t| now.duration_since(t) < REPLAY_IDLE_SECONDS)
+        {
+            return None;
+        }
+
+        let mut best: Option<([u8; 8], usize, Instant)> = None;
+        for (ak, q) in &self.replay_history {
+            for (idx, p) in q.iter().enumerate() {
+                if p.attempts == 0 || p.attempts >= REPLAY_MAX_ATTEMPTS {
+                    continue;
+                }
+                if now.duration_since(p.created_at) > REPLAY_MAX_AGE {
+                    continue;
+                }
+                let elapsed_since_send = now.duration_since(p.last_sent_at);
+                let overdue = if p.attempts == 1 {
+                    elapsed_since_send >= REPLAY_IDLE_SECONDS
+                        || now.duration_since(p.created_at) >= REPLAY_REQUEST_SECONDS
+                } else {
+                    elapsed_since_send >= REPLAY_RETRY_SECONDS
+                };
+                if overdue && best.is_none_or(|(_, _, ts)| p.created_at < ts) {
+                    best = Some((*ak, idx, p.created_at));
+                }
+            }
+        }
+
+        let (ak, idx, _) = best?;
+        let item = self.replay_history.get_mut(&ak)?.get_mut(idx)?;
+        item.attempts += 1;
+        item.last_sent_at = now;
+        self.channel_replay_times.push_back(now);
+        Some((item.body.clone(), item.attempts))
+    }
+
+    async fn post_and_handle(&mut self, body: &[u8]) -> std::result::Result<(), CfH2Outcome> {
+        if self.channel_requests >= H2_MAX_CHANNEL_REQUESTS
+            || self.channel_bytes.saturating_add(body.len()) > H2_MAX_CHANNEL_BYTES
+            || self.lane.is_exhausted()
+        {
+            self.lane = match self.tm.acquire_h2_lane(self.ctx.dc.dc_id).await {
+                Ok(l) => l,
+                Err(e) => return Err(self.fail_outcome(e)),
+            };
+            self.channel_requests = 0;
+            self.channel_bytes = 0;
+        }
+
+        self.metrics.add_bytes_in(Some(self.dc_key), body.len() as u64);
+        let mut attempt = 0usize;
+        let reply_bytes = loop {
+            attempt += 1;
+            self.metrics.inc_h2_requests();
+            match send_h2_post(&self.lane, body).await {
+                Ok(resp) => break resp,
+                Err(TgProxyError::MtprotoCode(code)) => {
+                    let code_bytes = code.to_le_bytes();
+                    if let Ok(mut framed) = encode_mtproto_reply(&code_bytes, self.ctx.proto_tag) {
+                        self.ctx.clt_enc.apply_keystream(&mut framed);
+                        let _ = self.ctx.stream.write_all(&framed).await;
+                        let _ = self.ctx.stream.flush().await;
+                    }
+                    let _ = self.ctx.stream.shutdown().await;
+                    return Err(CfH2Outcome::CompletedWithError);
+                }
+                Err(e) => {
+                    self.metrics.inc_h2_errors();
+                    let cooldown = self.multi_domain || attempt >= REPLAY_MAX_ATTEMPTS;
+                    self.tm.invalidate_h2_lane(&self.lane.host, cooldown).await;
+                    if attempt < REPLAY_MAX_ATTEMPTS {
+                        if let Ok(new_lane) = self.tm.acquire_h2_lane(self.ctx.dc.dc_id).await {
+                            self.lane = new_lane;
+                            continue;
+                        }
+                    }
+                    if self.sent_any_reply_to_client {
+                        let _ = self.ctx.stream.shutdown().await;
+                    }
+                    return Err(self.fail_outcome(e));
+                }
+            }
+        };
+
+        self.channel_requests += 1;
+        self.channel_bytes += body.len();
+
+        if !reply_bytes.is_empty() {
+            // Reset replay attempts if reply matches a tracked auth_key_id
+            if reply_bytes.len() >= 24 {
+                if let Ok(ak) = <[u8; 8]>::try_from(&reply_bytes[..8]) {
+                    if let Some(q) = self.replay_history.get_mut(&ak) {
+                        for item in q.iter_mut() {
+                            item.attempts = 0;
+                        }
+                    }
+                }
+            }
+            self.metrics
+                .add_bytes_out(Some(self.dc_key), reply_bytes.len() as u64);
+            let mut framed = encode_mtproto_reply(&reply_bytes, self.ctx.proto_tag)
+                .map_err(|_| CfH2Outcome::CompletedWithError)?;
+            self.ctx.clt_enc.apply_keystream(&mut framed);
+            if self.ctx.stream.write_all(&framed).await.is_err()
+                || self.ctx.stream.flush().await.is_err()
+            {
+                return Err(CfH2Outcome::CompletedWithError);
+            }
+            self.sent_any_reply_to_client = true;
+            self.uncommitted_plain.clear();
+            self.last_reply_at = Some(Instant::now());
+        }
+
+        Ok(())
+    }
+}
+
+async fn bridge_cf_h2<S>(
+    tm: &Arc<TransportManager>,
+    metrics: &Arc<TgProxyMetrics>,
+    ctx: &mut ClientBridgeContext<S>,
+    dc_key: i16,
+) -> std::result::Result<(), CfH2Outcome>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let lane = tm
+        .acquire_h2_lane(ctx.dc.dc_id)
+        .await
+        .map_err(CfH2Outcome::FallbackAllowed)?;
+    let multi_domain = tm.h2_candidate_count(ctx.dc.dc_id).await > 1;
+
+    metrics.inc_cf_h2();
+    metrics.log(
+        LogLevel::Info,
+        "cf_h2",
+        format!("DC{} media bridged via CF H2 ({})", ctx.dc.dc_id, lane.host),
+    );
+
+    let mut plain_buf = std::mem::take(&mut ctx.initial_plain);
+    let uncommitted_plain = plain_buf.clone();
+    let mut read_buf = vec![0u8; BRIDGE_BUF_SIZE];
+    let mut saw_eof = false;
+
+    let mut session = CfH2Session {
+        tm,
+        metrics,
+        ctx,
+        dc_key,
+        lane,
+        multi_domain,
+        sent_any_reply_to_client: false,
+        uncommitted_plain,
+        channel_requests: 0,
+        channel_bytes: 0,
+        replay_history: HashMap::new(),
+        replay_total_bytes: 0,
+        channel_replay_times: VecDeque::new(),
+        last_client_activity: Instant::now(),
+        last_reply_at: None,
+    };
+
+    loop {
+        while let Some((body, consumed)) = match pop_h2_packet(&plain_buf, session.ctx.proto_tag) {
+            Ok(v) => v,
+            Err(e) => return Err(session.fail_outcome(e)),
+        } {
+            plain_buf.drain(..consumed);
+            let now = Instant::now();
+            session.last_client_activity = now;
+            session.record_replay_packet(&body, now);
+            session.post_and_handle(&body).await?;
+        }
+
+        let now = Instant::now();
+        if saw_eof {
+            if !session.has_pending_replays(now) {
+                let _ = session.ctx.stream.shutdown().await;
+                return Ok(());
+            }
+            tokio::time::sleep(REPLAY_CHECK_SECONDS).await;
+            if let Some((replay_body, attempt_num)) = session.next_due_replay(Instant::now()) {
+                session.metrics.log(
+                    LogLevel::Debug,
+                    "cf_h2",
+                    format!(
+                        "DC{} CF H2 replaying stalled packet (attempt {}/{})",
+                        session.ctx.dc.dc_id, attempt_num, REPLAY_MAX_ATTEMPTS
+                    ),
+                );
+                session.post_and_handle(&replay_body).await?;
+            }
+            continue;
+        }
+
+        if session.has_pending_replays(now) {
+            match tokio::time::timeout(REPLAY_CHECK_SECONDS, session.ctx.stream.read(&mut read_buf))
+                .await
+            {
+                Ok(Ok(0)) => {
+                    saw_eof = true;
+                    continue;
+                }
+                Ok(Ok(n)) => {
+                    let chunk = &mut read_buf[..n];
+                    session.ctx.clt_dec.apply_keystream(chunk);
+                    if !session.sent_any_reply_to_client {
+                        session.uncommitted_plain.extend_from_slice(chunk);
+                    }
+                    plain_buf.extend_from_slice(chunk);
+                    session.last_client_activity = Instant::now();
+                }
+                Ok(Err(_)) => return Err(CfH2Outcome::CompletedWithError),
+                Err(_) => {
+                    if let Some((replay_body, attempt_num)) =
+                        session.next_due_replay(Instant::now())
+                    {
+                        session.metrics.log(
+                            LogLevel::Debug,
+                            "cf_h2",
+                            format!(
+                                "DC{} CF H2 replaying stalled packet (attempt {}/{})",
+                                session.ctx.dc.dc_id, attempt_num, REPLAY_MAX_ATTEMPTS
+                            ),
+                        );
+                        session.post_and_handle(&replay_body).await?;
+                    }
+                }
+            }
+        } else {
+            let n = match session.ctx.stream.read(&mut read_buf).await {
+                Ok(0) => {
+                    let _ = session.ctx.stream.shutdown().await;
+                    return Ok(());
+                }
+                Ok(n) => n,
+                Err(_) => return Err(CfH2Outcome::CompletedWithError),
+            };
+
+            let chunk = &mut read_buf[..n];
+            session.ctx.clt_dec.apply_keystream(chunk);
+            if !session.sent_any_reply_to_client {
+                session.uncommitted_plain.extend_from_slice(chunk);
+            }
+            plain_buf.extend_from_slice(chunk);
+            session.last_client_activity = Instant::now();
+        }
+    }
+}
+
+async fn send_h2_post(lane: &H2Lane, payload: &[u8]) -> Result<Vec<u8>> {
+    let start = Instant::now();
+    let sender = lane.sender.clone();
+    tokio::time::timeout(H2_REQUEST_TIMEOUT, async {
+        let mut sender = sender
+            .ready()
+            .await
+            .map_err(|e| TgProxyError::H2(format!("h2 sender not ready: {e}")))?;
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("https://{}/api", lane.host))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::ACCEPT_ENCODING, "identity")
+            .body(())
+            .map_err(|e| TgProxyError::H2(e.to_string()))?;
+
+        let (resp_fut, mut send_stream) = sender
+            .send_request(req, payload.is_empty())
+            .map_err(|e| TgProxyError::H2(format!("h2 send_request failed: {e}")))?;
+
+        if !payload.is_empty() {
+            send_stream
+                .send_data(Bytes::copy_from_slice(payload), true)
+                .map_err(|e| TgProxyError::H2(format!("h2 send_data failed: {e}")))?;
+        }
+
+        lane.request_count.fetch_add(1, Ordering::Relaxed);
+        lane.bytes_sent
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+        let resp = resp_fut
+            .await
+            .map_err(|e| TgProxyError::H2(format!("h2 response await failed: {e}")))?;
+        let status = resp.status();
+
+        if matches!(status.as_u16(), 403 | 404 | 429 | 444) {
+            return Err(TgProxyError::MtprotoCode(-(status.as_u16() as i32)));
+        }
+
+        let is_html = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+        if is_html {
+            return Err(TgProxyError::H2("CF H2 returned text/html error page".into()));
+        }
+
+        let mut body_stream = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(chunk_res) = body_stream.data().await {
+            let chunk = chunk_res
+                .map_err(|e| TgProxyError::H2(format!("h2 body read failed: {e}")))?;
+            let _ = body_stream.flow_control().release_capacity(chunk.len());
+            if out.len().saturating_add(chunk.len()) > H2_MAX_LANE_REPLY_BYTES {
+                return Err(TgProxyError::H2("CF H2 response exceeded max reply bytes".into()));
+            }
+            out.extend_from_slice(&chunk);
+        }
+
+        lane.bytes_recv
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
+
+        if status != StatusCode::OK {
+            return Err(TgProxyError::H2(format!(
+                "CF H2 unexpected HTTP status {}",
+                status.as_u16()
+            )));
+        }
+
+        if out.len() == 4 {
+            let code = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+            if code < 0 {
+                return Err(TgProxyError::MtprotoCode(code));
+            }
+        }
+
+        if !out.is_empty() && out.len() % 4 != 0 {
+            return Err(TgProxyError::H2(format!(
+                "CF H2 unaligned reply length {}",
+                out.len()
+            )));
+        }
+
+        let _ = start;
+        Ok(out)
+    })
+    .await
+    .map_err(|_| TgProxyError::Timeout)?
+}

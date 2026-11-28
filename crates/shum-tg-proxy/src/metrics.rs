@@ -1,0 +1,492 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_LOG_RING_CAPACITY: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Trace => "trace",
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LogEntry {
+    pub timestamp_ms: u64,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DcStats {
+    pub connections: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TgProxyStats {
+    pub intercepted: u64,
+    pub passthrough: u64,
+    pub active_connections: u64,
+    pub ws_connections: u64,
+    pub front: u64,
+    pub cf_worker: u64,
+    pub cf_h2: u64,
+    pub cf_ws: u64,
+    pub tcp_fallback: u64,
+    pub masked: u64,
+    pub errors: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub pool_hits: u64,
+    pub pool_misses: u64,
+    pub cf_pool_hits: u64,
+    pub cf_pool_misses: u64,
+    pub h2_requests: u64,
+    pub h2_errors: u64,
+    pub per_dc: BTreeMap<i16, DcStats>,
+}
+
+#[derive(Debug, Default)]
+struct AtomicDcCounters {
+    connections: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    errors: AtomicU64,
+}
+
+pub struct TgProxyMetrics {
+    intercepted: AtomicU64,
+    passthrough: AtomicU64,
+    active_connections: AtomicU64,
+    ws_connections: AtomicU64,
+    front: AtomicU64,
+    cf_worker: AtomicU64,
+    cf_h2: AtomicU64,
+    cf_ws: AtomicU64,
+    tcp_fallback: AtomicU64,
+    masked: AtomicU64,
+    errors: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    pool_hits: AtomicU64,
+    pool_misses: AtomicU64,
+    cf_pool_hits: AtomicU64,
+    cf_pool_misses: AtomicU64,
+    h2_requests: AtomicU64,
+    h2_errors: AtomicU64,
+    per_dc: Mutex<BTreeMap<i16, std::sync::Arc<AtomicDcCounters>>>,
+    logs: Mutex<VecDeque<LogEntry>>,
+    max_logs: usize,
+}
+
+impl Default for TgProxyMetrics {
+    fn default() -> Self {
+        Self::new(DEFAULT_LOG_RING_CAPACITY)
+    }
+}
+
+impl TgProxyMetrics {
+    pub fn new(max_logs: usize) -> Self {
+        let cap = max_logs.max(1);
+        Self {
+            intercepted: AtomicU64::new(0),
+            passthrough: AtomicU64::new(0),
+            active_connections: AtomicU64::new(0),
+            ws_connections: AtomicU64::new(0),
+            front: AtomicU64::new(0),
+            cf_worker: AtomicU64::new(0),
+            cf_h2: AtomicU64::new(0),
+            cf_ws: AtomicU64::new(0),
+            tcp_fallback: AtomicU64::new(0),
+            masked: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            pool_hits: AtomicU64::new(0),
+            pool_misses: AtomicU64::new(0),
+            cf_pool_hits: AtomicU64::new(0),
+            cf_pool_misses: AtomicU64::new(0),
+            h2_requests: AtomicU64::new(0),
+            h2_errors: AtomicU64::new(0),
+            per_dc: Mutex::new(BTreeMap::new()),
+            logs: Mutex::new(VecDeque::with_capacity(cap.min(1024))),
+            max_logs: cap,
+        }
+    }
+
+    fn dc_entry(&self, dc_key: i16) -> std::sync::Arc<AtomicDcCounters> {
+        let mut guard = self.per_dc.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entry(dc_key)
+            .or_insert_with(|| std::sync::Arc::new(AtomicDcCounters::default()))
+            .clone()
+    }
+
+    pub fn inc_intercepted(&self) {
+        self.intercepted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_passthrough(&self) {
+        self.passthrough.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_active(&self) {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_active(&self) {
+        let _ = self
+            .active_connections
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+
+    pub fn inc_ws(&self) {
+        self.ws_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_front(&self) {
+        self.front.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_cf_worker(&self) {
+        self.cf_worker.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_cf_h2(&self) {
+        self.cf_h2.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_cf_ws(&self) {
+        self.cf_ws.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_tcp_fallback(&self) {
+        self.tcp_fallback.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_masked(&self) {
+        self.masked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_errors(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_pool_hit(&self) {
+        self.pool_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_pool_miss(&self) {
+        self.pool_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_cf_pool_hit(&self) {
+        self.cf_pool_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_cf_pool_miss(&self) {
+        self.cf_pool_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_h2_requests(&self) {
+        self.h2_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_h2_errors(&self) {
+        self.h2_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dc_connection(&self, dc_key: i16) {
+        self.dc_entry(dc_key)
+            .connections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dc_error(&self, dc_key: i16) {
+        self.dc_entry(dc_key).errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn add_bytes_in(&self, dc_key: Option<i16>, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.bytes_in.fetch_add(n, Ordering::Relaxed);
+        if let Some(dc) = dc_key {
+            self.dc_entry(dc).bytes_in.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    pub fn add_bytes_out(&self, dc_key: Option<i16>, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.bytes_out.fetch_add(n, Ordering::Relaxed);
+        if let Some(dc) = dc_key {
+            self.dc_entry(dc).bytes_out.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> TgProxyStats {
+        let per_dc = {
+            let guard = self.per_dc.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        *k,
+                        DcStats {
+                            connections: v.connections.load(Ordering::Relaxed),
+                            bytes_in: v.bytes_in.load(Ordering::Relaxed),
+                            bytes_out: v.bytes_out.load(Ordering::Relaxed),
+                            errors: v.errors.load(Ordering::Relaxed),
+                        },
+                    )
+                })
+                .collect()
+        };
+
+        TgProxyStats {
+            intercepted: self.intercepted.load(Ordering::Relaxed),
+            passthrough: self.passthrough.load(Ordering::Relaxed),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            ws_connections: self.ws_connections.load(Ordering::Relaxed),
+            front: self.front.load(Ordering::Relaxed),
+            cf_worker: self.cf_worker.load(Ordering::Relaxed),
+            cf_h2: self.cf_h2.load(Ordering::Relaxed),
+            cf_ws: self.cf_ws.load(Ordering::Relaxed),
+            tcp_fallback: self.tcp_fallback.load(Ordering::Relaxed),
+            masked: self.masked.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            bytes_in: self.bytes_in.load(Ordering::Relaxed),
+            bytes_out: self.bytes_out.load(Ordering::Relaxed),
+            pool_hits: self.pool_hits.load(Ordering::Relaxed),
+            pool_misses: self.pool_misses.load(Ordering::Relaxed),
+            cf_pool_hits: self.cf_pool_hits.load(Ordering::Relaxed),
+            cf_pool_misses: self.cf_pool_misses.load(Ordering::Relaxed),
+            h2_requests: self.h2_requests.load(Ordering::Relaxed),
+            h2_errors: self.h2_errors.load(Ordering::Relaxed),
+            per_dc,
+        }
+    }
+
+    pub fn log(&self, level: LogLevel, target: &str, message: impl Into<String>) {
+        let raw_msg = message.into();
+        let censored = censor_domains(&raw_msg);
+        match level {
+            LogLevel::Trace => tracing::trace!(target = target, "{censored}"),
+            LogLevel::Debug => tracing::debug!(target = target, "{censored}"),
+            LogLevel::Info => tracing::info!(target = target, "{censored}"),
+            LogLevel::Warn => tracing::warn!(target = target, "{censored}"),
+            LogLevel::Error => tracing::error!(target = target, "{censored}"),
+        }
+
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let entry = LogEntry {
+            timestamp_ms,
+            level: level.as_str().to_string(),
+            target: target.to_string(),
+            message: censored,
+        };
+
+        let mut guard = self.logs.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= self.max_logs {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
+        let guard = self.logs.lock().unwrap_or_else(|p| p.into_inner());
+        if limit == 0 {
+            return Vec::new();
+        }
+        let skip = guard.len().saturating_sub(limit);
+        guard.iter().skip(skip).cloned().collect()
+    }
+}
+
+/// Redacts non-Telegram domain names in log messages (`DomainCensorFilter` parity).
+/// Replaces the second half of every label except the TLD with `*`.
+pub fn censor_domains(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let bytes = input.as_bytes();
+
+    while i < bytes.len() {
+        if is_domain_char(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_domain_char(bytes[i]) {
+                i += 1;
+            }
+            let token = &input[start..i];
+            if should_censor_domain(token) {
+                out.push_str(&mask_domain(token));
+            } else {
+                out.push_str(token);
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
+fn is_domain_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'.'
+}
+
+fn should_censor_domain(token: &str) -> bool {
+    if !token.contains('.') || token.starts_with('.') || token.ends_with('.') {
+        return false;
+    }
+    let labels: Vec<&str> = token.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    // Skip IPv4 / version numbers / empty labels
+    if labels
+        .iter()
+        .any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-'))
+    {
+        return false;
+    }
+    let tld = labels[labels.len() - 1].to_ascii_lowercase();
+    if tld.len() < 2 || !tld.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    // Exempt telegram.org (and subdomains) and .log (matching Flowseal/tg-ws-proxy)
+    let lower = token.to_ascii_lowercase();
+    if lower == "telegram.org" || lower.ends_with(".telegram.org") || lower.ends_with(".log") {
+        return false;
+    }
+    // At least one non-TLD label must contain an ASCII letter (avoid masking IP-like strings)
+    labels[..labels.len() - 1]
+        .iter()
+        .any(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+fn mask_domain(token: &str) -> String {
+    let labels: Vec<&str> = token.split('.').collect();
+    let last_idx = labels.len() - 1;
+    let mut masked = Vec::with_capacity(labels.len());
+    for (idx, label) in labels.iter().enumerate() {
+        if idx == last_idx {
+            masked.push((*label).to_string());
+        } else {
+            let chars: Vec<char> = label.chars().collect();
+            let half = chars.len() / 2;
+            let keep = chars.len() - half;
+            let mut s: String = chars[..keep].iter().collect();
+            for _ in 0..half {
+                s.push('*');
+            }
+            masked.push(s);
+        }
+    }
+    masked.join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ring_buffer_capacity_and_recent_limit() {
+        let m = TgProxyMetrics::new(3);
+        for i in 0..5 {
+            m.log(LogLevel::Info, "test", format!("msg-{i}"));
+        }
+        let all = m.recent_logs(10);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].message, "msg-2");
+        assert_eq!(all[2].message, "msg-4");
+
+        let one = m.recent_logs(1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].message, "msg-4");
+        assert!(m.recent_logs(0).is_empty());
+    }
+
+    #[test]
+    fn test_censor_domains_preserves_telegram_and_redacts_others() {
+        assert_eq!(
+            censor_domains("connecting to kws2.web.telegram.org via sprinthost.ru and 149.154.167.220"),
+            "connecting to kws2.web.telegram.org via sprin*****.ru and 149.154.167.220"
+        );
+        assert_eq!(
+            censor_domains("relay pclead.co.uk and shumd.log"),
+            "relay pcl***.c*.uk and shumd.log"
+        );
+    }
+
+    #[test]
+    fn test_metrics_counters_and_snapshot_json() {
+        let m = TgProxyMetrics::new(16);
+        m.inc_intercepted();
+        m.inc_passthrough();
+        m.inc_active();
+        m.inc_ws();
+        m.inc_front();
+        m.inc_cf_worker();
+        m.inc_cf_h2();
+        m.inc_cf_ws();
+        m.inc_tcp_fallback();
+        m.inc_masked();
+        m.record_dc_connection(2);
+        m.add_bytes_in(Some(2), 120);
+        m.add_bytes_out(Some(2), 240);
+        m.dec_active();
+
+        let snap = m.snapshot();
+        assert_eq!(snap.intercepted, 1);
+        assert_eq!(snap.passthrough, 1);
+        assert_eq!(snap.active_connections, 0);
+        assert_eq!(snap.ws_connections, 1);
+        assert_eq!(snap.front, 1);
+        assert_eq!(snap.cf_worker, 1);
+        assert_eq!(snap.cf_h2, 1);
+        assert_eq!(snap.cf_ws, 1);
+        assert_eq!(snap.tcp_fallback, 1);
+        assert_eq!(snap.masked, 1);
+        assert_eq!(snap.bytes_in, 120);
+        assert_eq!(snap.bytes_out, 240);
+        assert_eq!(snap.per_dc[&2].connections, 1);
+
+        let v = serde_json::to_value(&snap).expect("serialize stats");
+        assert_eq!(v["intercepted"], 1);
+        assert_eq!(v["ws_connections"], 1);
+        assert_eq!(v["per_dc"]["2"]["bytes_out"], 240);
+    }
+}

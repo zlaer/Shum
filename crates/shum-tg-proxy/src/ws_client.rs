@@ -1,0 +1,759 @@
+use std::io;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use bytes::{Buf, BytesMut};
+use rand::RngCore;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::verify_server_cert_signed_by_trust_anchor;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+
+use crate::error::{Result, TgProxyError};
+use crate::platform::OutboundConnector;
+
+pub const WS_MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
+pub const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+const OP_CONT: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xA;
+
+#[derive(Debug)]
+struct NoHostnameCheckVerifier {
+    roots: Arc<RootCertStore>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for NoHostnameCheckVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let cert = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(
+            &cert,
+            &self.roots,
+            intermediates,
+            now,
+            self.provider.signature_verification_algorithms.all,
+        )?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[derive(Clone)]
+pub struct TlsContexts {
+    pub ws_verified: Arc<ClientConfig>,
+    pub ws_no_hostname: Arc<ClientConfig>,
+    pub h2_verified: Arc<ClientConfig>,
+    pub h2_no_hostname: Arc<ClientConfig>,
+}
+
+impl TlsContexts {
+    pub fn new(custom_ca_pem: &[u8]) -> Result<Self> {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+        if !custom_ca_pem.is_empty() {
+            for cert_res in CertificateDer::pem_slice_iter(custom_ca_pem) {
+                let cert = cert_res
+                    .map_err(|e| TgProxyError::Tls(format!("invalid custom CA PEM: {e}")))?;
+                roots
+                    .add(cert)
+                    .map_err(|e| TgProxyError::Tls(format!("failed to add custom CA cert: {e}")))?;
+            }
+        }
+
+        let roots = Arc::new(roots);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+
+        let ws_verified = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TgProxyError::Tls(e.to_string()))?
+            .with_root_certificates((*roots).clone())
+            .with_no_client_auth();
+
+        let no_host_verifier = Arc::new(NoHostnameCheckVerifier {
+            roots: roots.clone(),
+            provider: provider.clone(),
+        });
+
+        let ws_no_hostname = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TgProxyError::Tls(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(no_host_verifier.clone())
+            .with_no_client_auth();
+
+        let mut h2_verified = ws_verified.clone();
+        h2_verified.alpn_protocols = vec![b"h2".to_vec()];
+
+        let mut h2_no_hostname = ws_no_hostname.clone();
+        h2_no_hostname.alpn_protocols = vec![b"h2".to_vec()];
+
+        Ok(Self {
+            ws_verified: Arc::new(ws_verified),
+            ws_no_hostname: Arc::new(ws_no_hostname),
+            h2_verified: Arc::new(h2_verified),
+            h2_no_hostname: Arc::new(h2_no_hostname),
+        })
+    }
+
+    pub fn connector(&self, check_hostname: bool, h2: bool) -> TlsConnector {
+        let cfg = match (h2, check_hostname) {
+            (false, true) => self.ws_verified.clone(),
+            (false, false) => self.ws_no_hostname.clone(),
+            (true, true) => self.h2_verified.clone(),
+            (true, false) => self.h2_no_hostname.clone(),
+        };
+        TlsConnector::from(cfg)
+    }
+}
+
+pub fn parse_server_name(name: &str) -> Result<ServerName<'static>> {
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(name.to_string())
+        .map_err(|e| TgProxyError::Tls(format!("invalid TLS SNI '{name}': {e}")))
+}
+
+pub enum WsStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for WsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            WsStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for WsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            WsStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            WsStream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            WsStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub struct WsConnectParams<'a> {
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub host_header: &'a str,
+    pub path: &'a str,
+    pub sni: Option<&'a str>,
+    pub secure: bool,
+    pub check_hostname: bool,
+    pub bypass_mark: u32,
+    pub timeout: Duration,
+}
+
+/// Pure-Rust RFC 6455 binary WebSocket client split into independent reader + mutex-protected writer
+/// so uplink sends and downlink reads (plus OP_PING -> OP_PONG) run concurrently.
+pub struct RawWebSocket {
+    reader: WsReader,
+    writer: Arc<Mutex<WsWriter>>,
+}
+
+pub struct WsReader {
+    inner: ReadHalf<WsStream>,
+    buf: BytesMut,
+    writer: Arc<Mutex<WsWriter>>,
+    closed: bool,
+}
+
+pub struct WsWriter {
+    inner: WriteHalf<WsStream>,
+    closed: bool,
+}
+
+impl RawWebSocket {
+    pub async fn connect(
+        connector: &dyn OutboundConnector,
+        tls: &TlsContexts,
+        params: WsConnectParams<'_>,
+    ) -> Result<Self> {
+        let timeout = params.timeout;
+        let fut = Self::connect_inner(connector, tls, params);
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| TgProxyError::Timeout)?
+    }
+
+    async fn connect_inner(
+        connector: &dyn OutboundConnector,
+        tls: &TlsContexts,
+        params: WsConnectParams<'_>,
+    ) -> Result<Self> {
+        let tcp = connector
+            .connect_host(params.target_host, params.target_port, params.bypass_mark)
+            .await?;
+
+        let mut stream = if params.secure {
+            let sni_str = params.sni.unwrap_or(params.host_header);
+            let server_name = parse_server_name(sni_str)?;
+            let tls_conn = tls.connector(params.check_hostname, false);
+            let tls_stream = tls_conn
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| TgProxyError::Tls(format!("TLS handshake failed: {e}")))?;
+            WsStream::Tls(Box::new(tls_stream))
+        } else {
+            WsStream::Plain(tcp)
+        };
+
+        let mut key_raw = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut key_raw);
+        let ws_key = BASE64.encode(key_raw);
+
+        let req = format!(
+            "GET {} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {}\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: binary\r\n\
+             \r\n",
+            params.path, params.host_header, ws_key
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+
+        let mut resp_buf = BytesMut::with_capacity(4096);
+        let header_end = loop {
+            if let Some(pos) = find_double_crlf(&resp_buf) {
+                break pos;
+            }
+            if resp_buf.len() > 16 * 1024 {
+                return Err(TgProxyError::WsProtocol(
+                    "HTTP upgrade response headers exceeded 16 KiB".into(),
+                ));
+            }
+            let n = stream.read_buf(&mut resp_buf).await?;
+            if n == 0 {
+                return Err(TgProxyError::WsProtocol(
+                    "EOF during WebSocket HTTP upgrade".into(),
+                ));
+            }
+        };
+
+        let header_bytes = &resp_buf[..header_end];
+        let mut parsed_headers = [httparse::EMPTY_HEADER; 64];
+        let mut resp = httparse::Response::new(&mut parsed_headers);
+        let status = match resp.parse(header_bytes) {
+            Ok(httparse::Status::Complete(_)) | Ok(httparse::Status::Partial) => resp.code,
+            Err(e) => {
+                return Err(TgProxyError::WsProtocol(format!(
+                    "malformed HTTP upgrade response: {e}"
+                )));
+            }
+        };
+
+        let status_code = status.ok_or_else(|| {
+            TgProxyError::WsProtocol("missing HTTP status code in WS upgrade".into())
+        })?;
+        let reason = resp.reason.unwrap_or("").to_string();
+
+        if status_code != 101 {
+            let mut location = None;
+            let mut retry_after_secs = None;
+            for h in resp.headers.iter() {
+                if h.name.eq_ignore_ascii_case("location") {
+                    location = Some(String::from_utf8_lossy(h.value).to_string());
+                } else if h.name.eq_ignore_ascii_case("retry-after") {
+                    if let Ok(s) = std::str::from_utf8(h.value) {
+                        retry_after_secs = s.trim().parse::<u64>().ok();
+                    }
+                }
+            }
+            return Err(TgProxyError::WsHandshake {
+                status: status_code,
+                reason,
+                location,
+                retry_after_secs,
+            });
+        }
+
+        resp_buf.advance(header_end);
+
+        let (read_half, write_half) = tokio::io::split(stream);
+        let writer = Arc::new(Mutex::new(WsWriter {
+            inner: write_half,
+            closed: false,
+        }));
+        let reader = WsReader {
+            inner: read_half,
+            buf: resp_buf,
+            writer: writer.clone(),
+            closed: false,
+        };
+
+        Ok(Self { reader, writer })
+    }
+
+    pub fn split(self) -> (WsReader, Arc<Mutex<WsWriter>>) {
+        (self.reader, self.writer)
+    }
+
+    pub async fn send_binary(&self, data: &[u8]) -> Result<()> {
+        let mut w = self.writer.lock().await;
+        w.send_binary(data).await
+    }
+
+    pub async fn recv_message(&mut self) -> Result<Option<Vec<u8>>> {
+        self.reader.recv_message().await
+    }
+
+    pub async fn close(&self) {
+        let mut w = self.writer.lock().await;
+        w.close(1000).await;
+    }
+}
+
+impl WsWriter {
+    pub async fn send_binary(&mut self, data: &[u8]) -> Result<()> {
+        self.send_frame(OP_BINARY, data).await
+    }
+
+    pub async fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
+        self.send_frame(OP_PONG, payload).await
+    }
+
+    pub async fn close(&mut self, code: u16) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let payload = code.to_be_bytes();
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.send_frame(OP_CLOSE, &payload)).await;
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.inner.shutdown()).await;
+    }
+
+    async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+        let len = payload.len();
+        let mut header = Vec::with_capacity(14);
+        header.push(0x80 | (opcode & 0x0F)); // FIN=1
+
+        if len < 126 {
+            header.push(0x80 | (len as u8));
+        } else if len <= 0xFFFF {
+            header.push(0x80 | 126);
+            header.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            header.push(0x80 | 127);
+            header.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+
+        let mut mask = [0u8; 4];
+        rand::thread_rng().fill_bytes(&mut mask);
+        header.extend_from_slice(&mask);
+
+        let mut masked = payload.to_vec();
+        for (i, b) in masked.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+
+        self.inner.write_all(&header).await?;
+        if !masked.is_empty() {
+            self.inner.write_all(&masked).await?;
+        }
+        self.inner.flush().await?;
+        Ok(())
+    }
+}
+
+impl WsReader {
+    pub async fn recv_message(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.closed {
+            return Ok(None);
+        }
+
+        let mut fragmented: Option<Vec<u8>> = None;
+
+        loop {
+            let Some((fin, opcode, payload)) = self.read_frame().await? else {
+                self.closed = true;
+                return Ok(None);
+            };
+
+            match opcode {
+                OP_PING => {
+                    let mut w = self.writer.lock().await;
+                    let _ = w.send_pong(&payload).await;
+                }
+                OP_PONG => {}
+                OP_CLOSE => {
+                    self.closed = true;
+                    let mut w = self.writer.lock().await;
+                    if !w.closed {
+                        w.closed = true;
+                        let echo = if payload.len() >= 2 {
+                            &payload[..2]
+                        } else {
+                            &[]
+                        };
+                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, w.send_frame(OP_CLOSE, echo))
+                            .await;
+                    }
+                    return Ok(None);
+                }
+                OP_BINARY | OP_TEXT => {
+                    if fragmented.is_some() {
+                        return Err(TgProxyError::WsProtocol(
+                            "unexpected new data frame while fragmented message pending".into(),
+                        ));
+                    }
+                    if fin {
+                        return Ok(Some(payload));
+                    }
+                    fragmented = Some(payload);
+                }
+                OP_CONT => {
+                    let Some(ref mut acc) = fragmented else {
+                        return Err(TgProxyError::WsProtocol(
+                            "unexpected continuation frame without initial data frame".into(),
+                        ));
+                    };
+                    if acc.len().saturating_add(payload.len()) > WS_MAX_MESSAGE_LEN {
+                        return Err(TgProxyError::WsProtocol(format!(
+                            "fragmented WS message exceeds {WS_MAX_MESSAGE_LEN} bytes"
+                        )));
+                    }
+                    acc.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(fragmented.take());
+                    }
+                }
+                other => {
+                    return Err(TgProxyError::WsProtocol(format!(
+                        "unsupported WebSocket opcode 0x{other:02x}"
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn read_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>> {
+        let mut hdr = [0u8; 2];
+        if !self.read_exact_buf(&mut hdr).await? {
+            return Ok(None);
+        }
+
+        let fin = (hdr[0] & 0x80) != 0;
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len7 = hdr[1] & 0x7F;
+
+        let payload_len: usize = if len7 < 126 {
+            len7 as usize
+        } else if len7 == 126 {
+            let mut ext = [0u8; 2];
+            if !self.read_exact_buf(&mut ext).await? {
+                return Ok(None);
+            }
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            if !self.read_exact_buf(&mut ext).await? {
+                return Ok(None);
+            }
+            let len64 = u64::from_be_bytes(ext);
+            if len64 > WS_MAX_MESSAGE_LEN as u64 {
+                return Err(TgProxyError::WsProtocol(format!(
+                    "WS frame length {len64} exceeds {WS_MAX_MESSAGE_LEN}"
+                )));
+            }
+            len64 as usize
+        };
+
+        if payload_len > WS_MAX_MESSAGE_LEN {
+            return Err(TgProxyError::WsProtocol(format!(
+                "WS frame length {payload_len} exceeds {WS_MAX_MESSAGE_LEN}"
+            )));
+        }
+
+        let mask_key = if masked {
+            let mut mk = [0u8; 4];
+            if !self.read_exact_buf(&mut mk).await? {
+                return Ok(None);
+            }
+            Some(mk)
+        } else {
+            None
+        };
+
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 && !self.read_exact_buf(&mut payload).await? {
+            return Ok(None);
+        }
+
+        if let Some(mk) = mask_key {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mk[i & 3];
+            }
+        }
+
+        Ok(Some((fin, opcode, payload)))
+    }
+
+    async fn read_exact_buf(&mut self, dst: &mut [u8]) -> Result<bool> {
+        let mut filled = 0usize;
+        while filled < dst.len() {
+            if !self.buf.is_empty() {
+                let take = (dst.len() - filled).min(self.buf.len());
+                dst[filled..filled + take].copy_from_slice(&self.buf[..take]);
+                self.buf.advance(take);
+                filled += take;
+                continue;
+            }
+            let n = self.inner.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(TgProxyError::WsProtocol(
+                    "unexpected EOF inside WebSocket frame".into(),
+                ));
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Socket2OutboundConnector;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_raw_websocket_upgrade_ping_pong_and_fragmentation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = vec![0u8; 2048];
+            let mut total = 0;
+            loop {
+                let n = sock.read(&mut req[total..]).await.unwrap();
+                total += n;
+                if req[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_str = String::from_utf8_lossy(&req[..total]);
+            assert!(req_str.contains("GET /apiws HTTP/1.1\r\n"));
+            assert!(req_str.contains("Host: kws2.web.telegram.org\r\n"));
+            assert!(req_str.contains("Sec-WebSocket-Protocol: binary\r\n"));
+            assert!(!req_str.contains("User-Agent:"));
+
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            // Read client masked binary frame
+            let mut hdr = [0u8; 6];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x82);
+            let len = (hdr[1] & 0x7F) as usize;
+            let mask = [hdr[2], hdr[3], hdr[4], hdr[5]];
+            let mut payload = vec![0u8; len];
+            sock.read_exact(&mut payload).await.unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            assert_eq!(&payload, b"HELLO_WS");
+
+            // Send unsolicited OP_PING
+            sock.write_all(&[0x89, 0x04, b'P', b'I', b'N', b'G'])
+                .await
+                .unwrap();
+
+            // Read masked OP_PONG
+            let mut pong_hdr = [0u8; 6];
+            sock.read_exact(&mut pong_hdr).await.unwrap();
+            assert_eq!(pong_hdr[0], 0x8A);
+            let plen = (pong_hdr[1] & 0x7F) as usize;
+            let pmask = [pong_hdr[2], pong_hdr[3], pong_hdr[4], pong_hdr[5]];
+            let mut pdata = vec![0u8; plen];
+            sock.read_exact(&mut pdata).await.unwrap();
+            for (i, b) in pdata.iter_mut().enumerate() {
+                *b ^= pmask[i & 3];
+            }
+            assert_eq!(&pdata, b"PING");
+
+            // Send fragmented binary message: "FRAG" + "_MENTED"
+            sock.write_all(&[0x02, 0x04, b'F', b'R', b'A', b'G'])
+                .await
+                .unwrap();
+            sock.write_all(&[0x80, 0x07, b'_', b'M', b'E', b'N', b'T', b'E', b'D'])
+                .await
+                .unwrap();
+            // Send OP_CLOSE
+            sock.write_all(&[0x88, 0x02, 0x03, 0xE8]).await.unwrap();
+        });
+
+        let connector = Socket2OutboundConnector::default();
+        let tls = TlsContexts::new(&[]).unwrap();
+        let mut ws = RawWebSocket::connect(
+            &connector,
+            &tls,
+            WsConnectParams {
+                target_host: "127.0.0.1",
+                target_port: addr.port(),
+                host_header: "kws2.web.telegram.org",
+                path: "/apiws",
+                sni: None,
+                secure: false,
+                check_hostname: false,
+                bypass_mark: 0,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+
+        ws.send_binary(b"HELLO_WS").await.unwrap();
+        let msg = ws.recv_message().await.unwrap().unwrap();
+        assert_eq!(&msg, b"FRAG_MENTED");
+        assert_eq!(ws.recv_message().await.unwrap(), None);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_raw_websocket_302_handshake_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: https://telegram.org/\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+        });
+
+        let connector = Socket2OutboundConnector::default();
+        let tls = TlsContexts::new(&[]).unwrap();
+        let err = RawWebSocket::connect(
+            &connector,
+            &tls,
+            WsConnectParams {
+                target_host: "127.0.0.1",
+                target_port: addr.port(),
+                host_header: "kws2.web.telegram.org",
+                path: "/apiws",
+                sni: None,
+                secure: false,
+                check_hostname: false,
+                bypass_mark: 0,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .err()
+        .expect("expected 302 WsHandshake error");
+
+        match err {
+            TgProxyError::WsHandshake {
+                status, location, ..
+            } => {
+                assert_eq!(status, 302);
+                assert_eq!(location.as_deref(), Some("https://telegram.org/"));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+}

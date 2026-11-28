@@ -1,0 +1,517 @@
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use aes::cipher::StreamCipher;
+use rand::Rng;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+
+use crate::bridge::{dispatch_and_bridge, ClientBridgeContext};
+use crate::fake_tls::{
+    build_server_hello, mask_tls_probe, now_unix_secs, parse_client_hello, pick_appdata_len,
+    send_http_301_redirect, verify_client_hello, FakeTlsStream, ReplayCache,
+    TLS_RECORD_HANDSHAKE,
+};
+use crate::metrics::{LogLevel, TgProxyMetrics};
+use crate::mtproto::{decode_dc_idx, ip_to_dc, parse_client_obfs2, ParsedSecret};
+use crate::platform::{OriginalDstResolver, OutboundConnector, TgProxyRuntimeOverrides};
+use crate::transport::TransportManager;
+
+const PEEK_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const DRAIN_LIMIT_BYTES: usize = 64 * 1024;
+
+struct ActiveConnGuard {
+    metrics: Arc<TgProxyMetrics>,
+}
+
+impl ActiveConnGuard {
+    fn new(metrics: Arc<TgProxyMetrics>) -> Self {
+        metrics.inc_active();
+        Self { metrics }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.metrics.dec_active();
+    }
+}
+
+/// AsyncRead + AsyncWrite adapter prepending already-read bytes ahead of `inner`.
+pub struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    pub fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let avail = &self.prefix[self.pos..];
+            let take = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..take]);
+            self.pos += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub fn looks_like_http(buf: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"GET ", b"POST", b"HEAD", b"OPTI", b"PUT ", b"DELE", b"CONN", b"TRAC", b"PATC",
+    ];
+    PREFIXES
+        .iter()
+        .any(|p| buf.len() >= p.len() && &buf[..p.len()] == *p)
+}
+
+pub fn looks_like_tls_client_hello(buf: &[u8]) -> bool {
+    buf.len() >= 6 && buf[0] == TLS_RECORD_HANDSHAKE && buf[1] == 0x03 && buf[5] == 0x01
+}
+
+pub async fn handle_transparent_conn(
+    mut stream: TcpStream,
+    resolver: Arc<dyn OriginalDstResolver>,
+    connector: Arc<dyn OutboundConnector>,
+    tm: Arc<TransportManager>,
+    metrics: Arc<TgProxyMetrics>,
+    overrides: TgProxyRuntimeOverrides,
+) {
+    let _guard = ActiveConnGuard::new(metrics.clone());
+    let _ = stream.set_nodelay(true);
+
+    let orig_dst = match resolver.resolve(&stream) {
+        Ok(Some(addr)) => addr,
+        Ok(None) => {
+            metrics.log(
+                LogLevel::Warn,
+                "router",
+                "rejected transparent connection with missing/self-loop original destination",
+            );
+            let _ = stream.shutdown().await;
+            return;
+        }
+        Err(e) => {
+            metrics.inc_errors();
+            metrics.log(
+                LogLevel::Warn,
+                "router",
+                format!("original destination lookup failed: {e}"),
+            );
+            let _ = stream.shutdown().await;
+            return;
+        }
+    };
+
+    let mut peek_buf = Vec::with_capacity(64);
+    let mut tmp = [0u8; 64];
+    let deadline = tokio::time::Instant::now() + PEEK_TIMEOUT;
+    let mut saw_eof = false;
+
+    loop {
+        if peek_buf.len() >= 64
+            || looks_like_tls_client_hello(&peek_buf)
+            || looks_like_http(&peek_buf)
+        {
+            break;
+        }
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        let need = 64 - peek_buf.len();
+        match tokio::time::timeout(remain, stream.read(&mut tmp[..need])).await {
+            Ok(Ok(0)) => {
+                saw_eof = true;
+                break;
+            }
+            Ok(Ok(n)) => {
+                peek_buf.extend_from_slice(&tmp[..n]);
+            }
+            Ok(Err(e)) => {
+                metrics.log(
+                    LogLevel::Debug,
+                    "router",
+                    format!("transparent peek read error from {orig_dst}: {e}"),
+                );
+                return;
+            }
+            Err(_) => break,
+        }
+    }
+
+    if peek_buf.is_empty() && saw_eof {
+        return;
+    }
+
+    if peek_buf.len() >= 64 && !looks_like_tls_client_hello(&peek_buf) && !looks_like_http(&peek_buf)
+    {
+        let hs: [u8; 64] = peek_buf[..64].try_into().expect("64B slice");
+        if let Some(mut parsed) = parse_client_obfs2(&hs, None) {
+            let mut dc = decode_dc_idx(parsed.dc_idx, overrides.force_test_dc);
+            if dc.dc_id == 0 {
+                if let Some((mapped_dc, mapped_test)) = ip_to_dc(orig_dst.ip()) {
+                    dc.dc_id = mapped_dc;
+                    dc.is_test_dc = dc.is_test_dc || mapped_test;
+                } else {
+                    metrics.log(
+                        LogLevel::Debug,
+                        "router",
+                        format!(
+                            "dc_idx=0 for unmapped IP {orig_dst}, falling back to transparent passthrough"
+                        ),
+                    );
+                    passthrough_stream(
+                        stream,
+                        peek_buf,
+                        orig_dst,
+                        connector.as_ref(),
+                        tm.cfg().bypass_mark,
+                        &metrics,
+                    )
+                    .await;
+                    return;
+                }
+            }
+
+            metrics.inc_intercepted();
+            let mut extra = peek_buf[64..].to_vec();
+            if !extra.is_empty() {
+                parsed.clt_dec.apply_keystream(&mut extra);
+            }
+            let ctx = ClientBridgeContext {
+                stream,
+                initial_plain: extra,
+                proto_tag: parsed.proto_tag,
+                dc,
+                clt_dec: parsed.clt_dec,
+                clt_enc: parsed.clt_enc,
+            };
+            let _ = dispatch_and_bridge(tm, metrics, ctx).await;
+            return;
+        }
+    }
+
+    // TLS ClientHello, HTTP, short, or unrecognized -> transparent passthrough to original dst
+    passthrough_stream(
+        stream,
+        peek_buf,
+        orig_dst,
+        connector.as_ref(),
+        tm.cfg().bypass_mark,
+        &metrics,
+    )
+    .await;
+}
+
+async fn passthrough_stream(
+    mut client: TcpStream,
+    peeked: Vec<u8>,
+    orig_dst: SocketAddr,
+    connector: &dyn OutboundConnector,
+    bypass_mark: u32,
+    metrics: &TgProxyMetrics,
+) {
+    metrics.inc_passthrough();
+    metrics.log(
+        LogLevel::Debug,
+        "passthrough",
+        format!("transparent passthrough to {orig_dst} ({} peeked bytes)", peeked.len()),
+    );
+
+    let mut upstream = match tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(orig_dst, bypass_mark),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            metrics.inc_errors();
+            metrics.log(
+                LogLevel::Debug,
+                "passthrough",
+                format!("passthrough connect to {orig_dst} failed: {e}"),
+            );
+            let _ = client.shutdown().await;
+            return;
+        }
+        Err(_) => {
+            metrics.inc_errors();
+            let _ = client.shutdown().await;
+            return;
+        }
+    };
+
+    let _ = upstream.set_nodelay(true);
+    if !peeked.is_empty() {
+        metrics.add_bytes_in(None, peeked.len() as u64);
+        if upstream.write_all(&peeked).await.is_err() || upstream.flush().await.is_err() {
+            metrics.inc_errors();
+            return;
+        }
+    }
+
+    match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+        Ok((up, down)) => {
+            metrics.add_bytes_in(None, up);
+            metrics.add_bytes_out(None, down);
+        }
+        Err(_) => {
+            // Normal reset / half-close errors can happen on passthrough TCP
+        }
+    }
+}
+
+pub struct ExplicitConnState {
+    pub parsed_secret: ParsedSecret,
+    pub replay_cache: Arc<ReplayCache>,
+    pub profiled_appdata_len: Option<usize>,
+    pub connector: Arc<dyn OutboundConnector>,
+    pub tm: Arc<TransportManager>,
+    pub metrics: Arc<TgProxyMetrics>,
+    pub overrides: TgProxyRuntimeOverrides,
+}
+
+pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConnState>) {
+    let _guard = ActiveConnGuard::new(state.metrics.clone());
+    let _ = stream.set_nodelay(true);
+
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(HANDSHAKE_READ_TIMEOUT, stream.read_exact(&mut first)).await {
+        Ok(Ok(_)) => {}
+        _ => return,
+    }
+
+    let (secret_bytes, fake_tls_domain): (Option<[u8; 16]>, String) = match &state.parsed_secret {
+        ParsedSecret::Raw => (None, state.tm.cfg().fake_tls_domain.trim().to_string()),
+        ParsedSecret::Dd(sec) => (Some(*sec), state.tm.cfg().fake_tls_domain.trim().to_string()),
+        ParsedSecret::Ee { secret, domain } => (Some(*secret), domain.clone()),
+    };
+
+    if first[0] == TLS_RECORD_HANDSHAKE {
+        let mut hdr_tail = [0u8; 4];
+        if tokio::time::timeout(HANDSHAKE_READ_TIMEOUT, stream.read_exact(&mut hdr_tail))
+            .await
+            .is_err_and(|_| true)
+        {
+            return;
+        }
+        let rec_len = u16::from_be_bytes([hdr_tail[2], hdr_tail[3]]) as usize;
+        if rec_len > 18_432 {
+            return;
+        }
+        let mut client_hello = Vec::with_capacity(5 + rec_len);
+        client_hello.push(first[0]);
+        client_hello.extend_from_slice(&hdr_tail);
+        client_hello.resize(5 + rec_len, 0);
+        if !matches!(
+            tokio::time::timeout(
+                HANDSHAKE_READ_TIMEOUT,
+                stream.read_exact(&mut client_hello[5..]),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            return;
+        }
+
+        if let Some(sec) = secret_bytes {
+            if let Some(verified) = verify_client_hello(&client_hello, &sec, now_unix_secs()) {
+                if state.replay_cache.check_and_insert(verified.client_random) {
+                    let info = parse_client_hello(&client_hello);
+                    let delay_ms = rand::thread_rng().gen_range(8..=24);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let app_len = pick_appdata_len(state.profiled_appdata_len);
+                    let sh_flight = build_server_hello(
+                        &info,
+                        &verified.client_random,
+                        &verified.session_id,
+                        &sec,
+                        app_len,
+                    );
+                    if stream.write_all(&sh_flight).await.is_err() || stream.flush().await.is_err()
+                    {
+                        return;
+                    }
+
+                    let mut tls_stream = FakeTlsStream::new(stream);
+                    let mut hs = [0u8; 64];
+                    if !matches!(
+                        tokio::time::timeout(HANDSHAKE_READ_TIMEOUT, tls_stream.read_exact(&mut hs))
+                            .await,
+                        Ok(Ok(_))
+                    ) {
+                        return;
+                    }
+
+                    let Some(parsed) = parse_client_obfs2(&hs, Some(&sec)) else {
+                        drain_and_close(tls_stream).await;
+                        return;
+                    };
+                    let dc = decode_dc_idx(parsed.dc_idx, state.overrides.force_test_dc);
+                    if dc.dc_id == 0 {
+                        drain_and_close(tls_stream).await;
+                        return;
+                    }
+
+                    state.metrics.inc_intercepted();
+                    let ctx = ClientBridgeContext {
+                        stream: tls_stream,
+                        initial_plain: Vec::new(),
+                        proto_tag: parsed.proto_tag,
+                        dc,
+                        clt_dec: parsed.clt_dec,
+                        clt_enc: parsed.clt_enc,
+                    };
+                    let _ = dispatch_and_bridge(state.tm.clone(), state.metrics.clone(), ctx).await;
+                    return;
+                }
+            }
+        }
+
+        // Invalid or replayed Fake-TLS ClientHello -> active-probe masking
+        state.metrics.inc_masked();
+        if !fake_tls_domain.is_empty() || state.overrides.mask_addr.is_some() {
+            state.metrics.log(
+                LogLevel::Info,
+                "fake_tls",
+                format!("masking unauthenticated/replayed TLS probe to {fake_tls_domain}"),
+            );
+            let _ = mask_tls_probe(
+                stream,
+                &client_hello,
+                &fake_tls_domain,
+                state.overrides.mask_addr,
+                state.connector.as_ref(),
+                state.tm.cfg().bypass_mark,
+            )
+            .await;
+        }
+        return;
+    }
+
+    // Non-0x16 on explicit port: could be HTTP probe (301 redirect) or dd obfuscated2 (64B)
+    let mut buf = Vec::with_capacity(64);
+    buf.push(first[0]);
+    let mut tmp = [0u8; 64];
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_READ_TIMEOUT;
+
+    while buf.len() < 64 {
+        if looks_like_http(&buf) {
+            if !fake_tls_domain.is_empty() {
+                state.metrics.inc_masked();
+                let _ = send_http_301_redirect(&mut stream, &fake_tls_domain).await;
+            }
+            return;
+        }
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return;
+        }
+        let need = 64 - buf.len();
+        match tokio::time::timeout(remain, stream.read(&mut tmp[..need])).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+
+    let hs: [u8; 64] = buf[..64].try_into().expect("64B slice");
+    if let Some(mut parsed) = parse_client_obfs2(&hs, secret_bytes.as_ref()) {
+        let dc = decode_dc_idx(parsed.dc_idx, state.overrides.force_test_dc);
+        if dc.dc_id == 0 {
+            drain_and_close(stream).await;
+            return;
+        }
+        state.metrics.inc_intercepted();
+        let mut extra = buf[64..].to_vec();
+        if !extra.is_empty() {
+            parsed.clt_dec.apply_keystream(&mut extra);
+        }
+        let ctx = ClientBridgeContext {
+            stream,
+            initial_plain: extra,
+            proto_tag: parsed.proto_tag,
+            dc,
+            clt_dec: parsed.clt_dec,
+            clt_enc: parsed.clt_enc,
+        };
+        let _ = dispatch_and_bridge(state.tm.clone(), state.metrics.clone(), ctx).await;
+        return;
+    }
+
+    if looks_like_http(&buf) && !fake_tls_domain.is_empty() {
+        state.metrics.inc_masked();
+        let _ = send_http_301_redirect(&mut stream, &fake_tls_domain).await;
+        return;
+    }
+
+    drain_and_close(stream).await;
+}
+
+async fn drain_and_close<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
+    let mut sink = [0u8; 4096];
+    let mut total = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while total < DRAIN_LIMIT_BYTES {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remain, stream.read(&mut sink)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => total += n,
+        }
+    }
+    let _ = stream.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_looks_like_tls_client_hello_requires_6_bytes_and_handshake_type() {
+        assert!(looks_like_tls_client_hello(&[0x16, 0x03, 0x01, 0x00, 0x10, 0x01]));
+        assert!(!looks_like_tls_client_hello(&[0x16, 0x03, 0x01]));
+        assert!(!looks_like_tls_client_hello(&[0x16, 0x03, 0x09, 0x00, 0x10, 0x42]));
+    }
+}

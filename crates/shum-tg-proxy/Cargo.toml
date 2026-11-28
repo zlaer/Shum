@@ -1,0 +1,38 @@
+[package]
+name = "shum-tg-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Transparent LAN and explicit MTProto over WebSocket/HTTP2/Cloudflare proxy for Shum"
+
+[dependencies]
+shum-core = { path = "../shum-core" }
+aes = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+ctr = { workspace = true }
+h2 = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+httparse = { workspace = true }
+ipnet = { workspace = true }
+libc = { workspace = true }
+rand = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+ring = "0.17"
