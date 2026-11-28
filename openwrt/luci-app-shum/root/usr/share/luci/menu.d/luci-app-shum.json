@@ -1,0 +1,28 @@
+{
+  "admin/services/shum": {
+    "title": "Shum",
+    "order": 90,
+    "action": { "type": "firstchild" },
+    "depends": { "acl": ["luci-app-shum"] }
+  },
+  "admin/services/shum/status": {
+    "title": "Status",
+    "action": { "type": "view", "path": "shum/status" },
+    "depends": { "acl": ["luci-app-shum"] }
+  },
+  "admin/services/shum/settings": {
+    "title": "Settings",
+    "action": { "type": "view", "path": "shum/settings" },
+    "depends": { "acl": ["luci-app-shum"] }
+  },
+  "admin/services/shum/lists": {
+    "title": "Lists",
+    "action": { "type": "view", "path": "shum/lists" },
+    "depends": { "acl": ["luci-app-shum"] }
+  },
+  "admin/services/shum/logs": {
+    "title": "Logs",
+    "action": { "type": "view", "path": "shum/logs" },
+    "depends": { "acl": ["luci-app-shum"] }
+  }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "shumd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "OpenWrt service daemon and CLI for Shum"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+ipnet = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shum-core = { path = "../shum-core" }
+shum-tg-proxy = { path = "../shum-tg-proxy" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[[bin]]
+name = "shumd"
+path = "src/bin/shumd.rs"
+
+[[bin]]
+name = "shumctl"
+path = "src/bin/shumctl.rs"

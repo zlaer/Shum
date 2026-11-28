@@ -1,0 +1,260 @@
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::Command as StdCommand;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use shum_core::{ListKind, ListManager, PresetCatalog};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "shumctl",
+    version,
+    about = "Manage Shum services and configuration"
+)]
+struct Cli {
+    #[arg(long, global = true, default_value = "/etc/config/shum")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Apply {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Reload,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Presets {
+        #[arg(long)]
+        json: bool,
+    },
+    Lists {
+        #[command(subcommand)]
+        action: Option<ListAction>,
+        #[arg(long)]
+        json: bool,
+    },
+    Logs {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    NftGen,
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ListAction {
+    Get {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Set {
+        name: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Presets { json: as_json } => {
+            if as_json {
+                let fakes = shum_core::FAKE_BLOBS
+                    .iter()
+                    .map(|b| json!({"name": b.filename, "size": b.bytes.len()}))
+                    .collect::<Vec<_>>();
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &json!({"presets": PresetCatalog::all(), "fakes": fakes})
+                    )?
+                );
+            } else {
+                print!("{}", shumd::human_presets());
+            }
+        }
+        Command::Status { json: as_json } => {
+            let cfg = shumd::load_config(&cli.config)?;
+            let path = cfg.global.run_dir.join("status.json");
+            let value = if path.is_file() {
+                match fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                {
+                    Some(v) => v,
+                    None => json!({"running": false, "error": "status.json is malformed"}),
+                }
+            } else {
+                serde_json::to_value(shumd::DaemonStatus::stopped(&cfg))?
+            };
+            if as_json {
+                println!("{}", serde_json::to_string(&value)?);
+            } else {
+                println!("{}", value);
+            }
+        }
+        Command::Doctor { json: as_json } => {
+            let cfg = shumd::load_config(&cli.config)?;
+            let report = shumd::doctor(&cfg);
+            if as_json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        }
+        Command::NftGen => {
+            let cfg = shumd::load_config(&cli.config)?;
+            print!("{}", shumd::render_nft(&cfg)?);
+        }
+        Command::Apply { dry_run } => {
+            let cfg = shumd::load_config(&cli.config)?;
+            let nft = shumd::render_nft(&cfg)?;
+            if dry_run {
+                println!(
+                    "configuration valid; nftables plan generated ({} bytes)",
+                    nft.len()
+                );
+            } else {
+                run_service("reload")?;
+            }
+        }
+        Command::Reload => run_service("reload")?,
+        Command::Lists {
+            action,
+            json: as_json,
+        } => {
+            let cfg = shumd::load_config(&cli.config)?;
+            let lm = ListManager::new(&cfg.global.lists_dir);
+            lm.ensure_defaults()?;
+            match action {
+                Some(ListAction::Get {
+                    name,
+                    json: as_json,
+                }) => {
+                    let content = shumd::list_text(&cfg, &name)?;
+                    if as_json {
+                        let line_count = content
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .count();
+                        println!(
+                            "{}",
+                            serde_json::to_string(
+                                &json!({"name": name, "content": content, "line_count": line_count})
+                            )?
+                        );
+                    } else {
+                        print!("{content}");
+                    }
+                }
+                Some(ListAction::Set { name, file }) => {
+                    let mut text = String::new();
+                    fs::File::open(&file)?.read_to_string(&mut text)?;
+                    shumd::save_list(&cfg, &name, &text)?;
+                    println!("saved {name}");
+                }
+                None if as_json => {
+                    println!("{}", serde_json::to_string(&shumd::list_payload(&cfg)?)?)
+                }
+                None => {
+                    for kind in ListKind::all() {
+                        println!("{}", kind.filename());
+                    }
+                }
+            }
+        }
+        Command::Logs {
+            json: as_json,
+            limit,
+            source,
+        } => {
+            let cfg = shumd::load_config(&cli.config)?;
+            let path = cfg.global.run_dir.join("shum.log");
+            let mut lines = if let Ok(output) = StdCommand::new("logread").output() {
+                if output.status.success() {
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .filter(|line| {
+                            line.to_ascii_lowercase().contains("shum")
+                                || line.to_ascii_lowercase().contains("nfqws2")
+                        })
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                } else if path.is_file() {
+                    fs::read_to_string(path)?
+                        .lines()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
+            } else if path.is_file() {
+                fs::read_to_string(path)?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let source = source.as_deref().unwrap_or("all");
+            if source != "all" {
+                lines.retain(|line| match source {
+                    "shumd" => line.contains("shumd"),
+                    "nfqws2" => line.contains("nfqws2"),
+                    "tg" => line.contains("[tg]") || line.contains("tg_proxy"),
+                    "logread" => true,
+                    _ => false,
+                });
+            }
+            if limit < lines.len() {
+                lines = lines.split_off(lines.len() - limit);
+            }
+            if as_json {
+                println!("{}", serde_json::to_string(&json!({"lines": lines}))?);
+            } else {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_service(action: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = StdCommand::new("/etc/init.d/shum")
+            .arg(action)
+            .status()
+            .context("calling /etc/init.d/shum")?;
+        if !status.success() {
+            anyhow::bail!("service command exited with {status}");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = action;
+        anyhow::bail!(
+            "service control is available on OpenWrt only; use --dry-run for offline validation"
+        );
+    }
+    Ok(())
+}

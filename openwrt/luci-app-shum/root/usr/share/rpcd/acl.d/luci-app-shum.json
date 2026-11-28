@@ -1,0 +1,17 @@
+{
+  "luci-app-shum": {
+    "description": "Shum status and configuration",
+    "read": {
+      "uci": ["shum"],
+      "ubus": {
+        "luci.shum": ["list", "status", "presets", "get_list", "logs"]
+      }
+    },
+    "write": {
+      "uci": ["shum"],
+      "ubus": {
+        "luci.shum": ["save_list", "action"]
+      }
+    }
+  }
+}

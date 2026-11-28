@@ -1,0 +1,48 @@
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=shum
+PKG_VERSION:=0.1.0
+PKG_RELEASE:=1
+PKG_LICENSE:=MIT
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
+PKG_INSTALL:=1
+RUST_TARGET:=aarch64-unknown-linux-musl
+RUST_ARCH:=aarch64
+PROJECT_ROOT:=$(abspath $(CURDIR)/../..)
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/shum
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=Shum DPI and Telegram network service
+  DEPENDS:=+nftables +kmod-nft-queue +libustream-wolfssl
+endef
+
+define Package/shum/description
+Rust daemon and LuCI support for zapret2 strategies and transparent Telegram routing.
+endef
+
+define Build/Prepare
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	$(CP) $(PROJECT_ROOT)/Cargo.toml $(PROJECT_ROOT)/Cargo.lock $(PKG_BUILD_DIR)/
+	$(CP) $(PROJECT_ROOT)/crates $(PROJECT_ROOT)/vendor $(PROJECT_ROOT)/dist $(PROJECT_ROOT)/lua $(PKG_BUILD_DIR)/
+endef
+
+define Build/Compile
+	cd $(PKG_BUILD_DIR) && cargo build --release --target $(RUST_TARGET)
+endef
+
+define Package/shum/install
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/config $(1)/etc/init.d $(1)/etc/hotplug.d/iface $(1)/usr/share/shum
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/shumd $(1)/usr/bin/shumd
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/shumctl $(1)/usr/bin/shumctl
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dist/$(RUST_ARCH)/nfqws2 $(1)/usr/bin/nfqws2
+	$(INSTALL_CONF) ./files/shum.config $(1)/etc/config/shum
+	$(INSTALL_BIN) ./files/shum.init $(1)/etc/init.d/shum
+	$(INSTALL_BIN) ./files/90-shum $(1)/etc/hotplug.d/iface/90-shum
+	$(CP) $(PKG_BUILD_DIR)/dist/$(RUST_ARCH)/lua $(1)/usr/share/shum/
+	$(CP) $(PKG_BUILD_DIR)/dist/$(RUST_ARCH)/bin $(1)/usr/share/shum/
+endef
+
+$(eval $(call BuildPackage,shum))

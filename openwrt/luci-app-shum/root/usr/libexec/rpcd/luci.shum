@@ -1,0 +1,102 @@
+#!/bin/sh
+# rpcd plugin for LuCI. Inputs are JSON and all external calls use fixed argv.
+
+methods='{"list":{"no_params":true},"status":{"no_params":true},"presets":{"no_params":true},"get_list":{"name":"string"},"save_list":{"name":"string","content":"string"},"action":{"op":"string"},"logs":{"source":"string","limit":"integer"}}'
+
+case "$1" in
+	list)
+		printf '%s\n' "$methods"
+		exit 0
+		;;
+	call)
+		method=${2-}
+		;;
+	*)
+		printf '{"ok":false,"error":"unknown rpcd command"}\n'
+		exit 1
+		;;
+esac
+
+payload=$(dd bs=262145 count=1 2>/dev/null)
+if [ "${#payload}" -gt 262144 ]; then
+	printf '{"ok":false,"error":"JSON request exceeds 256 KiB limit"}\n'
+	exit 1
+fi
+JSON_PY=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+if ! command -v jsonfilter >/dev/null 2>&1; then
+	[ -n "$JSON_PY" ] || { printf '{"ok":false,"error":"JSON parser is unavailable"}\n'; exit 1; }
+	printf '%s' "$payload" | "$JSON_PY" -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1 || {
+		printf '{"ok":false,"error":"invalid JSON request"}\n'
+		exit 1
+	}
+	json_get() { printf '%s' "$payload" | "$JSON_PY" -c 'import json,sys; v=json.load(sys.stdin); x=v.get(sys.argv[1], ""); print(x if isinstance(x,(str,int)) else "")' "$1"; }
+	json_content_to_file() { printf '%s' "$payload" | "$JSON_PY" -c 'import json,sys; v=json.load(sys.stdin); x=v.get("content"); sys.exit(2) if not isinstance(x,str) else open(sys.argv[1],"w",encoding="utf-8",newline="").write(x)' "$1"; }
+else
+	json_get() { printf '%s' "$payload" | jsonfilter -e "@$.$1" 2>/dev/null; }
+	json_content_to_file() { printf '%s' "$payload" | jsonfilter -e '@.content' >"$1" 2>/dev/null; }
+fi
+
+case "$method" in
+	status)
+		exec shumctl status --json
+		;;
+	presets)
+		exec shumctl presets --json
+		;;
+	get_list)
+		name=$(json_get name)
+		case "$name" in
+			list-general|list-general-user|list-google|list-exclude|list-exclude-user|ipset-all|ipset-exclude|ipset-exclude-user|tg-cidrs) ;;
+			*) printf '{"ok":false,"error":"unknown list name"}\n'; exit 1 ;;
+		esac
+		exec shumctl lists get "$name" --json
+		;;
+	save_list)
+		name=$(json_get name)
+		case "$name" in
+			list-general|list-general-user|list-google|list-exclude|list-exclude-user|ipset-all|ipset-exclude|ipset-exclude-user|tg-cidrs) ;;
+			*) printf '{"ok":false,"error":"unknown list name"}\n'; exit 1 ;;
+		esac
+		[ "${#content}" -le 262144 ] || { printf '{"ok":false,"error":"list exceeds 256 KiB limit"}\n'; exit 1; }
+		tmp=$(mktemp) || exit 1
+		trap 'rm -f "$tmp"' EXIT HUP INT TERM
+		json_content_to_file "$tmp" || { printf '{"ok":false,"error":"missing or invalid content"}\n'; exit 1; }
+		[ "$(wc -c <"$tmp")" -le 262144 ] || { printf '{"ok":false,"error":"list exceeds 256 KiB limit"}\n'; exit 1; }
+		if shumctl lists set "$name" --file "$tmp" >/dev/null 2>&1; then
+			shumctl apply >/dev/null 2>&1 || true
+			printf '{"ok":true,"reloaded":true}\n'
+		else
+			printf '{"ok":false,"error":"list validation or write failed"}\n'
+			exit 1
+		fi
+		;;
+	action)
+		op=$(json_get op)
+		case "$op" in
+			start|stop|restart|reload|apply) ;;
+			*) printf '{"ok":false,"error":"unsupported action"}\n'; exit 1 ;;
+		esac
+		case "$op" in
+			start) /etc/init.d/shum start ;;
+			stop) /etc/init.d/shum stop ;;
+		restart) /etc/init.d/shum restart ;;
+		reload) /etc/init.d/shum reload ;;
+			apply) shumctl apply ;;
+		esac
+		rc=$?
+		[ "$rc" -eq 0 ] && printf '{"ok":true}\n' || { printf '{"ok":false,"error":"service action failed"}\n'; exit "$rc"; }
+		;;
+	logs)
+		source=$(json_get source)
+		[ -n "$source" ] || source=all
+		case "$source" in all|shumd|nfqws2|tg|logread) ;; *) printf '{"ok":false,"error":"invalid log source"}\n'; exit 1 ;; esac
+		limit=$(json_get limit)
+		case "$limit" in ''|*[!0-9]*) limit=100 ;; esac
+		[ "$limit" -le 10000 ] || limit=10000
+		exec shumctl logs --source "$source" --limit "$limit" --json
+		;;
+	*)
+		printf '{"ok":false,"error":"unknown method"}\n'
+		exit 1
+		;;
+esac

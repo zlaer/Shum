@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/shum-core",
     "crates/shum-tg-proxy",
+    "crates/shumd",
 ]
 
 [workspace.package]

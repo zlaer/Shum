@@ -554,6 +554,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "shumd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "shum-core",
+ "shum-tg-proxy",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"

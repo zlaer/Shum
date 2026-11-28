@@ -1,0 +1,69 @@
+[CmdletBinding()]
+param(
+    [string]$Target = "aarch64-unknown-linux-musl",
+    [string]$Arch = "aarch64_cortex-a53",
+    [string]$Version = "0.1.0",
+    [string]$NfqwsTarget = "aarch64-linux-musl",
+    [string]$Linker = ""
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+& (Join-Path $PSScriptRoot "build-rust.ps1") -Target $Target -Profile release -Linker $Linker
+if ($LASTEXITCODE -ne 0) { throw "Rust build failed" }
+& (Join-Path $PSScriptRoot "build-nfqws2.ps1") -Target $NfqwsTarget
+if ($LASTEXITCODE -ne 0) { throw "nfqws2 build failed" }
+
+$stage = Join-Path $RepoRoot "target\package-root"
+if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+$null = New-Item -ItemType Directory -Path $stage -Force
+foreach ($dir in @("usr\bin", "usr\share\shum", "etc\config", "etc\init.d", "etc\hotplug.d\iface", "etc\shum\lists")) {
+    $null = New-Item -ItemType Directory -Path (Join-Path $stage $dir) -Force
+}
+$dist = Join-Path $RepoRoot "dist\aarch64"
+Copy-Item -LiteralPath (Join-Path $dist "shumd") -Destination (Join-Path $stage "usr\bin\shumd") -Force
+Copy-Item -LiteralPath (Join-Path $dist "shumctl") -Destination (Join-Path $stage "usr\bin\shumctl") -Force
+Copy-Item -LiteralPath (Join-Path $dist "nfqws2") -Destination (Join-Path $stage "usr\bin\nfqws2") -Force
+Copy-Item -LiteralPath (Join-Path $dist "lua") -Destination (Join-Path $stage "usr\share\shum\lua") -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $dist "bin") -Destination (Join-Path $stage "usr\share\shum\bin") -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\shum.config") -Destination (Join-Path $stage "etc\config\shum") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\shum.init") -Destination (Join-Path $stage "etc\init.d\shum") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\90-shum") -Destination (Join-Path $stage "etc\hotplug.d\iface\90-shum") -Force
+
+$luciStage = Join-Path $RepoRoot "target\package-root-luci"
+if (Test-Path -LiteralPath $luciStage) { Remove-Item -LiteralPath $luciStage -Recurse -Force }
+$null = New-Item -ItemType Directory -Path $luciStage -Force
+foreach ($dir in @("www\luci-static\resources\view\shum", "usr\share\luci\menu.d", "usr\share\rpcd\acl.d", "usr\libexec\rpcd")) {
+    $null = New-Item -ItemType Directory -Path (Join-Path $luciStage $dir) -Force
+}
+$luciRoot = Join-Path $RepoRoot "openwrt\luci-app-shum\root\usr"
+Get-ChildItem -LiteralPath (Join-Path $RepoRoot "openwrt\luci-app-shum\htdocs\luci-static\resources\view\shum") -Filter "*.js" -File | Copy-Item -Destination (Join-Path $luciStage "www\luci-static\resources\view\shum") -Force
+Copy-Item -LiteralPath (Join-Path $luciRoot "share\luci\menu.d\luci-app-shum.json") -Destination (Join-Path $luciStage "usr\share\luci\menu.d") -Force
+Copy-Item -LiteralPath (Join-Path $luciRoot "share\rpcd\acl.d\luci-app-shum.json") -Destination (Join-Path $luciStage "usr\share\rpcd\acl.d") -Force
+Copy-Item -LiteralPath (Join-Path $luciRoot "libexec\rpcd\luci.shum") -Destination (Join-Path $luciStage "usr\libexec\rpcd") -Force
+
+$env:SOURCE_DATE_EPOCH = if ($env:SOURCE_DATE_EPOCH) { $env:SOURCE_DATE_EPOCH } else { "1700000000" }
+$ipk = Join-Path $dist "shum-$Version-$Arch.ipk"
+$apk = Join-Path $dist "shum-$Version-$Arch.apk"
+$luciIpk = Join-Path $dist "luci-app-shum-$Version-$Arch.ipk"
+$luciApk = Join-Path $dist "luci-app-shum-$Version-$Arch.apk"
+python (Join-Path $PSScriptRoot "pack-ipk.py") --root $stage --output $ipk --name shum --version $Version --arch $Arch
+if ($LASTEXITCODE -ne 0) { throw "IPK packaging failed" }
+python (Join-Path $PSScriptRoot "pack-apk.py") --root $stage --output $apk --name shum --version $Version --arch $Arch
+if ($LASTEXITCODE -ne 0) { throw "APK packaging failed" }
+python (Join-Path $PSScriptRoot "pack-ipk.py") --root $luciStage --output $luciIpk --name luci-app-shum --version $Version --arch all --description "LuCI control panel for Shum"
+if ($LASTEXITCODE -ne 0) { throw "LuCI IPK packaging failed" }
+python (Join-Path $PSScriptRoot "pack-apk.py") --root $luciStage --output $luciApk --name luci-app-shum --version $Version --arch all --description "LuCI control panel for Shum"
+if ($LASTEXITCODE -ne 0) { throw "LuCI APK packaging failed" }
+
+Push-Location $RepoRoot
+try {
+    $hashes = @()
+    foreach ($path in @($ipk, $apk, $luciIpk, $luciApk, (Join-Path $dist "shumd"), (Join-Path $dist "shumctl"), (Join-Path $dist "nfqws2"))) {
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $relative = [IO.Path]::GetRelativePath($dist, $path).Replace('\', '/')
+        $hashes += "$hash  $relative"
+    }
+    Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS") -Value $hashes -Encoding ascii
+} finally { Pop-Location }
+Write-Host "Packages created in $dist"
