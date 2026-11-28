@@ -46,8 +46,6 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    apply_nft(&nft_path)?;
-
     let layout = shumd::layout_for(&cfg);
     let cancel = CancellationToken::new();
     let metrics = Arc::new(TgProxyMetrics::default());
@@ -60,6 +58,14 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    if let Err(error) = apply_nft(&nft_path) {
+        cancel.cancel();
+        if let Some(handle) = proxy {
+            handle.join().await;
+        }
+        return Err(error);
+    }
 
     let nfqws2_pid = Arc::new(AtomicU32::new(0));
     let supervisor = if cfg.zapret.enabled {
@@ -85,7 +91,7 @@ async fn main() -> Result<()> {
         pid => Some(pid),
     };
     status.tg_proxy_running = proxy.is_some();
-    status.fw4_active = true;
+    status.fw4_active = cfg.zapret.enabled || cfg.tg_proxy.transparent_enabled;
     status.tg_stats = serde_json::to_value(metrics.snapshot()).unwrap_or_default();
     shumd::atomic_write(
         &layout.run_dir.join("status.json"),

@@ -16,12 +16,7 @@ start_service() {
 }
 
 reload_service() {
-	if pidof shumd >/dev/null 2>&1; then
-		kill -HUP "$(pidof shumd)" 2>/dev/null || true
-		/etc/init.d/shum restart
-	else
-		/etc/init.d/shum start
-	fi
+	/etc/init.d/shum restart
 }
 
 service_triggers() {
