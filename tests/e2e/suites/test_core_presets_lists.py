@@ -651,8 +651,8 @@ def test_t2_f01_04_negative_explicit_secret_and_fake_tls_domain(ctx: TestContext
         )
         assert_cmd_fails(_shumctl(ctx, shumctl, ["apply", "--dry-run"], config_path=uci_path))
 
-    # Empty/whitespace fake_tls_domain with explicit_enabled=1 must fail
-    uci_empty_dom, _ = _setup_isolated_env(
+    # Empty fake_tls_domain selects explicit DD mode and remains valid.
+    uci_empty_dom, dirs_empty_dom = _setup_isolated_env(
         ctx,
         "empty_ftls",
         extra_tg_lines=[
@@ -661,7 +661,7 @@ def test_t2_f01_04_negative_explicit_secret_and_fake_tls_domain(ctx: TestContext
             "\toption fake_tls_domain '   '",
         ],
     )
-    assert_cmd_fails(_shumctl(ctx, shumctl, ["apply", "--dry-run"], config_path=uci_empty_dom))
+    _apply_dry_run_and_read_conf(ctx, shumctl, uci_empty_dom, dirs_empty_dom["run_dir"])
 
     # Valid 32-hex secret + domain succeeds
     uci_ok, dirs = _setup_isolated_env(
@@ -1383,7 +1383,7 @@ def get_tests() -> list[TestCase]:
         TestCase("T2-F01-01", 2, "F1", "offline", "Negative: malformed UCI syntax & unknown section/option/list keys", test_t2_f01_01_negative_malformed_uci_and_unknown_keys),
         TestCase("T2-F01-02", 2, "F1", "offline", "Boundary: zero & colliding fwmark/bypass_mark rejected", test_t2_f01_02_boundary_zero_and_colliding_marks_rejected),
         TestCase("T2-F01-03", 2, "F1", "offline", "Boundary: tg_proxy.pool_size (0 vs 1) and max_age_secs (9 vs 10)", test_t2_f01_03_boundary_pool_size_and_max_age_secs),
-        TestCase("T2-F01-04", 2, "F1", "offline", "Negative: explicit_enabled=1 with bad secret_hex or empty fake_tls_domain", test_t2_f01_04_negative_explicit_secret_and_fake_tls_domain),
+        TestCase("T2-F01-04", 2, "F1", "offline", "Negative: bad secret; explicit DD with empty domain is valid", test_t2_f01_04_negative_explicit_secret_and_fake_tls_domain),
         TestCase("T2-F01-05", 2, "F1", "offline", "Negative: invalid log_level, run_dir, SocketAddr, dc=0, and TG CIDR", test_t2_f01_05_negative_bad_log_level_socketaddr_dc_and_cidr),
 
         # F2 (5 T1 + 5 T2)

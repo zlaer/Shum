@@ -994,7 +994,6 @@ def test_self_12_artifact_inspectors(ctx: TestContext) -> None:
 
     # 5. UCI parser & Shum validator
     good_uci = """
-    package shum
     config main 'global'
         option enabled '1'
     config zapret 'zapret'

@@ -225,8 +225,6 @@ def _write_uci_env(
     _stage_assets_into(ctx, bin_dir, lua_dir)
 
     lines = [
-        "package shum",
-        "",
         "config main 'global'",
         "\toption enabled '1'",
         "\toption log_level 'info'",

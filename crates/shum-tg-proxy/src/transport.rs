@@ -17,7 +17,7 @@ use crate::error::{Result, TgProxyError};
 use crate::metrics::{LogLevel, TgProxyMetrics};
 use crate::mtproto::dc_default_ip;
 use crate::platform::{OutboundConnector, ParsedEndpoint, TgProxyRuntimeOverrides};
-use crate::ws_client::{parse_server_name, RawWebSocket, TlsContexts, WsConnectParams};
+use crate::ws_client::{RawWebSocket, TlsContexts, WsConnectParams, parse_server_name};
 
 const CF_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
 const CF_CONNECT_TIMEOUTS_SECS: &[u64] = &[3, 3, 5, 5, 10];
@@ -428,7 +428,10 @@ impl TransportManager {
                 let entry = guard.entry(key).or_default();
                 if entry.refilling
                     || entry.idle.len() >= this.cfg.pool_size
-                    || entry.backoff_until.map(|t| Instant::now() < t).unwrap_or(false)
+                    || entry
+                        .backoff_until
+                        .map(|t| Instant::now() < t)
+                        .unwrap_or(false)
                 {
                     return;
                 }
@@ -995,7 +998,10 @@ impl TransportManager {
                     if e.is_timeout() {
                         timeouts += 1;
                         let mut cd = self.cf_ws_cooldowns.lock().await;
-                        cd.insert((domain.clone(), use_tls), Instant::now() + CF_TIMEOUT_COOLDOWN);
+                        cd.insert(
+                            (domain.clone(), use_tls),
+                            Instant::now() + CF_TIMEOUT_COOLDOWN,
+                        );
                     }
                     self.metrics.log(
                         LogLevel::Debug,
@@ -1045,8 +1051,8 @@ impl TransportManager {
             .overrides
             .connect_timeout_override
             .unwrap_or(Duration::from_secs(10));
-        let res = tokio::time::timeout(timeout, self.connector.connect(dst, self.cfg.bypass_mark))
-            .await;
+        let res =
+            tokio::time::timeout(timeout, self.connector.connect(dst, self.cfg.bypass_mark)).await;
 
         let mut guard = self.tcp_state.lock().unwrap_or_else(|p| p.into_inner());
         let st = guard.entry(dst).or_default();
@@ -1196,11 +1202,9 @@ mod tests {
         let tm = TransportManager::new(cfg, ov, connector.clone(), tls, metrics);
 
         // Cancel call #1 mid-connect
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(30),
-            tm.connect_tcp_fallback(2, false),
-        )
-        .await;
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(30), tm.connect_tcp_fallback(2, false))
+                .await;
         assert!(cancelled.is_err(), "expected timeout cancellation");
 
         // Call #2 must NOT be locked out by st.connecting or 30s backoff
@@ -1211,8 +1215,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cf_ws_single_domain_non_timeout_falls_back_to_plain_port_80() {
-        use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as BASE64;
         use sha1::{Digest as _, Sha1};
         use std::future::Future;
         use std::pin::Pin;

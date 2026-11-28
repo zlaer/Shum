@@ -1,23 +1,23 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aes::cipher::StreamCipher;
 use bytes::Bytes;
-use http::{header, Method, Request, StatusCode};
+use http::{Method, Request, StatusCode, header};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::error::{Result, TgProxyError};
 use crate::metrics::{LogLevel, TgProxyMetrics};
 use crate::mtproto::{
-    build_relay_init, encode_mtproto_reply, pop_h2_packet, Aes256Ctr, DecodedDc, MsgSplitter,
-    ProtoTag,
+    Aes256Ctr, DecodedDc, MsgSplitter, ProtoTag, build_relay_init, encode_mtproto_reply,
+    pop_h2_packet,
 };
 use crate::transport::{
-    H2Lane, PoolKey, TransportManager, H2_MAX_CHANNEL_BYTES, H2_MAX_CHANNEL_REQUESTS,
-    H2_MAX_LANE_REPLY_BYTES, H2_REQUEST_TIMEOUT,
+    H2_MAX_CHANNEL_BYTES, H2_MAX_CHANNEL_REQUESTS, H2_MAX_LANE_REPLY_BYTES, H2_REQUEST_TIMEOUT,
+    H2Lane, PoolKey, TransportManager,
 };
 use crate::ws_client::RawWebSocket;
 
@@ -173,7 +173,9 @@ where
     }
 
     // Tier 5: Direct TCP Fallback
-    if let Some((mut tg_tcp, dst)) = tm.connect_tcp_fallback(ctx.dc.dc_id, ctx.dc.is_test_dc).await
+    if let Some((mut tg_tcp, dst)) = tm
+        .connect_tcp_fallback(ctx.dc.dc_id, ctx.dc.is_test_dc)
+        .await
     {
         let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
         if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, tg_tcp.write_all(&relay_init))
@@ -634,7 +636,8 @@ where
             self.channel_bytes = 0;
         }
 
-        self.metrics.add_bytes_in(Some(self.dc_key), body.len() as u64);
+        self.metrics
+            .add_bytes_in(Some(self.dc_key), body.len() as u64);
         let mut attempt = 0usize;
         let reply_bytes = loop {
             attempt += 1;
@@ -881,17 +884,21 @@ async fn send_h2_post(lane: &H2Lane, payload: &[u8]) -> Result<Vec<u8>> {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
         if is_html {
-            return Err(TgProxyError::H2("CF H2 returned text/html error page".into()));
+            return Err(TgProxyError::H2(
+                "CF H2 returned text/html error page".into(),
+            ));
         }
 
         let mut body_stream = resp.into_body();
         let mut out = Vec::new();
         while let Some(chunk_res) = body_stream.data().await {
-            let chunk = chunk_res
-                .map_err(|e| TgProxyError::H2(format!("h2 body read failed: {e}")))?;
+            let chunk =
+                chunk_res.map_err(|e| TgProxyError::H2(format!("h2 body read failed: {e}")))?;
             let _ = body_stream.flow_control().release_capacity(chunk.len());
             if out.len().saturating_add(chunk.len()) > H2_MAX_LANE_REPLY_BYTES {
-                return Err(TgProxyError::H2("CF H2 response exceeded max reply bytes".into()));
+                return Err(TgProxyError::H2(
+                    "CF H2 response exceeded max reply bytes".into(),
+                ));
             }
             out.extend_from_slice(&chunk);
         }

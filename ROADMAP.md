@@ -1,40 +1,37 @@
 # Shum project status
 
-This file is the working checklist for continuing the project in this repository. The earlier Antigravity status message is useful context, but its reported test and build results have not been reproduced from this workspace.
+## Current state
 
-## Saved baseline
+- Git baseline before this completion pass: `bae9c45` (`Fix nft smoke lifecycle and save OpenWrt build outputs`).
+- The project has a Rust core, Telegram proxy, OpenWrt daemon/CLI, vendored `nfqws2`, LuCI views/RPC, package scripts, and offline/live E2E suites.
+- The release config now ships with `global.enabled=0`. Enable interception explicitly after testing the router-specific preset; active zapret rules can interrupt a router's traffic if the chosen strategy or queue setup is unsuitable.
+- The procd init script checks the named UCI section `shum.global.enabled`.
 
-- Local Git checkpoint: `57c8c49` (`Checkpoint current project state`).
-- Baseline includes the existing Rust core, Telegram proxy, E2E suites, vendored upstream sources, and current `nfqws2` distribution files.
-- `target/` build output and Python caches are excluded by `.gitignore`.
+## Completed and verified
 
-## Work already present before this continuation
-
-- [x] `shum-core`: UCI configuration, validation, strategy compilation, list management, assets.
-- [x] `shum-tg-proxy`: transparent and explicit proxy implementation plus Rust tests.
-- [x] `nfqws2` vendor source, Lua assets, and an aarch64 binary in `dist/`.
-- [x] E2E suite definitions for daemon, CLI, fw4, packaging, LuCI, and live-router scenarios.
-
-## Work in progress
-
-- [ ] `shumd` and `shumctl` crate: config validation, generated nftables rules, status/doctor/list/log CLI, and proxy/`nfqws2` supervision have an initial implementation; lifecycle behavior and target builds still need verification and refinement.
-- [ ] OpenWrt package: UCI defaults, procd init script, and hotplug reload hook have been added; SDK build and install behavior remain to be confirmed.
-- [ ] Packaging: deterministic `.ipk` packaging and build scripts have been added. `.apk` output now delegates to the official `apk mkpkg` command and is optional; package compatibility, cross-build output, and checksums remain to be confirmed.
-- [ ] LuCI: menu, ACL, rpcd backend, and four ES6 views have been added; RPC and browser behavior remain to be confirmed.
-
-## Verification performed
-
-- [x] Built Windows host binaries and static `aarch64-unknown-linux-musl` Rust binaries; built `nfqws2`, staged Lua/fake assets, generated `.ipk` packages, and wrote `dist/aarch64/SHA256SUMS`.
+- [x] Built static `aarch64-unknown-linux-musl` daemon/CLI and `nfqws2` binaries; staged runtime Lua and fake assets.
 - [x] `cargo test --offline --workspace`: 44 passed (14 core, 23 proxy unit, 7 proxy integration).
-- [x] On Cudy WR3000S running OpenWrt 25.12.5 (`aarch64_cortex-a53`), staged binaries under `/tmp`; `shumd --check` and `shumctl doctor --json` passed.
-- [x] Ran a no-op daemon lifecycle smoke test: status became running, `shum_disabled` was created and removed on SIGTERM, and `fw4 check` passed. Test staging was removed afterward.
-- [ ] The live smoke test had zapret and both Telegram proxy modes disabled; NFQ queueing, Telegram traffic, LuCI, and package installation were not exercised.
-- [ ] `.apk` was not produced because this Windows environment lacks the OpenWrt 25.12+ host `apk mkpkg` tool/SDK. The router itself has apk-tools 3.0.5, but its target binary does not include `mkpkg`.
+- [x] Local E2E: F1/F4/F13/F14 passed 44/44; Telegram Fake-TLS/DD F7 passed 12/12.
+- [x] The local daemon has an explicit `--tg-proxy-only` mode for host-side tests. It refuses to run when zapret is enabled and leaves nftables untouched.
+- [x] DD mode permits an empty fake-TLS domain, and Fake-TLS handshakes are accepted only in EE mode.
+- [x] `shumctl logs` now reads the daemon's persisted 1,024-entry proxy log ring.
+- [x] E2E can use a mock original destination on non-Linux hosts; SSH banners are passed through promptly.
+- [x] APKv3 packaging works without the OpenWrt SDK, using the pinned Go writer in `scripts/apkpack/`; generated APKs are deterministic and use deflate compression.
+- [x] APK and IPK packages include runtime files and dependencies. APK packaging normalizes file modes to 0644, directories to 0755, and executable destinations to 0755.
+- [x] The APK inspector handles uncompressed, ADBc, and ADBd containers.
+- [x] F14 packaging E2E suite: 12 passed, including package inspection, deterministic output, and SHA-256 manifests.
+- [x] On Cudy WR3000S / OpenWrt 25.12.5 (`aarch64_cortex-a53`), installed both packages; `shumd --check`, `shumctl doctor --json`, file permissions, and `fw4 check` passed.
+- [x] Router recovery after the active-feature smoke test: Shum was stopped, UCI `global.enabled=0`, boot autostart disabled, only the normal `fw4` nft table remained, and router-origin ping to `1.1.1.1` succeeded. This did not verify client traffic.
 
-## Remaining milestones
+## Still to do
 
-- [ ] Finish daemon supervision, service reload/stop behavior, status telemetry, and fw4 rule lifecycle.
-- [ ] Produce an official `.apk` with an OpenWrt 25.12+ SDK and run package install/rollback on the router. OpenWrt 23.05/24.10 use `.ipk`; OpenWrt 25.12+ uses `.apk`.
-- [ ] Validate all offline E2E coverage and resolve failures.
-- [ ] Complete live-router verification with backups and recovery checks before changing router state.
-- [ ] Update this checklist with verified results and release limitations.
+- [ ] Finish the full offline E2E suite. Latest partial results: F1/F4/F13/F14 44/44, F7 12/12, F8 12/12; F6 10/12 (IPv6 loopback restricted on this Windows host and one raw fallback EOF); F9 11/12 (CF H2 media EOF). F10 status/log cases passed except H2 roundtrip and dependent bytes_out threshold. The 201-test full run stopped during T2-F10-02 without a final summary.
+- [ ] Verify LuCI rendering and RPC calls in an authenticated browser session.
+- [ ] Test zapret and Telegram interception against router traffic only with a known-good router-specific configuration. Active interception previously disrupted client internet. Router service remains stopped and disabled.
+- [ ] Make the full Windows `build-all.ps1` cross-build self-contained. The latest local Zig wrapper attempt failed at Rust's `--fix-cortex-a53-843419` linker argument. Current `dist/aarch64` daemon/CLI binaries are still the earlier cross-build; regenerated package archives therefore do not yet contain all latest Rust changes.
+- [ ] Decide whether to ship signed APK packages and how to distribute/trust the signing key.
+
+## Router installation
+
+- `shum` and `luci-app-shum` remain installed on the router for inspection/use.
+- They are stopped, UCI-disabled, and disabled at boot. The router has the earlier package build; do not restart it until a router-specific configuration has been verified and there is a recovery plan.

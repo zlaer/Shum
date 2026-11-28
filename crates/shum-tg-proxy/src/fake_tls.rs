@@ -211,17 +211,14 @@ pub fn parse_client_hello(client_hello: &[u8]) -> ClientHelloInfo {
             break;
         }
         if ext_type == 0x0033 && ext_len >= 2 {
-            let ks_len =
-                u16::from_be_bytes([client_hello[pos], client_hello[pos + 1]]) as usize;
+            let ks_len = u16::from_be_bytes([client_hello[pos], client_hello[pos + 1]]) as usize;
             let mut ks_pos = pos + 2;
             let ks_end = ks_pos.saturating_add(ks_len).min(pos + ext_len);
             while ks_pos + 4 <= ks_end {
-                let group =
-                    u16::from_be_bytes([client_hello[ks_pos], client_hello[ks_pos + 1]]);
-                let key_len = u16::from_be_bytes([
-                    client_hello[ks_pos + 2],
-                    client_hello[ks_pos + 3],
-                ]) as usize;
+                let group = u16::from_be_bytes([client_hello[ks_pos], client_hello[ks_pos + 1]]);
+                let key_len =
+                    u16::from_be_bytes([client_hello[ks_pos + 2], client_hello[ks_pos + 3]])
+                        as usize;
                 ks_pos += 4;
                 if ks_pos + key_len > ks_end {
                     break;
@@ -345,7 +342,10 @@ pub async fn probe_appdata_len(
     let fut = async {
         let mut stream = match mask_addr {
             Some(addr) => connector.connect(addr, bypass_mark).await.ok()?,
-            None => connector.connect_host(domain, 443, bypass_mark).await.ok()?,
+            None => connector
+                .connect_host(domain, 443, bypass_mark)
+                .await
+                .ok()?,
         };
         let ch = build_probe_client_hello(domain);
         stream.write_all(&ch).await.ok()?;
@@ -824,7 +824,8 @@ mod tests {
     fn test_fake_tls_verify_client_hello_and_timestamp_window() {
         let secret = [0x42u8; 16];
         let now = 1_700_000_000i64;
-        let (ch, random) = build_fake_tls_client_hello(&secret, "www.cloudflare.com", now as u32, false);
+        let (ch, random) =
+            build_fake_tls_client_hello(&secret, "www.cloudflare.com", now as u32, false);
 
         let verified = verify_client_hello(&ch, &secret, now + 119).expect("within +120s");
         assert_eq!(verified.client_random, random);

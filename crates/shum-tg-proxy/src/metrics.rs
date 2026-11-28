@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -442,7 +442,9 @@ mod tests {
     #[test]
     fn test_censor_domains_preserves_telegram_and_redacts_others() {
         assert_eq!(
-            censor_domains("connecting to kws2.web.telegram.org via sprinthost.ru and 149.154.167.220"),
+            censor_domains(
+                "connecting to kws2.web.telegram.org via sprinthost.ru and 149.154.167.220"
+            ),
             "connecting to kws2.web.telegram.org via sprin*****.ru and 149.154.167.220"
         );
         assert_eq!(

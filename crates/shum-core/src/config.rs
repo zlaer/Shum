@@ -758,11 +758,6 @@ impl ShumConfig {
                     "tg_proxy.secret_hex must be 32 hex chars when explicit_enabled=1".to_string(),
                 ));
             }
-            if self.tg_proxy.fake_tls_domain.trim().is_empty() {
-                return Err(ShumError::Validation(
-                    "tg_proxy.fake_tls_domain cannot be empty when explicit_enabled=1".to_string(),
-                ));
-            }
         } else if !self.tg_proxy.secret_hex.trim().is_empty() {
             let s = self.tg_proxy.secret_hex.trim();
             if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {

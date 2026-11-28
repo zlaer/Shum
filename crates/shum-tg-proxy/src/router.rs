@@ -10,14 +10,14 @@ use rand::Rng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::bridge::{dispatch_and_bridge, ClientBridgeContext};
+use crate::bridge::{ClientBridgeContext, dispatch_and_bridge};
 use crate::fake_tls::{
-    build_server_hello, mask_tls_probe, now_unix_secs, parse_client_hello, pick_appdata_len,
-    send_http_301_redirect, verify_client_hello, FakeTlsStream, ReplayCache,
-    TLS_RECORD_HANDSHAKE,
+    FakeTlsStream, ReplayCache, TLS_RECORD_HANDSHAKE, build_server_hello, mask_tls_probe,
+    now_unix_secs, parse_client_hello, pick_appdata_len, send_http_301_redirect,
+    verify_client_hello,
 };
 use crate::metrics::{LogLevel, TgProxyMetrics};
-use crate::mtproto::{decode_dc_idx, ip_to_dc, parse_client_obfs2, ParsedSecret};
+use crate::mtproto::{ParsedSecret, decode_dc_idx, ip_to_dc, parse_client_obfs2};
 use crate::platform::{OriginalDstResolver, OutboundConnector, TgProxyRuntimeOverrides};
 use crate::transport::TransportManager;
 
@@ -103,6 +103,10 @@ pub fn looks_like_http(buf: &[u8]) -> bool {
         .any(|p| buf.len() >= p.len() && &buf[..p.len()] == *p)
 }
 
+pub fn looks_like_ssh_banner(buf: &[u8]) -> bool {
+    buf.starts_with(b"SSH-")
+}
+
 pub fn looks_like_tls_client_hello(buf: &[u8]) -> bool {
     buf.len() >= 6 && buf[0] == TLS_RECORD_HANDSHAKE && buf[1] == 0x03 && buf[5] == 0x01
 }
@@ -150,6 +154,7 @@ pub async fn handle_transparent_conn(
         if peek_buf.len() >= 64
             || looks_like_tls_client_hello(&peek_buf)
             || looks_like_http(&peek_buf)
+            || looks_like_ssh_banner(&peek_buf)
         {
             break;
         }
@@ -182,7 +187,9 @@ pub async fn handle_transparent_conn(
         return;
     }
 
-    if peek_buf.len() >= 64 && !looks_like_tls_client_hello(&peek_buf) && !looks_like_http(&peek_buf)
+    if peek_buf.len() >= 64
+        && !looks_like_tls_client_hello(&peek_buf)
+        && !looks_like_http(&peek_buf)
     {
         let hs: [u8; 64] = peek_buf[..64].try_into().expect("64B slice");
         if let Some(mut parsed) = parse_client_obfs2(&hs, None) {
@@ -254,7 +261,10 @@ async fn passthrough_stream(
     metrics.log(
         LogLevel::Debug,
         "passthrough",
-        format!("transparent passthrough to {orig_dst} ({} peeked bytes)", peeked.len()),
+        format!(
+            "transparent passthrough to {orig_dst} ({} peeked bytes)",
+            peeked.len()
+        ),
     );
 
     let mut upstream = match tokio::time::timeout(
@@ -323,8 +333,15 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
 
     let (secret_bytes, fake_tls_domain): (Option<[u8; 16]>, String) = match &state.parsed_secret {
         ParsedSecret::Raw => (None, state.tm.cfg().fake_tls_domain.trim().to_string()),
-        ParsedSecret::Dd(sec) => (Some(*sec), state.tm.cfg().fake_tls_domain.trim().to_string()),
+        ParsedSecret::Dd(sec) => (
+            Some(*sec),
+            state.tm.cfg().fake_tls_domain.trim().to_string(),
+        ),
         ParsedSecret::Ee { secret, domain } => (Some(*secret), domain.clone()),
+    };
+    let fake_tls_secret = match &state.parsed_secret {
+        ParsedSecret::Ee { secret, .. } => Some(*secret),
+        ParsedSecret::Raw | ParsedSecret::Dd(_) => None,
     };
 
     if first[0] == TLS_RECORD_HANDSHAKE {
@@ -354,7 +371,7 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
             return;
         }
 
-        if let Some(sec) = secret_bytes {
+        if let Some(sec) = fake_tls_secret {
             if let Some(verified) = verify_client_hello(&client_hello, &sec, now_unix_secs()) {
                 if state.replay_cache.check_and_insert(verified.client_random) {
                     let info = parse_client_hello(&client_hello);
@@ -376,8 +393,11 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
                     let mut tls_stream = FakeTlsStream::new(stream);
                     let mut hs = [0u8; 64];
                     if !matches!(
-                        tokio::time::timeout(HANDSHAKE_READ_TIMEOUT, tls_stream.read_exact(&mut hs))
-                            .await,
+                        tokio::time::timeout(
+                            HANDSHAKE_READ_TIMEOUT,
+                            tls_stream.read_exact(&mut hs)
+                        )
+                        .await,
                         Ok(Ok(_))
                     ) {
                         return;
@@ -510,8 +530,12 @@ mod tests {
 
     #[test]
     fn test_looks_like_tls_client_hello_requires_6_bytes_and_handshake_type() {
-        assert!(looks_like_tls_client_hello(&[0x16, 0x03, 0x01, 0x00, 0x10, 0x01]));
+        assert!(looks_like_tls_client_hello(&[
+            0x16, 0x03, 0x01, 0x00, 0x10, 0x01
+        ]));
         assert!(!looks_like_tls_client_hello(&[0x16, 0x03, 0x01]));
-        assert!(!looks_like_tls_client_hello(&[0x16, 0x03, 0x09, 0x00, 0x10, 0x42]));
+        assert!(!looks_like_tls_client_hello(&[
+            0x16, 0x03, 0x09, 0x00, 0x10, 0x42
+        ]));
     }
 }

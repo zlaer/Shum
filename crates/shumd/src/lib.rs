@@ -163,21 +163,28 @@ pub fn prepare_check(cfg: &ShumConfig) -> Result<(PathBuf, PathBuf)> {
     let layout = layout_for(cfg);
     fs::create_dir_all(&layout.run_dir)?;
     ListManager::new(&layout.lists_dir).ensure_defaults()?;
+    shum_core::ensure_bin_assets(
+        &layout.bin_dir,
+        &cfg.zapret.discord_udp_fake,
+        &cfg.zapret.game_udp_fake,
+    )?;
     let plan = PresetCompiler::compile(cfg, &layout)?;
     for path in &plan.required_blobs {
         if !path.is_file() {
             anyhow::bail!("required fake blob is missing: {}", path.display());
         }
     }
-    for name in [
-        "zapret-lib.lua",
-        "zapret-antidpi.lua",
-        "zapret-auto.lua",
-        "shum-extras.lua",
-    ] {
-        let path = layout.lua_dir.join(name);
-        if !path.is_file() {
-            anyhow::bail!("required Lua asset is missing: {}", path.display());
+    if cfg.zapret.enabled {
+        for name in [
+            "zapret-lib.lua",
+            "zapret-antidpi.lua",
+            "zapret-auto.lua",
+            "shum-extras.lua",
+        ] {
+            let path = layout.lua_dir.join(name);
+            if !path.is_file() {
+                anyhow::bail!("required Lua asset is missing: {}", path.display());
+            }
         }
     }
     if plan.conf_content.as_bytes().len() > shum_core::MAX_NFQWS2_CONF_BYTES {

@@ -800,8 +800,10 @@ config tg_proxy 'tg_proxy'
     assert!(matches!(bad.validate(), Err(ShumError::Validation(_))));
 
     let mut bad = cfg.clone();
+    bad.tg_proxy.explicit_enabled = true;
+    bad.tg_proxy.secret_hex = "0123456789abcdef0123456789abcdef".to_string();
     bad.tg_proxy.fake_tls_domain = "   ".to_string();
-    assert!(matches!(bad.validate(), Err(ShumError::Validation(_))));
+    assert!(bad.validate().is_ok());
 
     let mut bad = cfg.clone();
     bad.tg_proxy.pool_size = 0;

@@ -1,25 +1,33 @@
 use std::path::PathBuf;
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use shum_core::ListManager;
-use shum_tg_proxy::{start as start_tg_proxy, TgProxyMetrics};
+use shum_tg_proxy::{TgProxyMetrics, start as start_tg_proxy};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
-#[command(name = "shumd", version, about = "Shum OpenWrt service daemon")]
+#[command(
+    name = "shumd",
+    version,
+    about = "Shum OpenWrt service daemon",
+    long_about = "Shum OpenWrt service daemon. Test/runtime transport overrides are available through SHUM_TG_* environment variables, including SHUM_TG_TEST_ORIG_DST and SHUM_TG_DISABLE_STARTUP_MASK_PROBE."
+)]
 struct Args {
     #[arg(long, default_value = "/etc/config/shum")]
     config: PathBuf,
     /// Validate settings and atomically render runtime configuration without starting services.
     #[arg(long)]
     check: bool,
+    /// Run only the Telegram proxy, without applying firewall rules or starting nfqws2.
+    #[arg(long)]
+    tg_proxy_only: bool,
 }
 
 #[tokio::main]
@@ -45,6 +53,9 @@ async fn main() -> Result<()> {
         remove_managed_nft();
         return Ok(());
     }
+    if args.tg_proxy_only && cfg.zapret.enabled {
+        anyhow::bail!("--tg-proxy-only requires zapret.enabled=0");
+    }
 
     let layout = shumd::layout_for(&cfg);
     let cancel = CancellationToken::new();
@@ -59,16 +70,18 @@ async fn main() -> Result<()> {
         None
     };
 
-    if let Err(error) = apply_nft(&nft_path) {
-        cancel.cancel();
-        if let Some(handle) = proxy {
-            handle.join().await;
+    if !args.tg_proxy_only {
+        if let Err(error) = apply_nft(&nft_path) {
+            cancel.cancel();
+            if let Some(handle) = proxy {
+                handle.join().await;
+            }
+            return Err(error);
         }
-        return Err(error);
     }
 
     let nfqws2_pid = Arc::new(AtomicU32::new(0));
-    let supervisor = if cfg.zapret.enabled {
+    let supervisor = if cfg.zapret.enabled && !args.tg_proxy_only {
         let plan = shumd::compile_plan(&cfg)?;
         let executable = std::env::var_os("SHUM_NFQWS2")
             .map(PathBuf::from)
@@ -91,18 +104,19 @@ async fn main() -> Result<()> {
         pid => Some(pid),
     };
     status.tg_proxy_running = proxy.is_some();
-    status.fw4_active = cfg.zapret.enabled || cfg.tg_proxy.transparent_enabled;
+    status.fw4_active = !args.tg_proxy_only && (cfg.zapret.enabled || cfg.tg_proxy.transparent_enabled);
     status.tg_stats = serde_json::to_value(metrics.snapshot()).unwrap_or_default();
     shumd::atomic_write(
         &layout.run_dir.join("status.json"),
         serde_json::to_string_pretty(&status)?.as_bytes(),
     )?;
+    write_recent_logs(&metrics, &layout.run_dir)?;
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let mut terminate = signal(SignalKind::terminate()).context("register SIGTERM handler")?;
         let mut hangup = signal(SignalKind::hangup()).context("register SIGHUP handler")?;
         loop {
@@ -136,13 +150,16 @@ async fn main() -> Result<()> {
             error!("nfqws2 supervisor task failed: {e}");
         }
     }
-    remove_managed_nft();
+    if !args.tg_proxy_only {
+        remove_managed_nft();
+    }
     let _ = ListManager::new(&layout.lists_dir).ensure_defaults();
     let stopped = shumd::DaemonStatus::stopped(&cfg);
     shumd::atomic_write(
         &layout.run_dir.join("status.json"),
         serde_json::to_string_pretty(&stopped)?.as_bytes(),
     )?;
+    write_recent_logs(&metrics, &layout.run_dir)?;
     Ok(())
 }
 
@@ -210,7 +227,23 @@ fn refresh_status(
         &run_dir.join("status.json"),
         serde_json::to_string_pretty(status)?.as_bytes(),
     )?;
+    write_recent_logs(metrics, run_dir)?;
     Ok(())
+}
+
+fn write_recent_logs(metrics: &TgProxyMetrics, run_dir: &std::path::Path) -> Result<()> {
+    let text = metrics
+        .recent_logs(1024)
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "{} {} [{}] {}",
+                entry.timestamp_ms, entry.level, entry.target, entry.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    shumd::atomic_write(&run_dir.join("shum.log"), text.as_bytes())
 }
 
 fn apply_nft(path: &std::path::Path) -> Result<()> {

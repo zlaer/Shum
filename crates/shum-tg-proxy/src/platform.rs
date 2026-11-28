@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::{lookup_host, TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, lookup_host};
 
 /// Resolves the pre-NAT original destination address of an accepted transparent socket.
 pub trait OriginalDstResolver: Send + Sync + 'static {
@@ -125,7 +125,9 @@ impl OutboundConnector for Socket2OutboundConnector {
     ) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>> {
         Box::pin(async move {
             if let Ok(ip) = host.parse::<IpAddr>() {
-                return self.connect_one(SocketAddr::new(ip, port), bypass_mark).await;
+                return self
+                    .connect_one(SocketAddr::new(ip, port), bypass_mark)
+                    .await;
             }
             let addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
             if addrs.is_empty() {
@@ -146,9 +148,8 @@ impl OutboundConnector for Socket2OutboundConnector {
                     Err(e) => last_err = Some(e),
                 }
             }
-            Err(last_err.unwrap_or_else(|| {
-                io::Error::other("failed to connect to any resolved address")
-            }))
+            Err(last_err
+                .unwrap_or_else(|| io::Error::other("failed to connect to any resolved address")))
         })
     }
 }
@@ -312,7 +313,10 @@ impl std::fmt::Debug for TgProxyRuntimeOverrides {
             .field("cf_ws_endpoint", &self.cf_ws_endpoint)
             .field("dc_tcp_endpoint", &self.dc_tcp_endpoint)
             .field("mask_addr", &self.mask_addr)
-            .field("disable_startup_mask_probe", &self.disable_startup_mask_probe)
+            .field(
+                "disable_startup_mask_probe",
+                &self.disable_startup_mask_probe,
+            )
             .field("connect_timeout_override", &self.connect_timeout_override)
             .field("force_test_dc", &self.force_test_dc)
             .finish()

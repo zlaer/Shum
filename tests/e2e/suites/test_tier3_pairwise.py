@@ -263,8 +263,6 @@ def _write_temp_shum_env(
     _stage_assets_into(ctx, bin_dir, lua_dir)
 
     lines = [
-        "package shum",
-        "",
         "config main 'global'",
         f"\toption enabled '{global_enabled}'",
         "\toption log_level 'info'",
@@ -979,7 +977,7 @@ def test_t3_04_f5_x_f11_x_f12_atomic_lists_and_reload(ctx: TestContext) -> None:
         ["openwrt/shum/files/shum.init", "openwrt/shum/files/etc/init.d/shum"],
         "init.d script",
     )
-    assert_in("HUP", init_file.read_text(encoding="utf-8"))
+    assert_in("/etc/init.d/shum restart", init_file.read_text(encoding="utf-8"))
 
     uci_p, dirs = _write_temp_shum_env(ctx, "t3_04")
     assert_cmd_ok(ctx.run_cmd([shumctl, "--config", uci_p, "apply", "--dry-run"]))
@@ -1581,7 +1579,7 @@ def test_t3_18_f2_x_f4_x_f12_presets_json_and_active_udp_fake_swaps(ctx: TestCon
     shumctl = _find_host_bin(ctx, "shumctl")
     pr_res = assert_cmd_ok(ctx.run_cmd([shumctl, "presets", "--json"]))
     pr_json = ctx.artifacts.check_json_syntax(pr_res.stdout)
-    fakes = pr_json.get("fakes", [])
+    fakes = [f.get("name") if isinstance(f, dict) else f for f in pr_json.get("fakes", [])]
     assert_true(len(fakes) >= 21, f"Expected >=21 fakes, got {len(fakes)}")
 
     sample_fakes = [f for f in ("stun.bin", "stun2.bin", "quic_initial_4pda_to.bin", "tls_clienthello_max_ru.bin") if f in fakes]

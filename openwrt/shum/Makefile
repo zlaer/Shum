@@ -16,7 +16,7 @@ define Package/shum
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Shum DPI and Telegram network service
-  DEPENDS:=+nftables +kmod-nft-queue +libustream-wolfssl
+  DEPENDS:=+nftables +kmod-nft-queue
 endef
 
 define Package/shum/description

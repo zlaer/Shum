@@ -5,7 +5,7 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-	[ "$(uci -q get shum.main.enabled)" = "0" ] && return 0
+	[ "$(uci -q get shum.global.enabled)" = "0" ] && return 0
 	procd_open_instance
 	procd_set_param command /usr/bin/shumd --config /etc/config/shum
 	procd_set_param respawn 3600 5 5

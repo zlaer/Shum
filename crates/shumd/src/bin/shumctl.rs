@@ -6,7 +6,7 @@ use std::process::Command as StdCommand;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::json;
-use shum_core::{ListKind, ListManager, PresetCatalog};
+use shum_core::{IpSetMode, ListKind, ListManager, PresetCatalog};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,6 +69,9 @@ enum ListAction {
         #[arg(long)]
         file: PathBuf,
     },
+    IpsetMode {
+        mode: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -125,11 +128,12 @@ fn main() -> Result<()> {
         }
         Command::Apply { dry_run } => {
             let cfg = shumd::load_config(&cli.config)?;
-            let nft = shumd::render_nft(&cfg)?;
             if dry_run {
+                let (conf_path, nft_path) = shumd::prepare_check(&cfg)?;
                 println!(
-                    "configuration valid; nftables plan generated ({} bytes)",
-                    nft.len()
+                    "configuration valid; generated {} and {}",
+                    conf_path.display(),
+                    nft_path.display()
                 );
             } else {
                 run_service("reload")?;
@@ -142,12 +146,12 @@ fn main() -> Result<()> {
         } => {
             let cfg = shumd::load_config(&cli.config)?;
             let lm = ListManager::new(&cfg.global.lists_dir);
-            lm.ensure_defaults()?;
             match action {
                 Some(ListAction::Get {
                     name,
                     json: as_json,
                 }) => {
+                    lm.ensure_defaults()?;
                     let content = shumd::list_text(&cfg, &name)?;
                     if as_json {
                         let line_count = content
@@ -165,15 +169,23 @@ fn main() -> Result<()> {
                     }
                 }
                 Some(ListAction::Set { name, file }) => {
+                    lm.ensure_defaults()?;
                     let mut text = String::new();
                     fs::File::open(&file)?.read_to_string(&mut text)?;
                     shumd::save_list(&cfg, &name, &text)?;
                     println!("saved {name}");
                 }
+                Some(ListAction::IpsetMode { mode }) => {
+                    let mode = mode.parse::<IpSetMode>()?;
+                    lm.set_ipset_mode(mode)?;
+                    println!("ipset mode set to {mode}");
+                }
                 None if as_json => {
+                    lm.ensure_defaults()?;
                     println!("{}", serde_json::to_string(&shumd::list_payload(&cfg)?)?)
                 }
                 None => {
+                    lm.ensure_defaults()?;
                     for kind in ListKind::all() {
                         println!("{}", kind.filename());
                     }

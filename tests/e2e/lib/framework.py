@@ -140,7 +140,9 @@ class TestContext:
         self._router_sessions: list[RouterSession] = []
 
     def __enter__(self) -> "TestContext":
-        self._tmp_handle = tempfile.TemporaryDirectory(prefix="shum_e2e_ctx_")
+        temp_root = self.repo_root / "target" / "e2e-tmp"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        self._tmp_handle = tempfile.TemporaryDirectory(prefix="shum_e2e_ctx_", dir=temp_root)
         self.tmp_dir = Path(self._tmp_handle.name)
         return self
 
@@ -161,12 +163,15 @@ class TestContext:
                 sess.close()
             except Exception:
                 pass
-        # Clean temporary directory
+        # Keep failing-run artifacts on demand for diagnosis.
         if self._tmp_handle is not None:
-            try:
-                self._tmp_handle.cleanup()
-            except Exception:
-                pass
+            if os.environ.get("SHUM_E2E_KEEP_TMP") == "1":
+                self._tmp_handle._finalizer.detach()
+            else:
+                try:
+                    self._tmp_handle.cleanup()
+                except Exception:
+                    pass
             self._tmp_handle = None
 
     def add_cleanup(self, fn: Callable[[], Any]) -> None:

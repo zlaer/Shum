@@ -271,8 +271,6 @@ def _stage_shum_uci_env(ctx: TestContext, name: str = "luci_env") -> tuple[Path,
     uci_path.write_text(
         "\n".join(
             [
-                "package shum",
-                "",
                 "config main 'global'",
                 "\toption enabled '1'",
                 "\toption log_level 'info'",

@@ -9,6 +9,7 @@ pub mod transport;
 pub mod ws_client;
 
 use std::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -24,10 +25,10 @@ pub use platform::{
     StaticOriginalDstResolver, TgProxyRuntimeOverrides,
 };
 
-use fake_tls::{probe_appdata_len, ReplayCache};
-use mtproto::{parse_secret, ParsedSecret};
+use fake_tls::{ReplayCache, probe_appdata_len};
+use mtproto::{ParsedSecret, parse_secret};
 use platform::bind_tcp_listener;
-use router::{handle_explicit_conn, handle_transparent_conn, ExplicitConnState};
+use router::{ExplicitConnState, handle_explicit_conn, handle_transparent_conn};
 use transport::TransportManager;
 use ws_client::TlsContexts;
 
@@ -65,7 +66,49 @@ pub async fn start(
     metrics: Arc<TgProxyMetrics>,
     cancel: CancellationToken,
 ) -> Result<TgProxyHandle> {
-    start_with_overrides(cfg, metrics, cancel, TgProxyRuntimeOverrides::default()).await
+    start_with_overrides(cfg, metrics, cancel, runtime_overrides_from_env()?).await
+}
+
+fn runtime_overrides_from_env() -> Result<TgProxyRuntimeOverrides> {
+    let mut out = TgProxyRuntimeOverrides::default();
+    if let Ok(value) = std::env::var("SHUM_TG_TEST_ORIG_DST") {
+        out.orig_dst_override = Some(parse_env_addr("SHUM_TG_TEST_ORIG_DST", &value)?);
+    }
+    if let Ok(path) = std::env::var("SHUM_TG_CA_CERT") {
+        out.custom_ca_pem = std::fs::read(&path).map_err(|e| {
+            TgProxyError::Config(format!("cannot read SHUM_TG_CA_CERT {path:?}: {e}"))
+        })?;
+    }
+    out.wss_endpoint = std::env::var("SHUM_TG_WSS_ENDPOINT").ok();
+    out.wss_sni = std::env::var("SHUM_TG_WSS_SNI").ok();
+    out.wss_host = std::env::var("SHUM_TG_WSS_HOST").ok();
+    out.cf_worker_endpoints = std::env::var("SHUM_TG_CF_WORKER_ENDPOINTS")
+        .ok()
+        .into_iter()
+        .flat_map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .collect();
+    out.cf_h2_endpoint = std::env::var("SHUM_TG_CF_H2_ENDPOINT").ok();
+    out.cf_ws_endpoint = std::env::var("SHUM_TG_CF_WS_ENDPOINT").ok();
+    out.disable_startup_mask_probe = std::env::var_os("SHUM_TG_DISABLE_STARTUP_MASK_PROBE")
+        .is_some_and(|value| value == "1" || value == "true");
+    if let Ok(value) = std::env::var("SHUM_TG_DC_ENDPOINT") {
+        out.dc_tcp_endpoint = Some(parse_env_addr("SHUM_TG_DC_ENDPOINT", &value)?);
+    }
+    if let Ok(value) = std::env::var("SHUM_TG_MASK_ADDR") {
+        out.mask_addr = Some(parse_env_addr("SHUM_TG_MASK_ADDR", &value)?);
+    }
+    Ok(out)
+}
+
+fn parse_env_addr(name: &str, value: &str) -> Result<SocketAddr> {
+    SocketAddr::from_str(value)
+        .map_err(|e| TgProxyError::Config(format!("invalid {name} value {value:?}: {e}")))
 }
 
 pub async fn start_with_overrides(

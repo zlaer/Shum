@@ -613,9 +613,12 @@ def test_t1_f13_01_openwrt_default_uci_passes_validate_shum_uci(ctx: TestContext
     assert_eq(errors, [], f"Default OpenWrt UCI validation errors: {errors}")
 
     parsed = ctx.artifacts.parse_uci_config(uci_file)
+    global_section = parsed.get_section("main", "global")
     zap = parsed.get_section("zapret", "zapret")
     tg = parsed.get_section("tg_proxy", "tg_proxy")
+    assert_true(global_section is not None)
     assert_true(zap is not None and tg is not None)
+    assert_eq(global_section.options.get("enabled"), "0", "Shum must be disabled until explicitly enabled")
     assert_eq(zap.options.get("qnum"), "200")
     assert_eq(zap.options.get("fwmark", "").lower(), "0x40000000")
     assert_eq(tg.options.get("bypass_mark", "").lower(), "0x08000000")
@@ -630,12 +633,13 @@ def test_t1_f13_02_openwrt_init_d_procd_script_structure(ctx: TestContext) -> No
     text = init_file.read_text(encoding="utf-8")
     assert_true(text.startswith("#!/bin/sh /etc/rc.common"), "Must use #!/bin/sh /etc/rc.common")
     assert_in("USE_PROCD=1", text)
+    assert_in("uci -q get shum.global.enabled", text)
     assert_matches(r"(?m)^START=\d+", text)
     assert_in("procd_open_instance", text)
     assert_in("shumd", text)
     assert_in("procd_set_param respawn", text)
     assert_in("reload_service", text)
-    assert_in("HUP", text)
+    assert_in("/etc/init.d/shum restart", text)
     assert_in("service_triggers", text)
 
 
@@ -809,9 +813,9 @@ def test_t1_f14_01_packaging_scripts_and_makefile_exist(ctx: TestContext) -> Non
 
 
 def test_t1_f14_02_built_apk_valid_and_contains_shum_binaries(ctx: TestContext) -> None:
-    apk_path = ctx.find_package("apk", pattern="*shum*.apk")
+    apk_path = ctx.find_package("apk", pattern="shum-*.apk")
     info = ctx.artifacts.inspect_apk(apk_path)
-    assert_in(info.magic, ("ADB.", "ADBc"))
+    assert_in(info.magic, ("ADB.", "ADBd", "ADBc"))
     assert_true(info.schema != 0, "APKv3 schema must be non-zero")
     assert_true(len(info.blocks) >= 1, "APKv3 package must contain blocks")
     for marker in ("shum", "shumd", "shumctl", "nfqws2"):
@@ -819,7 +823,7 @@ def test_t1_f14_02_built_apk_valid_and_contains_shum_binaries(ctx: TestContext) 
 
 
 def test_t1_f14_03_built_ipk_valid_control_and_data_layout(ctx: TestContext) -> None:
-    ipk_path = ctx.find_package("ipk", pattern="*shum*.ipk")
+    ipk_path = ctx.find_package("ipk", pattern="shum-*.ipk")
     info = ctx.artifacts.inspect_ipk(ipk_path)
     assert_eq(info.debian_binary, "2.0")
     assert_eq(info.control_fields.get("Package"), "shum")
@@ -833,7 +837,7 @@ def test_t1_f14_03_built_ipk_valid_control_and_data_layout(ctx: TestContext) -> 
 
 
 def test_t1_f14_04_ipk_executable_permissions_and_conffiles(ctx: TestContext) -> None:
-    ipk_path = ctx.find_package("ipk", pattern="*shum*.ipk")
+    ipk_path = ctx.find_package("ipk", pattern="shum-*.ipk")
     info = ctx.artifacts.inspect_ipk(ipk_path)
     assert_in("conffiles", info.control_files, ".ipk control missing conffiles")
 

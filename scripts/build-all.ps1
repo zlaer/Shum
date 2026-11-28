@@ -53,24 +53,24 @@ if ($LASTEXITCODE -ne 0) { throw "LuCI IPK packaging failed" }
 
 $apkCommand = if ($ApkTool) { $ApkTool } else { (Get-Command apk -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }
 $packages = @($ipk, $luciIpk)
-if ($apkCommand) {
-    python (Join-Path $PSScriptRoot "pack-apk.py") --root $stage --output (Join-Path $dist "shum-$Version-$Arch.apk") --name shum --version $Version --arch $Arch --apk-tool $apkCommand
-    if ($LASTEXITCODE -ne 0) { throw "APK packaging failed" }
-    python (Join-Path $PSScriptRoot "pack-apk.py") --root $luciStage --output (Join-Path $dist "luci-app-shum-$Version-all.apk") --name luci-app-shum --version $Version --arch noarch --description "LuCI control panel for Shum" --apk-tool $apkCommand
-    if ($LASTEXITCODE -ne 0) { throw "LuCI APK packaging failed" }
-    $packages += @((Join-Path $dist "shum-$Version-$Arch.apk"), (Join-Path $dist "luci-app-shum-$Version-all.apk"))
-} else {
-    Write-Warning "apk-tools 3 was not found; generated .ipk packages for OpenWrt 23.05/24.10. Pass -ApkTool with an OpenWrt 25.12+ SDK apk binary to also build .apk packages."
-}
+$apkArgs = @()
+if ($apkCommand) { $apkArgs = @("--apk-tool", $apkCommand) }
+python (Join-Path $PSScriptRoot "pack-apk.py") --root $stage --output (Join-Path $dist "shum-$Version-$Arch.apk") --name shum --version $Version --arch $Arch --depends nftables --depends kmod-nft-queue @apkArgs
+if ($LASTEXITCODE -ne 0) { throw "APK packaging failed" }
+python (Join-Path $PSScriptRoot "pack-apk.py") --root $luciStage --output (Join-Path $dist "luci-app-shum-$Version-all.apk") --name luci-app-shum --version $Version --arch noarch --description "LuCI control panel for Shum" --depends shum --depends luci-base --depends rpcd-mod-ucode --depends ucode @apkArgs
+if ($LASTEXITCODE -ne 0) { throw "LuCI APK packaging failed" }
+$packages += @((Join-Path $dist "shum-$Version-$Arch.apk"), (Join-Path $dist "luci-app-shum-$Version-all.apk"))
 
 Push-Location $RepoRoot
 try {
     $hashes = @()
     foreach ($path in @($packages + @((Join-Path $dist "shumd"), (Join-Path $dist "shumctl"), (Join-Path $dist "nfqws2")))) {
         $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-        $relative = $path.Substring($dist.Length).TrimStart('\', '/').Replace('\', '/')
+        $distRoot = Join-Path $RepoRoot "dist"
+        $relative = $path.Substring($distRoot.Length).TrimStart('\', '/').Replace('\', '/')
         $hashes += "$hash  $relative"
     }
-    Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS") -Value $hashes -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $RepoRoot "dist\SHA256SUMS") -Value $hashes -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS") -Value ($hashes | ForEach-Object { $_ -replace '^([0-9a-f]{64})  aarch64/', '$1  ' }) -Encoding ascii
 } finally { Pop-Location }
 Write-Host "Packages created in $dist"

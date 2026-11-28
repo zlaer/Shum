@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use aes::cipher::{KeyIvInit, StreamCipher};
 use aes::Aes256;
+use aes::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use ipnet::{Ipv4Net, Ipv6Net};
 use rand::RngCore;
@@ -141,11 +141,7 @@ pub struct DecodedDc {
 impl DecodedDc {
     pub fn relay_dc_idx(self) -> i16 {
         let id = self.dc_id as i16;
-        if self.is_media {
-            -id
-        } else {
-            id
-        }
+        if self.is_media { -id } else { id }
     }
 }
 
@@ -258,7 +254,10 @@ pub fn is_reserved_obfs2_prefix(buf: &[u8]) -> bool {
 /// Builds a 64-byte upstream `relay_init` handshake (unhashed raw obfuscated2) and returns
 /// `(relay_init, tg_enc, tg_dec)` where `tg_enc` is fast-forwarded past the first 64 bytes
 /// and `tg_dec` starts at offset 0.
-pub fn build_relay_init(proto_tag: ProtoTag, relay_dc_idx: i16) -> ([u8; 64], Aes256Ctr, Aes256Ctr) {
+pub fn build_relay_init(
+    proto_tag: ProtoTag,
+    relay_dc_idx: i16,
+) -> ([u8; 64], Aes256Ctr, Aes256Ctr) {
     let mut rng = rand::thread_rng();
     let mut rnd = [0u8; 64];
     loop {
@@ -475,7 +474,9 @@ fn ip6_to_dc(ip: Ipv6Addr) -> Option<(u16, bool)> {
 }
 
 fn in_v4(ip: Ipv4Addr, cidr: &str) -> bool {
-    cidr.parse::<Ipv4Net>().map(|n| n.contains(&ip)).unwrap_or(false)
+    cidr.parse::<Ipv4Net>()
+        .map(|n| n.contains(&ip))
+        .unwrap_or(false)
 }
 
 /// Stateful MTProto packet boundary splitter keeping encrypted (`tg_enc`) and plaintext (`clt_dec`)
@@ -755,8 +756,7 @@ mod tests {
     #[test]
     fn test_obfs2_raw_transparent_vs_dd_secret_roundtrip() {
         // Transparent raw mode (secret = None): NO SHA-256!
-        let (init_raw, mut clt_enc, _clt_dec) =
-            build_client_obfs2(ProtoTag::Abridged, 2, None);
+        let (init_raw, mut clt_enc, _clt_dec) = build_client_obfs2(ProtoTag::Abridged, 2, None);
         let parsed = parse_client_obfs2(&init_raw, None).expect("raw parse");
         assert_eq!(parsed.proto_tag, ProtoTag::Abridged);
         assert_eq!(parsed.dc_idx, 2);
@@ -824,12 +824,27 @@ mod tests {
 
     #[test]
     fn test_ip_to_dc_mapping_and_passthrough_safety() {
-        assert_eq!(ip_to_dc("149.154.167.51".parse().unwrap()), Some((2, false)));
-        assert_eq!(ip_to_dc("149.154.167.91".parse().unwrap()), Some((4, false)));
-        assert_eq!(ip_to_dc("149.154.175.53".parse().unwrap()), Some((1, false)));
-        assert_eq!(ip_to_dc("149.154.175.100".parse().unwrap()), Some((3, false)));
+        assert_eq!(
+            ip_to_dc("149.154.167.51".parse().unwrap()),
+            Some((2, false))
+        );
+        assert_eq!(
+            ip_to_dc("149.154.167.91".parse().unwrap()),
+            Some((4, false))
+        );
+        assert_eq!(
+            ip_to_dc("149.154.175.53".parse().unwrap()),
+            Some((1, false))
+        );
+        assert_eq!(
+            ip_to_dc("149.154.175.100".parse().unwrap()),
+            Some((3, false))
+        );
         assert_eq!(ip_to_dc("149.154.171.5".parse().unwrap()), Some((5, false)));
-        assert_eq!(ip_to_dc("91.105.192.100".parse().unwrap()), Some((203, false)));
+        assert_eq!(
+            ip_to_dc("91.105.192.100".parse().unwrap()),
+            Some((203, false))
+        );
         assert_eq!(ip_to_dc("149.154.167.40".parse().unwrap()), Some((2, true)));
         assert_eq!(
             ip_to_dc("::ffff:149.154.167.51".parse().unwrap()),
@@ -846,7 +861,10 @@ mod tests {
 
     #[test]
     fn test_parse_secret_formats() {
-        assert_eq!(parse_secret("", "www.cloudflare.com").unwrap(), ParsedSecret::Raw);
+        assert_eq!(
+            parse_secret("", "www.cloudflare.com").unwrap(),
+            ParsedSecret::Raw
+        );
         assert_eq!(
             parse_secret("0123456789abcdef0123456789abcdef", "example.com").unwrap(),
             ParsedSecret::Ee {
@@ -903,7 +921,11 @@ mod tests {
 
         // Reject 0-word abridged header
         let mut bad_a = MsgSplitter::new(ProtoTag::Abridged);
-        assert!(bad_a.feed(&[0x00, 0x01, 0x02, 0x03], &[0x00, 0x01, 0x02, 0x03]).is_err());
+        assert!(
+            bad_a
+                .feed(&[0x00, 0x01, 0x02, 0x03], &[0x00, 0x01, 0x02, 0x03])
+                .is_err()
+        );
 
         // Intermediate quickack + oversized rejection
         let mut s_i = MsgSplitter::new(ProtoTag::Intermediate);
@@ -917,7 +939,11 @@ mod tests {
         assert!(s_bad.feed(&bad_len, &bad_len).is_err());
 
         let mut s_small = MsgSplitter::new(ProtoTag::PaddedIntermediate);
-        assert!(s_small.feed(&2u32.to_le_bytes(), &2u32.to_le_bytes()).is_err());
+        assert!(
+            s_small
+                .feed(&2u32.to_le_bytes(), &2u32.to_le_bytes())
+                .is_err()
+        );
 
         // Valid packet followed by invalid header in the same chunk must drain consumed bytes
         let mut s_mixed = MsgSplitter::new(ProtoTag::Intermediate);

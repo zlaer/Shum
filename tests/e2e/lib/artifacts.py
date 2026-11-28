@@ -406,6 +406,18 @@ def _decompress_adbc(raw: bytes) -> tuple[str, bytes]:
     raise ValueError(f"Unable to decompress ADBc stream (alg byte={alg_byte})")
 
 
+def _decompress_adbd(raw: bytes) -> tuple[str, bytes]:
+    """Decompress an ``ADBd`` container containing a raw deflate stream."""
+    if not raw.startswith(b"ADBd") or len(raw) < 5:
+        raise ValueError("Invalid ADBd container header")
+    import zlib
+
+    try:
+        return "deflate-raw", zlib.decompress(raw[4:], -zlib.MAX_WBITS)
+    except zlib.error as exc:
+        raise ValueError(f"Unable to decompress ADBd stream: {exc}") from exc
+
+
 def zlib_decompress(data: bytes) -> bytes:
     import zlib
 
@@ -459,6 +471,11 @@ def inspect_apk(path: Union[str, Path]) -> ApkInfo:
         compressed = False
         alg: Optional[str] = None
         adb_data = raw
+    elif magic == b"ADBd":
+        compressed = True
+        alg, adb_data = _decompress_adbd(raw)
+        if not adb_data.startswith(b"ADB.") or len(adb_data) < 8:
+            raise ValueError(f"Decompressed ADBd payload missing ADB. header in {p}")
     elif magic == b"ADBc":
         compressed = True
         alg, adb_data = _decompress_adbc(raw)
@@ -466,7 +483,7 @@ def inspect_apk(path: Union[str, Path]) -> ApkInfo:
             raise ValueError(f"Decompressed ADBc payload missing ADB. header in {p}")
     else:
         raise ValueError(
-            f"Not an APKv3 ADB package (expected b'ADB.' or b'ADBc', got {magic!r}): {p}"
+            f"Not an APKv3 ADB package (expected b'ADB.', b'ADBd' or b'ADBc', got {magic!r}): {p}"
         )
 
     schema = struct.unpack_from("<I", adb_data, 4)[0]
