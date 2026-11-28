@@ -68,7 +68,7 @@ try {
     $hashes = @()
     foreach ($path in @($packages + @((Join-Path $dist "shumd"), (Join-Path $dist "shumctl"), (Join-Path $dist "nfqws2")))) {
         $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-        $relative = [IO.Path]::GetRelativePath($dist, $path).Replace('\', '/')
+        $relative = $path.Substring($dist.Length).TrimStart('\', '/').Replace('\', '/')
         $hashes += "$hash  $relative"
     }
     Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS") -Value $hashes -Encoding ascii

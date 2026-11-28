@@ -100,7 +100,9 @@ pub fn render_nft(cfg: &ShumConfig) -> Result<String> {
         }
     }
     if !cfg.global.enabled || (!cfg.zapret.enabled && !cfg.tg_proxy.transparent_enabled) {
-        out.push_str("table inet shum_disabled { chain noop { type filter hook prerouting priority raw; policy accept; } }\n");
+        out.push_str(
+            "table inet shum_disabled {\n  chain noop {\n    type filter hook prerouting priority raw; policy accept;\n  }\n}\n",
+        );
     }
     Ok(out)
 }

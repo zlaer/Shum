@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use shum_core::{ListKind, ListManager, PresetCatalog};
@@ -247,6 +247,8 @@ fn main() -> Result<()> {
 fn run_service(action: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
+        use anyhow::Context;
+
         let status = StdCommand::new("/etc/init.d/shum")
             .arg(action)
             .status()
@@ -254,6 +256,7 @@ fn run_service(action: &str) -> Result<()> {
         if !status.success() {
             anyhow::bail!("service command exited with {status}");
         }
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -262,5 +265,4 @@ fn run_service(action: &str) -> Result<()> {
             "service control is available on OpenWrt only; use --dry-run for offline validation"
         );
     }
-    Ok(())
 }

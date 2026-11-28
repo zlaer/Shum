@@ -22,10 +22,19 @@ This file is the working checklist for continuing the project in this repository
 - [ ] Packaging: deterministic `.ipk` packaging and build scripts have been added. `.apk` output now delegates to the official `apk mkpkg` command and is optional; package compatibility, cross-build output, and checksums remain to be confirmed.
 - [ ] LuCI: menu, ACL, rpcd backend, and four ES6 views have been added; RPC and browser behavior remain to be confirmed.
 
+## Verification performed
+
+- [x] Built Windows host binaries and static `aarch64-unknown-linux-musl` Rust binaries; built `nfqws2`, staged Lua/fake assets, generated `.ipk` packages, and wrote `dist/aarch64/SHA256SUMS`.
+- [x] `cargo test --offline --workspace`: 44 passed (14 core, 23 proxy unit, 7 proxy integration).
+- [x] On Cudy WR3000S running OpenWrt 25.12.5 (`aarch64_cortex-a53`), staged binaries under `/tmp`; `shumd --check` and `shumctl doctor --json` passed.
+- [x] Ran a no-op daemon lifecycle smoke test: status became running, `shum_disabled` was created and removed on SIGTERM, and `fw4 check` passed. Test staging was removed afterward.
+- [ ] The live smoke test had zapret and both Telegram proxy modes disabled; NFQ queueing, Telegram traffic, LuCI, and package installation were not exercised.
+- [ ] `.apk` was not produced because this Windows environment lacks the OpenWrt 25.12+ host `apk mkpkg` tool/SDK. The router itself has apk-tools 3.0.5, but its target binary does not include `mkpkg`.
+
 ## Remaining milestones
 
 - [ ] Finish daemon supervision, service reload/stop behavior, status telemetry, and fw4 rule lifecycle.
-- [ ] Build host and `aarch64-unknown-linux-musl` binaries and produce installable OpenWrt packages. OpenWrt 23.05/24.10 use `.ipk`; OpenWrt 25.12+ uses `.apk`.
+- [ ] Produce an official `.apk` with an OpenWrt 25.12+ SDK and run package install/rollback on the router. OpenWrt 23.05/24.10 use `.ipk`; OpenWrt 25.12+ uses `.apk`.
 - [ ] Validate all offline E2E coverage and resolve failures.
 - [ ] Complete live-router verification with backups and recovery checks before changing router state.
 - [ ] Update this checklist with verified results and release limitations.
