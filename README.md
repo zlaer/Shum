@@ -106,9 +106,10 @@ uci set shum.zapret.preset='alt11'
 uci commit shum
 ```
 
-`alt11` is verified on Cudy WR3000S / OpenWrt 25.12.5: YouTube and ordinary HTTPS load.
-Strategy behaviour depends on the ISP and region, so test with `shumctl nft-gen` / `shumd --check`
-first and keep a recovery path.
+`alt12` is verified on Cudy WR3000S / OpenWrt 25.12.5: YouTube pages, the video CDN, and
+ordinary HTTPS load. `alt11` also loads pages but did not pass the video-CDN handshake on
+this ISP; `alt12` (an ALT11 variant) did. Strategy behaviour depends on the ISP and region,
+so test with `shumctl nft-gen` / `shumd --check` first and keep a recovery path.
 
 Upstream currently also ships `ALT14`, `FAKE TLS AUTO ALT4`, and `YouTube WS*`; those are not
 ported yet.

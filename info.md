@@ -41,11 +41,14 @@
 - LuCI: вход под `root` по HTTP, страница `/cgi-bin/luci/admin/services/shum/status` отдаёт 200; через ubus проверены `status`, `presets`, `get_list`, `logs`, `save_list`, а также отказ на path traversal и неразрешённый `action`.
 - IPv6: временный `shumd --tg-proxy-only` слушал `[::1]:1443`, `curl -6 http://[::1]:1443/` соединился (пустой ответ прокси), закрытый порт дал `curl` rc=7. Проверка выполнена в Linux/OpenWrt среде.
 - LAN-перехват TG проверен с source-specific правилом: ровно `+1` intercepted, `per_dc={"2":1}`, интернет 200. На роутере `tg_proxy.transparent_enabled=0`, потому что Telegram работает через локальный tg-ws-proxy на ПК; при необходимости роутерный перехват можно включить отдельно.
-- В UCI выбран пресет `alt11`; LuCI `presets` отдаёт `alt11`, выпадающий список в Settings заполняется из каталога. В панели доступны 22 пресета из upstream; новые upstream-пресеты (`ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS*`) ещё не портированы.
+- В UCI выбран пресет `alt12`; `shumd --check` проходит, LuCI `presets` отдаёт `alt12`, выпадающий список в Settings заполняется из каталога. `alt11` грузит сайты, но на этом провайдере не проходит TLS к видео-CDN; `alt12` проходит. В панели доступны 22 пресета из upstream; новые upstream-пресеты (`ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS*`) ещё не портированы.
+- Router-side Telegram proxy включён автоматически: `tg_proxy.transparent_enabled=1`, `dc_redirects` для DC1–DC5 указывают на `149.154.167.220`. Проверены синтетические obfs2-init для всех пяти DC: логи показывают `DC1/DC3/DC5 bridged via CF WS` и `DC2/DC4 bridged via WSS`, `ws_connections`/`cf_ws` растут. Устройствам не нужен локальный прокси; локальный TgWsProxy на ПК нужно отключить/убрать из настроек Telegram, чтобы проверить автоматический путь через роутер.
 - Аварийный откат проверен: сервис остановлен, `shum.global.enabled=0`, правила Shum удалены, `fw4 check` проходит, интернет восстановлен. После этого Shum снова включён уже с исправленными правилами.
 
 ## Что осталось
 
+- [ ] Проверить реальное воспроизведение видео YouTube в браузере (TLS к видео-CDN проходит; scripted-запросы `videoplayback` дают 403/404 из-за токенов, это не сетевая ошибка). Если видео всё ещё не играет — попробовать `alt13`/`exp`/`simple_fake` или QUIC-профиль.
+- [ ] Проверить Telegram на устройствах без локального прокси: роутерный transparent-перехват включён, но на ПК сейчас работает локальный TgWsProxy, который может перехватывать трафик раньше.
 - [ ] При желании портировать новые upstream-пресеты: `ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS`, `YouTube WS2`.
 - [x] Репозиторий залит на GitHub: `https://github.com/zlaer/Shum` (ветка `master`, README добавлен).
 - [x] Опубликован релиз `v0.1.0` с APK/IPK и `SHA256SUMS`: `https://github.com/zlaer/Shum/releases/tag/v0.1.0`.
@@ -55,7 +58,7 @@
 ## Текущее состояние роутера
 
 - `shum` и `luci-app-shum` установлены (0.1.0, актуальные бинарники).
-- Shum **включён**: `shum.global.enabled=1`, `shum.zapret.enabled=1`, preset `alt11`, `nfqws2` работает.
-- Роутерный TG-перехват выключен (`tg_proxy.transparent_enabled=0`), Telegram идёт через локальный tg-ws-proxy на ПК.
-- В nftables активна таблица `inet shum_zapret` с conntrack-safe очередью; YouTube и обычный HTTPS с ПК работают.
+- Shum **включён**: `shum.global.enabled=1`, `shum.zapret.enabled=1`, preset `alt12`, `nfqws2` работает.
+- Роутерный TG-перехват включён (`tg_proxy.transparent_enabled=1`), `dc_redirects` для DC1–DC5 указывают на `149.154.167.220`; устройствам локальный прокси не нужен.
+- В nftables активна таблица `inet shum_zapret` с conntrack-safe очередью; YouTube-страницы, видео-CDN и обычный HTTPS с ПК работают.
 - Автозапуск Shum включён (`/etc/rc.d/S95shum`), перезагрузка проверена.
