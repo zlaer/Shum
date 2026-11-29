@@ -72,6 +72,10 @@ On Linux, the OpenWrt SDK can build the same packages with `openwrt/shum/Makefil
 
 ## Install
 
+Prebuilt APK/IPK files are attached to
+[GitHub Releases](https://github.com/zlaer/Shum/releases). Download the `aarch64_cortex-a53`
+packages and verify `SHA256SUMS` before installing.
+
 Copy the packages to the router and install them:
 
 ```sh
