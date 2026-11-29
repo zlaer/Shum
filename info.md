@@ -43,14 +43,15 @@
 - LAN-перехват TG проверен с source-specific правилом: ровно `+1` intercepted, `per_dc={"2":1}`, интернет 200. Сейчас роутерный перехват включён и использует Cloudflare plain-WS; локальный TgWsProxy на ПК для этого не нужен.
 - В UCI выбран пресет `alt12`; `shumd --check` проходит, LuCI `presets` отдаёт `alt12`, выпадающий список в Settings заполняется из каталога. `alt11` грузит сайты, но на этом провайдере не проходит TLS к видео-CDN; `alt12` проходит. В панели доступны 22 пресета из upstream; новые upstream-пресеты (`ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS*`) ещё не портированы.
 - Добавлена первая вкладка LuCI **Overview**: только `Enable Shum`, `Enable zapret2` и выбор пресета; Status/Settings/Lists/Logs остались отдельными вкладками.
-- Telegram переведён на **Cloudflare WebSocket по HTTP (порт 80)**: `cf_proxy_domain=pclead.co.uk`, `fallback_cfproxy=1`, `tcp_fallback=0`, домены `kws1..5.pclead.co.uk` закреплены в `/etc/hosts` на Cloudflare IPv4. С роутера HTTP-upgrade `kws*.pclead.co.uk/apiws` отдаёт `101 Switching Protocols`; TLS-вариант блокируется провайдером, поэтому используется plain WS. В логах видны `DC1/3/5 bridged via CF WS` и `DC2/4 via WSS`; реальный MTProto `req_pq` через цепочку пока не получил ответ — проверка Telegram на устройствах остаётся.
-- Роутерный Telegram-перехват включён (`transparent_enabled=1`); если Telegram на устройствах всё ещё висит, это ограничение транспорта, а не отсутствие правил.
+- Telegram переведён на **свой Cloudflare Worker**: `cf_worker_domains=shum.xbox203847476474838933.workers.dev` (raw TCP tunnel `/apiws?dst=<DC>&dc=<N>`), `fallback_cfproxy=1`, `cf_proxy_domain=pclead.co.uk`, `tcp_fallback=0`, `dc_redirects=127.0.0.1` (быстрый fail direct-WS, чтобы Worker выбирался первым). Worker отвечает `426 Expected websocket` на обычный GET; в Shum видны `cf_worker=25`, `DC2 bridged via CF Worker`, рост `bytes_in/bytes_out` и медиа-сессии DC2 — реальный Telegram-трафик пошёл через Worker.
+- Публичные CF-домены `kws*.pclead.co.uk` оставлены только как аварийный fallback; телефонный `abridged`-трафик Worker поддерживает, потому что Worker — сырой TCP-туннель.
 - Аварийный откат проверен: сервис остановлен, `shum.global.enabled=0`, правила Shum удалены, `fw4 check` проходит, интернет восстановлен. После этого Shum снова включён уже с исправленными правилами.
 
 ## Что осталось
 
 - [ ] Проверить реальное воспроизведение видео YouTube в браузере (TLS к видео-CDN проходит; scripted-запросы `videoplayback` дают 403/404 из-за токенов, это не сетевая ошибка). Если видео всё ещё не играет — попробовать `alt13`/`exp`/`simple_fake` или QUIC-профиль.
-- [ ] Довести реальный MTProto через CF plain-WS: `101 Switching Protocols` и `bridged via CF WS` есть, но тестовый `req_pq` пока не получает ответ; проверить на реальном Telegram-клиенте и при необходимости исправить кадрирование/крипту моста.
+- [ ] Проверить Telegram на телефоне после настройки Worker: на ПК уже работает; телефон должен подключиться автоматически после полного закрытия/открытия приложения.
+- [ ] По желанию убрать публичный CF-fallback (`cf_proxy_domain`, `fallback_cfproxy`) после стабилизации Worker.
 - [ ] При желании портировать новые upstream-пресеты: `ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS`, `YouTube WS2`.
 - [x] Репозиторий залит на GitHub: `https://github.com/zlaer/Shum` (ветка `master`, README добавлен).
 - [x] Опубликован релиз `v0.1.0` с APK/IPK и `SHA256SUMS`: `https://github.com/zlaer/Shum/releases/tag/v0.1.0`.
@@ -61,6 +62,6 @@
 
 - `shum` и `luci-app-shum` установлены (0.1.0, актуальные бинарники).
 - Shum **включён**: `shum.global.enabled=1`, `shum.zapret.enabled=1`, preset `alt12`, `nfqws2` работает.
-- Роутерный TG-перехват **включён** (`tg_proxy.transparent_enabled=1`) и использует Cloudflare plain-WS (`cf_proxy_domain=pclead.co.uk`, `kws1..5` в `/etc/hosts`); на ПК локальный TgWsProxy для этого не нужен.
+- Роутерный TG-перехват **включён** (`tg_proxy.transparent_enabled=1`) и использует Cloudflare Worker `shum.xbox203847476474838933.workers.dev`; на ПК Telegram уже работает, телефон должен подхватиться автоматически.
 - В nftables активна таблица `inet shum_zapret` с conntrack-safe очередью; YouTube-страницы, видео-CDN и обычный HTTPS с ПК работают.
 - Автозапуск Shum включён (`/etc/rc.d/S95shum`), перезагрузка проверена.
