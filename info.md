@@ -32,6 +32,7 @@
 - Новые `shum` и `luci-app-shum` установлены через `apk add --allow-untrusted`.
 - SHA256 установленных `/usr/bin/shumd`, `/usr/bin/shumctl` совпадают с новыми артефактами.
 - `shumd --check`, `shumctl doctor --json` (`ok: true`), `fw4 check` — проходят.
+- `nfqws2 --version` работает (v1.0.8); сгенерированный набор с `zapret.enabled=1` и TG-перехватом проходит `nft -c -f` без применения. Активный трафик через nfqws2 не пускался.
 - LuCI: вход под `root` по HTTP, страница `/cgi-bin/luci/admin/services/shum/status` отдаёт 200; через ubus проверены `status`, `presets`, `get_list`, `logs`, `save_list`, а также отказ на path traversal и неразрешённый `action`.
 - IPv6: временный `shumd --tg-proxy-only` слушал `[::1]:1443`, `curl -6 http://[::1]:1443/` соединился (пустой ответ прокси), закрытый порт дал `curl` rc=7. Проверка выполнена в Linux/OpenWrt среде.
 - TG-перехват: при `global.enabled=1`, `zapret.enabled=0` установлены правила `fw4 dstnat` только для Telegram CIDR; изолированный тест с одним obfs2-init дал `intercepted=1`, `per_dc={"2":1}`. Общий интернет с ПК (HTTP) и ping с роутера во время активного окна работали.

@@ -25,6 +25,7 @@
   - E2E temp directories are created with a usable Windows DACL, and tier3/tier4 proxy tests pass a mock original destination.
 - [x] Deployed the new APK/LuCI APK to Cudy WR3000S / OpenWrt 25.12.5 (`aarch64_cortex-a53`); installed binary hashes match the artifacts.
 - [x] `shumd --check`, `shumctl doctor --json`, and `fw4 check` pass on the router.
+- [x] `nfqws2 --version` works (v1.0.8), and a generated ruleset with `zapret.enabled=1` plus TG interception passes `nft -c -f` without being applied. No live traffic was sent through nfqws2.
 - [x] LuCI verified in an authenticated HTTP session: status page returns 200; `ubus`/HTTP RPC calls for `status`, `presets`, `get_list`, `logs`, and `save_list` work; path traversal and unsupported actions are rejected.
 - [x] IPv6 listener verified on OpenWrt: `shumd --tg-proxy-only` listened on `[::1]:1443`, a `curl -6` connection succeeded (empty proxy reply), and a closed port returned connection refused.
 - [x] TG transparent interception rules (`fw4 dstnat`, Telegram CIDRs only) verified live; an isolated obfs2-init test produced `intercepted=1` with `per_dc={"2":1}`; general internet from the PC and router stayed reachable during the active window.
