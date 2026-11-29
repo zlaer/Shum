@@ -39,6 +39,7 @@
 - [ ] Test active **zapret** (nfqws2) on the router with a known-good provider-specific preset and an agreed recovery window. zapret was deliberately not enabled in this pass to avoid repeating the earlier client-internet outage.
 - [ ] Port newer upstream presets if needed: `ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS`, `YouTube WS2`.
 - [x] Pushed the repository to `https://github.com/zlaer/Shum` (`master`).
+- [x] Published release `v0.1.0` with APK/IPK packages and `SHA256SUMS`: `https://github.com/zlaer/Shum/releases/tag/v0.1.0`.
 - [ ] Optional: add CI (Rust tests, offline E2E, SHA256-manifest verification).
 
 ## Router installation
