@@ -5,7 +5,7 @@
 - Git baseline before this completion pass: `d795091` (`Complete Shum packaging and proxy fixes`).
 - The project has a Rust core, Telegram proxy, OpenWrt daemon/CLI, vendored `nfqws2`, LuCI views/RPC, package scripts, and offline/live E2E suites.
 - The release config ships with `global.enabled=0`. The procd init script checks the named UCI section `shum.global.enabled`.
-- The full offline E2E suite is green except for one environment skip: 200/201 pass, 1 skip, 0 fail, 0 error.
+- The full offline E2E suite is fully green: 201/201 pass, 0 fail, 0 error, 0 skip.
 
 ## Completed and verified
 
@@ -13,7 +13,7 @@
 - [x] Rebuilt current ARM `shumd` (`9e275b82…`) and `shumctl` (`d4c3d645…`) from the latest Rust sources; `nfqws2` is unchanged (`957d2567…`).
 - [x] Repacked APK/IPK; package payloads contain the new binaries. `dist/SHA256SUMS` and `dist/aarch64/SHA256SUMS` were regenerated and verified.
 - [x] `cargo test --offline --workspace`: 45 passed (15 core, 23 proxy unit, 7 proxy integration).
-- [x] Offline E2E: 200/201 passed, 1 skipped. `T1-F06-06` is skipped on Windows because the host socket policy blocks IPv6 loopback (`WinError 10013`); the IPv6 path was verified on OpenWrt instead.
+- [x] Offline E2E: 201/201 passed, 0 skipped. `T1-F06-06` passes once the host VPN/tunnel is disabled; the IPv6 path was also verified on OpenWrt.
 - [x] Fixed the remaining E2E failures:
   - CfH2 media mock now follows the upstream `cf_h2.py` contract: one de-framed plaintext MTProto body per `POST /api`, no obfs2 init in the body.
   - Truncated and unrecognized initial obfs2 handshakes to Telegram DCs are rejected immediately instead of leaking into passthrough.
@@ -27,6 +27,7 @@
 - [x] `shumd --check`, `shumctl doctor --json`, and `fw4 check` pass on the router.
 - [x] `nfqws2 --version` works (v1.0.8), and a generated ruleset with `zapret.enabled=1` plus TG interception passes `nft -c -f` without being applied. No live traffic was sent through nfqws2.
 - [x] LuCI verified in an authenticated HTTP session: status page returns 200; `ubus`/HTTP RPC calls for `status`, `presets`, `get_list`, `logs`, and `save_list` work; path traversal and unsupported actions are rejected.
+- [x] LuCI views use the real LuCI `return view.extend(...)` format instead of ES-module `export default`, fixing the browser `SyntaxError` on the Status page. Installed views on the router were re-deployed and compile in a LuCI-style function wrapper.
 - [x] IPv6 listener verified on OpenWrt: `shumd --tg-proxy-only` listened on `[::1]:1443`, a `curl -6` connection succeeded (empty proxy reply), and a closed port returned connection refused.
 - [x] TG transparent interception rules (`fw4 dstnat`, Telegram CIDRs only) verified live. With the host VPN disabled, a temporary source-specific rule isolated the test client: exactly one new `intercepted` session, `per_dc={"2":1}`, and general internet returned HTTP 200 during the active window. The broad rule also sees other LAN clients, which explains larger counter jumps.
 - [x] Rollback verified: service stopped, `global.enabled=0`, boot autostart disabled, no Shum nftables tables/rules remain, `fw4 check` passes, and internet is restored.

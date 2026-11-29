@@ -137,8 +137,9 @@ cargo test --offline --workspace
 python tests/e2e/run_e2e.py --mode offline
 ```
 
-The offline suite covers 201 tests (one is skipped on Windows because the OS blocks IPv6
-loopback; the IPv6 path is verified on OpenWrt). Live router tests:
+The offline suite covers 201 tests and passes in full on a Windows host (IPv6 loopback is also
+exercised once the host VPN/tunnel is disabled), and the IPv6 path is additionally verified on
+OpenWrt. Live router tests:
 
 ```sh
 python tests/e2e/run_e2e.py --mode live --router-host 192.168.1.1 --router-user root

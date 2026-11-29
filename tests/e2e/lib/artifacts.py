@@ -824,24 +824,31 @@ def check_js_syntax(path_or_text: Union[str, Path]) -> None:
     if not node:
         raise RuntimeError("node binary not found in PATH; cannot validate JS syntax")
 
-    tmp_path: Optional[Path] = None
+    label: Union[str, Path] = path_or_text
     if isinstance(path_or_text, Path):
-        target = path_or_text
+        text = path_or_text.read_text(encoding="utf-8")
     elif "\n" not in path_or_text and len(path_or_text) < 260 and Path(path_or_text).is_file():
-        target = Path(path_or_text)
+        label = Path(path_or_text)
+        text = label.read_text(encoding="utf-8")
     else:
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
-            tf.write(path_or_text)
-            tmp_path = Path(tf.name)
-        target = tmp_path
+        text = path_or_text
 
+    # LuCI compiles view files inside a function wrapper, so their top-level
+    # `return view.extend(...)` is valid there but not in a standalone script.
+    # Validate the same wrapped shape the LuCI loader uses.
+    check_text = text
+    if "'require view'" in text or '"require view"' in text:
+        check_text = "(function(){\n" + text + "\n})();\n"
+
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+        tf.write(check_text)
+        check_path = Path(tf.name)
     try:
-        proc = subprocess.run([node, "--check", str(target)], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run([node, "--check", str(check_path)], capture_output=True, text=True, timeout=15)
         if proc.returncode != 0:
-            raise ValueError(f"JavaScript syntax error in {target}: {(proc.stderr or proc.stdout).strip()}")
+            raise ValueError(f"JavaScript syntax error in {label}: {(proc.stderr or proc.stdout).strip()}")
     finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+        check_path.unlink(missing_ok=True)
 
 
 def _match_lua_long_bracket(text: str, pos: int) -> Optional[int]:

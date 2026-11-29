@@ -16,8 +16,8 @@
 ### Тесты
 
 - `cargo test --offline --workspace`: **45 тестов** проходят (15 core, 23 proxy unit, 7 proxy integration).
-- Полный offline E2E: **200 из 201 прошли, 0 fail, 0 error, 1 skip**.
-  - Skip: `T1-F06-06` — IPv6 loopback заблокирован политикой сокетов Windows (`WinError 10013`). IPv6-путь отдельно проверен на роутере (см. ниже).
+- Полный offline E2E: **201 из 201 прошли, 0 fail, 0 error, 0 skip**.
+- IPv6-путь проверен и локально (`T1-F06-06` проходит после отключения VPN), и на роутере.
 - Исправлены причины прежних падений E2E:
   - H2 media: тестовый mock `/api` теперь соответствует протоколу upstream `cf_h2.py` (plaintext MTProto body, без obfs2-заголовка в теле POST).
   - `T2-F06-03` / `T2-F06-01`: неполный или нераспознанный obfs2-заголовок к Telegram DC закрывается сразу, а не уходит в passthrough.
@@ -26,6 +26,7 @@
   - Валидация `tg_proxy.secret_hex` принимает все формы, которые понимает парсер: `32-hex`, `dd<32hex>`, `ee<32hex><domainhex>`.
   - Пустой `list dc_redirects ''` явно очищает встроенные DC2/DC4 redirects; тестовые окружения больше не зависят от реальных IP Telegram.
   - `luci.shum`: исправлен `jsonfilter`-синтаксис (`@.name` вместо `@$.name`) и лишний перевод строки при `save_list`; проверено на роутере.
+  - LuCI views переведены с `export default` на `return view.extend(...)` — формат, который компилирует реальный LuCI; устранён `SyntaxError: export declarations may only appear at top level of a module`.
 
 ### Роутер Cudy WR3000S / OpenWrt 25.12.5
 
