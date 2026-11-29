@@ -28,19 +28,21 @@
 - [x] `nfqws2 --version` works (v1.0.8), and a generated ruleset with `zapret.enabled=1` plus TG interception passes `nft -c -f` without being applied. No live traffic was sent through nfqws2.
 - [x] LuCI verified in an authenticated HTTP session: status page returns 200; `ubus`/HTTP RPC calls for `status`, `presets`, `get_list`, `logs`, and `save_list` work; path traversal and unsupported actions are rejected.
 - [x] IPv6 listener verified on OpenWrt: `shumd --tg-proxy-only` listened on `[::1]:1443`, a `curl -6` connection succeeded (empty proxy reply), and a closed port returned connection refused.
-- [x] TG transparent interception rules (`fw4 dstnat`, Telegram CIDRs only) verified live; an isolated obfs2-init test produced `intercepted=1` with `per_dc={"2":1}`; general internet from the PC and router stayed reachable during the active window.
+- [x] TG transparent interception rules (`fw4 dstnat`, Telegram CIDRs only) verified live. With the host VPN disabled, a temporary source-specific rule isolated the test client: exactly one new `intercepted` session, `per_dc={"2":1}`, and general internet returned HTTP 200 during the active window. The broad rule also sees other LAN clients, which explains larger counter jumps.
 - [x] Rollback verified: service stopped, `global.enabled=0`, boot autostart disabled, no Shum nftables tables/rules remain, `fw4 check` passes, and internet is restored.
+- [x] Selected `alt11` in UCI; `shumd --check` passes and LuCI `presets` exposes it. The Settings dropdown is populated from the 22-port catalog. Newer upstream presets (`ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS`, `YouTube WS2`) are not ported yet.
+- [x] Added [README.md](README.md) with build, install, LuCI, preset, safety, and test instructions.
+- [x] No APK signing: packages are distributed as-is with SHA256 verification, which is sufficient for GitHub releases.
 
 ## Still to do
 
 - [ ] Test active **zapret** (nfqws2) on the router with a known-good provider-specific preset and an agreed recovery window. zapret was deliberately not enabled in this pass to avoid repeating the earlier client-internet outage.
-- [ ] Verify LAN interception from a client with a normal default route. This Windows host sends Telegram traffic through a local Happ/VPN route, so the observed `intercepted` increase cannot be attributed conclusively to the test socket.
-- [ ] Decide whether to ship signed APK packages and how to distribute/trust the signing key.
-- [ ] Optional: add a README and CI (Rust tests, offline E2E, SHA256-manifest verification). Only `info.md` and `ROADMAP.md` are present today.
+- [ ] Port newer upstream presets if needed: `ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS`, `YouTube WS2`.
+- [ ] Push this repository to `https://github.com/zlaer/Shum` and optionally add CI (Rust tests, offline E2E, SHA256-manifest verification). The README is ready.
 
 ## Router installation
 
 - `shum` and `luci-app-shum` (0.1.0) are installed with the current binaries.
 - They are stopped, UCI-disabled (`shum.global.enabled=0`), and disabled at boot.
-- `/etc/config/shum` was restored to its pre-test contents.
+- `/etc/config/shum` was restored after the active test; the only intentional change is `shum.zapret.preset=alt11`.
 - No active Shum nftables rules remain; only the normal `inet fw4` table is present.

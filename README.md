@@ -1,0 +1,154 @@
+# Shum
+
+Shum is an OpenWrt control plane for [zapret2](https://github.com/bol-van/zapret2)-style DPI
+bypass and a transparent Telegram MTProto proxy, with a LuCI panel.
+
+It packages three pieces into two OpenWrt packages:
+
+- **`shum`** — Rust daemon/CLI, vendored `nfqws2`, Lua strategies, fake TLS/QUIC/STUN blobs,
+  domain/IP lists, procd init script, firewall hotplug script.
+- **`luci-app-shum`** — four LuCI views (Status, Settings, Lists, Logs) and an `rpcd`
+  backend (`luci.shum`).
+
+The proxy accepts raw obfuscated2 MTProto from LAN clients, including media DCs, and routes
+upstream through a five-tier transport chain: direct WebSocket pool with domain fronting,
+Cloudflare Worker pool, Cloudflare HTTP/2 `/api` media multiplexing, Cloudflare WebSocket
+balancer, and direct TCP fallback. Explicit MTProto (`dd` and Fake-TLS `ee`) is supported too.
+
+## Features
+
+- 22 zapret strategies ported from [flowseal/zapret-discord-youtube](https://github.com/flowseal/zapret-discord-youtube)
+  (`general`, `ALT` … `ALT13`, `EXP`, Fake-TLS AUTO, SIMPLE FAKE).
+- Preset, GameFilter, IPSet mode, active Discord/Game UDP fake and list editing from LuCI.
+- Transparent Telegram interception for Telegram CIDRs only, with per-DC/transport counters.
+- Fake-TLS active-probe masking and replay protection for the explicit proxy.
+- Atomic config/list writes, a 1024-entry proxy log ring, `doctor`/`status`/`logs`/`presets` CLI.
+- Deterministic APKv3 and IPK packaging without the OpenWrt SDK.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `crates/shum-core` | UCI config, preset compiler, lists, assets |
+| `crates/shum-tg-proxy` | MTProto transparent/explicit proxy and transports |
+| `crates/shumd` | `shumd` daemon and `shumctl` CLI |
+| `openwrt/shum` | OpenWrt package, init script, hotplug, default UCI |
+| `openwrt/luci-app-shum` | LuCI views, menu/ACL, `rpcd` backend |
+| `vendor/zapret2` | vendored `nfqws2` sources and Lua |
+| `vendor/zapret-discord-youtube` | upstream preset `.bat` sources and runtime blobs |
+| `scripts` | build, cross-build, APK/IPK packaging |
+| `tests/e2e` | offline and live opaque-box E2E suites |
+
+## Requirements
+
+- Rust 1.85+ (the current tree is tested with 1.100) and the `aarch64-unknown-linux-musl` target.
+- On Windows: [Zig](https://ziglang.org/) and `cargo-zigbuild` for a self-contained musl cross-build.
+- Go 1.22+ and Python 3.10+ for APK/IPK packaging.
+- OpenWrt 24.10+ on the target (tested on OpenWrt 25.12.5, Cudy WR3000S, `aarch64_cortex-a53`).
+  The router needs `nftables` and `kmod-nft-queue`; LuCI needs `luci-base`, `rpcd-mod-ucode`,
+  and `ucode`.
+
+## Build
+
+```powershell
+# Windows: host binaries, aarch64 binaries, nfqws2, APK/IPK, SHA256 manifests
+pwsh -File scripts/build-all.ps1
+```
+
+Artifacts land in `dist/`:
+
+```text
+dist/aarch64/shumd
+dist/aarch64/shumctl
+dist/aarch64/nfqws2
+dist/aarch64/*.apk
+dist/aarch64/*.ipk
+dist/aarch64/SHA256SUMS
+dist/SHA256SUMS
+```
+
+On Linux, the OpenWrt SDK can build the same packages with `openwrt/shum/Makefile` and
+`openwrt/luci-app-shum/Makefile`.
+
+## Install
+
+Copy the packages to the router and install them:
+
+```sh
+scp dist/aarch64/shum-0.1.0-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/luci-app-shum-0.1.0-all.apk root@192.168.1.1:/tmp/
+ssh root@192.168.1.1
+apk add --allow-untrusted /tmp/shum-0.1.0-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.1.0-all.apk
+```
+
+For `opkg`-based images use the `.ipk` files instead:
+
+```sh
+opkg install shum-0.1.0-aarch64_cortex-a53.ipk luci-app-shum-0.1.0-aarch64_cortex-a53.ipk
+```
+
+The release config ships with `shum.global.enabled=0`, so installing does not start
+interception. Open **LuCI → Services → Shum**, choose a preset and enable only what you need.
+
+Packages are **unsigned**. Verify `SHA256SUMS` before installing, or build them yourself.
+
+## Presets
+
+The preset list is a port of the upstream `general*.bat` strategies. Select a preset in
+**LuCI → Services → Shum → Settings**, or set it directly:
+
+```sh
+uci set shum.zapret.preset='alt11'
+uci commit shum
+```
+
+`alt11` is a good starting point on Cudy WR3000S / OpenWrt 25.12.5. Strategy behaviour depends
+on the ISP and region, so test with `shumctl nft-gen` / `shumd --check` first and keep a
+recovery path.
+
+Upstream currently also ships `ALT14`, `FAKE TLS AUTO ALT4`, and `YouTube WS*`; those are not
+ported yet.
+
+## Safety
+
+Enabling zapret queues traffic through `nfqws2`. A bad preset or queue setup can interrupt
+internet access for every LAN client. Before enabling it:
+
+```sh
+uci set shum.global.enabled='0'
+uci commit shum
+/etc/init.d/shum stop
+nft delete table inet shum_zapret 2>/dev/null || true
+fw4 check
+```
+
+To test only the Telegram proxy, set `shum.zapret.enabled=0` and enable
+`shum.tg_proxy.transparent_enabled`; the generated firewall rules then redirect only Telegram
+CIDRs.
+
+## Tests
+
+```sh
+cargo test --offline --workspace
+python tests/e2e/run_e2e.py --mode offline
+```
+
+The offline suite covers 201 tests (one is skipped on Windows because the OS blocks IPv6
+loopback; the IPv6 path is verified on OpenWrt). Live router tests:
+
+```sh
+python tests/e2e/run_e2e.py --mode live --router-host 192.168.1.1 --router-user root
+```
+
+The live suite snapshots the router's UCI/nftables state and restores it, but review
+`tests/e2e/lib/router_safety.py` before running it against a production router.
+
+## Status
+
+See [ROADMAP.md](ROADMAP.md) for the current verified state and remaining work, and
+[info.md](info.md) for the Russian summary of the last completion pass.
+
+## License
+
+MIT. Vendored components keep their upstream licenses; see `vendor/zapret2/LICENSE.txt` and
+`vendor/zapret-discord-youtube/LICENSE.txt`.
