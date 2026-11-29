@@ -36,14 +36,14 @@
 - [x] TG transparent interception rules (`fw4 dstnat`, Telegram CIDRs only) verified live. With the host VPN disabled, a temporary source-specific rule isolated the test client: exactly one new `intercepted` session, `per_dc={"2":1}`, and general internet returned HTTP 200 during the active window. The broad rule also sees other LAN clients, which explains larger counter jumps.
 - [x] Rollback verified: service stopped, `global.enabled=0`, boot autostart disabled, no Shum nftables tables/rules remain, `fw4 check` passes, and internet is restored.
 - [x] Selected `alt12` after testing all presets against the video CDN: `alt11` loads pages but fails the video-CDN TLS handshake on this ISP, while `alt9`, `alt12`, `alt13`, `exp`, and `simple_fake` pass. `alt12` also loads YouTube pages and ordinary HTTPS. `shumd --check` and the LuCI `presets` contract pass.
-- [x] Router-side TG proxy enabled for automatic LAN use: `tg_proxy.transparent_enabled=1` and `dc_redirects` map DC1–DC5 to `149.154.167.220`. Synthetic obfs2 inits for every DC show `DC1/DC3/DC5 bridged via CF WS` and `DC2/DC4 bridged via WSS`; `ws_connections` and `cf_ws` advance. Devices do not need a local proxy; the PC-side TgWsProxy must be removed for a clean test.
+- [x] Router-side TG proxy tested but currently **disabled** (`tg_proxy.transparent_enabled=0`): with it enabled, Telegram on the phone and PC hung at "Connecting". The router has no working upstream: direct WS to `kws*.web.telegram.org` / `.99` and TCP to DCs are blocked, the upstream CF `.co.uk` domains do not resolve, and `.220` answers 404/302 instead of a WebSocket upgrade. Synthetic obfs2 inits occasionally bridged (`DC2/4 via WSS`, `DC1/3/5 via CF WS`) but real MTProto sessions did not.
 - [x] Added [README.md](README.md) with build, install, LuCI, preset, safety, and test instructions.
 - [x] No APK signing: packages are distributed as-is with SHA256 verification, which is sufficient for GitHub releases.
 
 ## Still to do
 
 - [ ] Verify real YouTube video playback in a browser. TLS to the video CDN passes; scripted `videoplayback` requests return 403/404 because of token binding, which is not a network error. If playback still fails, try `alt13`/`exp`/`simple_fake` or a QUIC profile.
-- [ ] Verify Telegram on devices without a local proxy. Router transparent interception is enabled; the PC's local TgWsProxy may intercept traffic first.
+- [ ] Automatic Telegram on the phone needs a working router upstream: a Cloudflare Worker/domain, VPN/WARP, or forwarding to the local TgWsProxy. The PC's local TgWsProxy works; the router has no reachable upstream on this ISP.
 - [ ] Port newer upstream presets if needed: `ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS`, `YouTube WS2`.
 - [x] Pushed the repository to `https://github.com/zlaer/Shum` (`master`).
 - [x] Published release `v0.1.0` with APK/IPK packages and `SHA256SUMS`: `https://github.com/zlaer/Shum/releases/tag/v0.1.0`.
@@ -53,6 +53,6 @@
 
 - `shum` and `luci-app-shum` (0.1.0) are installed with the current binaries.
 - Shum is **enabled** (`shum.global.enabled=1`, `shum.zapret.enabled=1`, preset `alt12`) and running; `nfqws2` is active.
-- Router-side Telegram interception is enabled (`tg_proxy.transparent_enabled=1`); `dc_redirects` maps DC1–DC5 to `149.154.167.220`.
+- Router-side Telegram interception is disabled (`tg_proxy.transparent_enabled=0`) because no working upstream is reachable from the router; Telegram currently works through the local TgWsProxy on the PC.
 - Boot autostart is enabled (`/etc/rc.d/S95shum`) and a reboot test passed.
 - The active `inet shum_zapret` table uses conntrack-safe queue rules; YouTube pages, the video CDN, and ordinary HTTPS work from the PC.
