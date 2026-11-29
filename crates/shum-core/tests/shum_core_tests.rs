@@ -756,7 +756,7 @@ config tg_proxy 'tg_proxy'
 	option explicit_enabled '1'
 	option secret_hex 'abcdef0123456789abcdef0123456789'
 	option fake_tls_domain 'www.cloudflare.com'
-	list dc_redirects '' # empty ignored, preserves default DCs
+	list dc_redirects '' # explicit empty list clears the built-in DC2/DC4 redirects
 	list cf_worker_domains ''
 	option fallback_cfproxy '0'
 	option tcp_fallback '1'
@@ -768,7 +768,7 @@ config tg_proxy 'tg_proxy'
 
     assert_eq!(cfg.global.log_level, "warn");
     assert_eq!(cfg.zapret.preset, "alt13");
-    assert_eq!(cfg.tg_proxy.dc_redirects.len(), 2);
+    assert_eq!(cfg.tg_proxy.dc_redirects.len(), 0);
     assert!(cfg.tg_proxy.cf_worker_domains.is_empty());
     assert!(!cfg.tg_proxy.fallback_cfproxy);
 
@@ -814,6 +814,7 @@ config tg_proxy 'tg_proxy'
     assert!(matches!(bad.validate(), Err(ShumError::Validation(_))));
 
     let mut bad = cfg.clone();
+    bad.tg_proxy.dc_redirects = shum_core::TgProxyConfig::default().dc_redirects;
     bad.tg_proxy.dc_redirects[0].dc = 0;
     assert!(matches!(bad.validate(), Err(ShumError::Validation(_))));
 
@@ -1161,5 +1162,38 @@ fn atomic_write_bytes_cleans_up_tmp_file_on_rename_error() {
     for entry in fs::read_dir(&tmp.path).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.contains(".tmp."), "leaked temp file: {name}");
+    }
+}
+
+#[test]
+fn validate_accepts_all_mtproto_secret_forms() {
+    let mut cfg = ShumConfig::default();
+    cfg.tg_proxy.explicit_enabled = true;
+    cfg.tg_proxy.fake_tls_domain = "cloudflare.com".to_string();
+
+    let domain_hex: String = "cloudflare.com"
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let secret = "00112233445566778899aabbccddeeff";
+    for accepted in [
+        secret.to_string(),
+        format!("dd{secret}"),
+        format!("ee{secret}{domain_hex}"),
+        format!("EE{secret}{domain_hex}"),
+    ] {
+        cfg.tg_proxy.secret_hex = accepted.clone();
+        assert!(
+            cfg.validate().is_ok(),
+            "valid MTProto secret was rejected: {accepted}"
+        );
+    }
+
+    for rejected in ["", "not-hex", "dd00", "ee00", "ee0011"] {
+        cfg.tg_proxy.secret_hex = rejected.to_string();
+        assert!(
+            cfg.validate().is_err(),
+            "invalid MTProto secret was accepted: {rejected:?}"
+        );
     }
 }

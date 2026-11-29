@@ -27,6 +27,7 @@ from lib.framework import (  # noqa: E402
     TestContext,
     TestFailure,
     TestResult,
+    TestSkipped,
     audit_coverage,
     normalize_feature,
 )
@@ -160,6 +161,11 @@ def run_single_test(
             mode=tc.mode,
         ) as ctx:
             tc.fn(ctx)
+    except TestSkipped as exc:
+        status = "SKIP"
+        err_msg = str(exc)
+        err_type = type(exc).__name__
+        tb_str = traceback.format_exc()
     except MissingImplementationError as exc:
         status = "MISSING_IMPL"
         err_msg = str(exc)
@@ -225,7 +231,7 @@ def build_json_payload(
     results: list[TestResult],
     cov: Optional[CoverageReport],
 ) -> dict[str, Any]:
-    counts = {"PASS": 0, "FAIL": 0, "MISSING_IMPL": 0, "ERROR": 0}
+    counts = {"PASS": 0, "FAIL": 0, "MISSING_IMPL": 0, "ERROR": 0, "SKIP": 0}
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
 
@@ -438,6 +444,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"[PASS]         {res.id:<14} ({res.duration_ms:.1f}ms) {res.title}")
             else:
                 print(f"[PASS] {res.id} - {res.title}")
+        elif res.status == "SKIP":
+            print(f"[SKIP]         {res.id:<14} ({res.duration_ms:.1f}ms) {res.title}")
+            if res.error:
+                print(f"  Reason: {res.error}")
         else:
             any_failed = True
             print(f"[{res.status:<12}] {res.id:<14} ({res.duration_ms:.1f}ms) {res.title}")
@@ -452,9 +462,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     failed_n = sum(1 for r in results if r.status == "FAIL")
     missing_n = sum(1 for r in results if r.status == "MISSING_IMPL")
     err_n = sum(1 for r in results if r.status == "ERROR")
+    skip_n = sum(1 for r in results if r.status == "SKIP")
     print(
         f"\nSummary: total={len(results)} pass={passed_n} fail={failed_n} "
-        f"missing_impl={missing_n} error={err_n}"
+        f"missing_impl={missing_n} error={err_n} skip={skip_n}"
     )
 
     if cov_report is not None:

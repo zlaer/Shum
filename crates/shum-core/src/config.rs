@@ -410,11 +410,11 @@ impl ShumConfig {
                             }
                         }
                         (UciSection::TgProxy, "dc_redirects") => {
+                            if !seen_dc_list {
+                                cfg.tg_proxy.dc_redirects.clear();
+                                seen_dc_list = true;
+                            }
                             if !val.trim().is_empty() {
-                                if !seen_dc_list {
-                                    cfg.tg_proxy.dc_redirects.clear();
-                                    seen_dc_list = true;
-                                }
                                 let parsed: DcRedirect =
                                     val.parse().map_err(|e: ShumError| ShumError::UciParse {
                                         line: line_no,
@@ -751,20 +751,19 @@ impl ShumConfig {
                 ))
             })?;
 
+        let secret = self.tg_proxy.secret_hex.trim();
         if self.tg_proxy.explicit_enabled {
-            let s = self.tg_proxy.secret_hex.trim();
-            if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_valid_mtproto_secret(secret) {
                 return Err(ShumError::Validation(
-                    "tg_proxy.secret_hex must be 32 hex chars when explicit_enabled=1".to_string(),
+                    "tg_proxy.secret_hex must be 32-hex, dd<32hex>, or ee<32hex><domainhex> when explicit_enabled=1"
+                        .to_string(),
                 ));
             }
-        } else if !self.tg_proxy.secret_hex.trim().is_empty() {
-            let s = self.tg_proxy.secret_hex.trim();
-            if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(ShumError::Validation(
-                    "tg_proxy.secret_hex must be empty or 32 hex chars".to_string(),
-                ));
-            }
+        } else if !secret.is_empty() && !is_valid_mtproto_secret(secret) {
+            return Err(ShumError::Validation(
+                "tg_proxy.secret_hex must be empty, 32-hex, dd<32hex>, or ee<32hex><domainhex>"
+                    .to_string(),
+            ));
         }
 
         for dc in &self.tg_proxy.dc_redirects {
@@ -1043,4 +1042,27 @@ fn apply_uci_option(
         }
     }
     Ok(())
+}
+
+/// Accepts every MTProto secret form understood by `parse_secret`:
+/// 32 hex chars (dd, or ee when a fake-TLS domain is configured),
+/// `dd<32hex>`, and `ee<32hex><domainhex>`.
+fn is_valid_mtproto_secret(secret: &str) -> bool {
+    fn hex16(value: &str) -> bool {
+        value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    if hex16(secret) {
+        return true;
+    }
+    let lower = secret.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("dd") {
+        return hex16(rest);
+    }
+    if let Some(rest) = lower.strip_prefix("ee") {
+        return rest.len() >= 34
+            && rest.len() % 2 == 0
+            && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
 }

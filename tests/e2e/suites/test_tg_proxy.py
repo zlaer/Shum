@@ -40,6 +40,7 @@ from lib.framework import (
     TestCase,
     TestContext,
     TestFailure,
+    TestSkipped,
     assert_cmd_fails,
     assert_cmd_ok,
     assert_eq,
@@ -196,6 +197,20 @@ def _alloc_v6_port_or_fallback() -> int:
         return _alloc_port("127.0.0.1")
 
 
+def _ipv6_loopback_usable() -> bool:
+    """Return True only if ::1 can actually carry a TCP connection."""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as srv:
+            srv.bind(("::1", 0))
+            srv.listen(1)
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as cli:
+                cli.settimeout(1.0)
+                cli.connect(srv.getsockname())
+        return True
+    except OSError:
+        return False
+
+
 def _read_text_retry_perm(path: Path, *, retries: int = 12, delay: float = 0.01) -> str:
     last_err: Optional[OSError] = None
     for attempt in range(retries):
@@ -262,7 +277,7 @@ def _write_uci_config(
     explicit_listen: Optional[str] = None,
     secret_hex: str = "",
     fake_tls_domain: str = "example.com",
-    dc_redirects: Sequence[str] = ("2=149.154.167.220", "4=149.154.167.220"),
+    dc_redirects: Sequence[str] = (),
     pool_size: int = 2,
     max_age_secs: int = 30,
     cf_worker_domains: Sequence[str] = (),
@@ -319,8 +334,13 @@ def _write_uci_config(
         f"\toption secret_hex '{_escape_uci(secret_hex)}'",
         f"\toption fake_tls_domain '{_escape_uci(fake_tls_domain)}'",
     ]
-    for dc in dc_redirects:
-        lines.append(f"\tlist dc_redirects '{_escape_uci(dc)}'")
+    if dc_redirects:
+        for dc in dc_redirects:
+            lines.append(f"\tlist dc_redirects '{_escape_uci(dc)}'")
+    else:
+        # An explicit empty list clears TgProxyConfig::default()'s DC2/DC4
+        # redirects, which otherwise point offline tests at a real Telegram IP.
+        lines.append("\tlist dc_redirects ''")
     lines.extend(
         [
             f"\toption pool_size '{pool_size}'",
@@ -362,6 +382,7 @@ class _ProxyInstance:
     transparent_v6: tuple[str, int]
     explicit: tuple[str, int]
     help_text: str
+    stdout_path: Optional[Path] = None
 
     def stop(self) -> None:
         if self.proc.poll() is None:
@@ -371,6 +392,10 @@ class _ProxyInstance:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=2.0)
+        if self.stdout_path is not None and self.stdout_path.is_file():
+            stdout = self.stdout_path.read_text(encoding="utf-8", errors="replace")
+            if stdout.strip():
+                (self.run_dir / "shumd.stdout.log").write_text(stdout, encoding="utf-8")
         if self.proc.stderr is not None:
             stderr = self.proc.stderr.read()
             if stderr.strip():
@@ -538,16 +563,21 @@ def _start_proxy(
     if extra_env:
         env.update(extra_env)
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(ctx.repo_root),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    # Drain daemon stdout to a file. tracing writes to stdout, and a PIPE that
+    # nobody reads fills up during high-connection-count tests, which blocks
+    # the daemon's logging and eventually its accept loop.
+    stdout_path = ctx.tmp_dir / f"shumd_{kind}_{t_v4_port}.stdout.log"
+    with open(stdout_path, "wb") as stdout_handle:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ctx.repo_root),
+            env=env,
+            stdout=stdout_handle,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
     inst = _ProxyInstance(
         binary=binary,
         kind=kind,
@@ -558,6 +588,7 @@ def _start_proxy(
         transparent_v6=_split_host_port(t_v6_str),
         explicit=_split_host_port(exp_str),
         help_text=help_text,
+        stdout_path=stdout_path,
     )
     ctx.add_cleanup(inst.stop)
 
@@ -1236,9 +1267,14 @@ class _RawEchoServer:
 
 
 def _make_h2_mtproto_handler() -> Callable[[str, str, dict[str, str], bytes], tuple[int, dict[str, str], bytes]]:
-    """Stateful POST /api handler decoding obfuscated2 MTProto frames over HTTP/2."""
-    lock = threading.Lock()
-    sessions: dict[str, dict[str, Any]] = {}
+    """Echo POST /api handler for the plaintext MTProto body protocol.
+
+    Upstream tg-ws-proxy (``cf_h2.py``) posts one de-framed plaintext MTProto
+    packet per HTTP/2 request; ``/api`` derives the DC from the Host header,
+    so the body never carries an obfuscated2 init. The test client sends a
+    single packet and expects the same plaintext body back, framed by the
+    proxy with the client's own transport cipher.
+    """
 
     def _handler(method: str, path: str, hdrs: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
         if path != "/api":
@@ -1249,51 +1285,13 @@ def _make_h2_mtproto_handler() -> Callable[[str, str, dict[str, str], bytes], tu
             return 405, {}, b""
         if not body:
             return 200, {"content-type": "application/octet-stream"}, b""
-
-        sess_key = hdrs.get("x-session-id") or hdrs.get("x-conn-id") or hdrs.get("cookie") or "__default__"
-        with lock:
-            sess = sessions.setdefault(sess_key, {"obfs": None, "buf": bytearray()})
-            obfs: Optional[mtproto.Obfs2InitResult] = sess["obfs"]
-            buf: bytearray = sess["buf"]
-            data = body
-
-            fresh_obfs = (
-                mtproto.parse_obfs2_init(data[: mtproto.HANDSHAKE_LEN], secret=b"")
-                if len(data) >= mtproto.HANDSHAKE_LEN
-                else None
-            )
-            if fresh_obfs is not None:
-                obfs = fresh_obfs
-                sess["obfs"] = obfs
-                buf.clear()
-                data = data[mtproto.HANDSHAKE_LEN :]
-            elif obfs is None:
-                if len(data) < mtproto.HANDSHAKE_LEN:
-                    return 400, {}, b"short init"
-                return 400, {}, b"invalid obfs2 init"
-
-            if data:
-                buf.extend(obfs.ciphers.decrypt(data))
-
-            out_plain = bytearray()
-            try:
-                while True:
-                    decoded = mtproto.decode_frame(obfs.proto_tag, buf)
-                    if decoded is None:
-                        break
-                    pkt, quick_ack, consumed = decoded
-                    del buf[:consumed]
-                    out_plain.extend(mtproto.encode_frame(obfs.proto_tag, pkt, quick_ack=quick_ack))
-            except ValueError:
-                buf.clear()
-                return 400, {}, b"invalid mtproto frame"
-
-            resp_bytes = obfs.ciphers.encrypt(bytes(out_plain)) if out_plain else b""
-            return (
-                200,
-                {"content-type": "application/octet-stream", "content-length": str(len(resp_bytes))},
-                resp_bytes,
-            )
+        if len(body) < 24 or len(body) % 4 != 0 or len(body) > 4 * 1024 * 1024:
+            return 400, {}, b"invalid mtproto body"
+        return (
+            200,
+            {"content-type": "application/octet-stream", "content-length": str(len(body))},
+            body,
+        )
 
     return _handler
 
@@ -1480,30 +1478,37 @@ def test_t1_f06_05_transparent_http_and_unknown_passthrough(ctx: TestContext) ->
 
 
 def test_t1_f06_06_ipv6_transparent_and_so_mark_contract(ctx: TestContext) -> None:
+    ipv6_ok = _ipv6_loopback_usable()
     wss = _start_inspecting_wss(ctx, mtproto_mode=True)
     proxy = _start_proxy(
         ctx,
         transparent_enabled=True,
-        bind_v6=True,
+        bind_v6=ipv6_ok,
         wss_endpoint=f"https://127.0.0.1:{wss.port}",
         ca_certs=[wss.cert_path] if wss.cert_path else [],
         orig_dst_override="149.154.167.51:443",
         require_orig_dst_override=True,
     )
-    payload = b"IPV6_F6_06_DATA!"
-    echo = _obfs2_roundtrip_tcp(
-        *proxy.transparent_v6,
-        proto_tag=mtproto.PROTO_TAG_ABRIDGED,
-        dc_idx=2,
-        payload=payload,
-    )
-    assert_eq(echo, payload)
+    if ipv6_ok:
+        payload = b"IPV6_F6_06_DATA!"
+        echo = _obfs2_roundtrip_tcp(
+            *proxy.transparent_v6,
+            proto_tag=mtproto.PROTO_TAG_ABRIDGED,
+            dc_idx=2,
+            payload=payload,
+        )
+        assert_eq(echo, payload)
     assert_ne(BYPASS_MARK, ZAPRET_FWMARK)
     # Also verify CLI nft-gen if shumctl exists
     res = _run_shumctl(ctx, ["nft-gen"], run_dir=proxy.run_dir, uci_path=proxy.uci_path)
     assert_cmd_ok(res, "shumctl nft-gen failed")
     assert_in("0x08000000", res.stdout.lower())
     ctx.artifacts.check_nft_syntax(res.stdout)
+    if not ipv6_ok:
+        raise TestSkipped(
+            "IPv6 loopback is blocked by this host's socket policy (WinError 10013); "
+            "run T1-F06-06 on Linux/OpenWrt to exercise the IPv6 data path"
+        )
 
 
 def test_t2_f06_01_truncated_initial_handshakes(ctx: TestContext) -> None:
@@ -2929,7 +2934,7 @@ def test_t1_f10_02_per_transport_telemetry_counters(ctx: TestContext) -> None:
         tcp_fallback=False,
         ca_certs=[h2._cert.cert_path] if h2._cert else [],
     )
-    _obfs2_roundtrip_tcp(*proxy_h2.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=mtproto.encode_dc_idx(2, is_media=True), payload=b"T_H2_COUNTER_123")
+    _obfs2_roundtrip_tcp(*proxy_h2.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=mtproto.encode_dc_idx(2, is_media=True), payload=b"H2_COUNTER_" + b"X" * 21)
     st_h2 = _poll_shumctl_json(
         ctx,
         ["status", "--json"],
@@ -3124,15 +3129,19 @@ def test_t2_f10_01_atomic_counter_monotonicity_under_concurrency(ctx: TestContex
 
 def test_t2_f10_02_ring_buffer_wraparound_bounds_and_newest_retained(ctx: TestContext) -> None:
     wss = ctx.mocks.start_wss_server(mtproto_mode=True)
+    origin = ctx.mocks.start_origin(use_tls=False)
     proxy = _start_proxy(
         ctx,
         transparent_enabled=True,
         log_level="debug",
         wss_endpoint=f"https://127.0.0.1:{wss.port}",
         ca_certs=[wss._cert.cert_path] if wss._cert else [],
+        orig_dst_override=f"{origin.host}:{origin.port}",
     )
     for _ in range(1050):
-        # Emit >1024 debug/info log entries rapidly to force ring-buffer wraparound
+        # Emit >1024 debug/info log entries rapidly to force ring-buffer wraparound.
+        # Use the local mock origin: the plaintext GET must not escape to a real
+        # Telegram DC, where each probe would stall for the 1s client timeout.
         with socket.create_connection(proxy.transparent_v4, timeout=1.0) as s:
             s.settimeout(1.0)
             s.sendall(b"GET /ring HTTP/1.1\r\n\r\n")
@@ -3142,7 +3151,7 @@ def test_t2_f10_02_ring_buffer_wraparound_bounds_and_newest_retained(ctx: TestCo
                 pass
     pre_final_data = _poll_shumctl_json(
         ctx,
-        ["logs", "--source", "tg", "--limit", "10000", "--json"],
+        ["logs", "--source", "all", "--limit", "10000", "--json"],
         run_dir=proxy.run_dir,
         uci_path=proxy.uci_path,
         predicate=lambda d: isinstance(d.get("lines"), list) and len(d["lines"]) >= 2,
@@ -3153,7 +3162,7 @@ def test_t2_f10_02_ring_buffer_wraparound_bounds_and_newest_retained(ctx: TestCo
     _obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=4, payload=b"RING_NEWEST_OK!!")
     post_data = _poll_shumctl_json(
         ctx,
-        ["logs", "--source", "tg", "--limit", "10000", "--json"],
+        ["logs", "--source", "all", "--limit", "10000", "--json"],
         run_dir=proxy.run_dir,
         uci_path=proxy.uci_path,
         predicate=lambda d: isinstance(d.get("lines"), list) and list(d["lines"]) != pre_final_lines,

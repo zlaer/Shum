@@ -24,9 +24,32 @@ if ($rustup) {
     & rustup target add $Target
     if ($LASTEXITCODE -ne 0) { throw "rustup target add $Target failed" }
 }
+
+# Windows hosts have no aarch64 musl C toolchain, and ring/rustls need one for
+# their assembly/C shims. Prefer cargo-zigbuild, which supplies zig as both the
+# C compiler and the linker, and keep zig's caches inside the repository so the
+# build does not depend on a writable %LOCALAPPDATA%\zig.
+$useZigbuild = $false
+if ($env:OS -eq "Windows_NT" -and $Target -like "*linux-musl") {
+    $zigbuild = Get-Command cargo-zigbuild -ErrorAction SilentlyContinue
+    $zig = Get-Command zig -ErrorAction SilentlyContinue
+    if ($zigbuild -and $zig) {
+        $useZigbuild = $true
+        $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $RepoRoot "target\zig-cache\global"
+        $env:ZIG_LOCAL_CACHE_DIR = Join-Path $RepoRoot "target\zig-cache\local"
+        New-Item -ItemType Directory -Force -Path $env:ZIG_GLOBAL_CACHE_DIR, $env:ZIG_LOCAL_CACHE_DIR | Out-Null
+        Write-Host "Cross-building $Target with cargo-zigbuild (zig $(& $zig.Source version))"
+    } else {
+        Write-Warning "cargo-zigbuild/zig not found; falling back to cargo with the configured C linker"
+    }
+}
+
 if ($Linker) { $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = $Linker }
 $cargoArgs = @("build", "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"), "--target", $Target)
 if ($Profile -eq "release") { $cargoArgs += "--release" }
+if ($useZigbuild) {
+    $cargoArgs[0] = "zigbuild"
+}
 & $cargo.Source @cargoArgs
 if ($LASTEXITCODE -ne 0) { throw "Cargo cross-build failed for $Target" }
 

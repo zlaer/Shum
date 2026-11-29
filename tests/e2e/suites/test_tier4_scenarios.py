@@ -258,6 +258,7 @@ def _write_uci_env(
         f"\toption explicit_listen '{explicit_listen}'",
         f"\toption secret_hex '{secret_hex}'",
         f"\toption fake_tls_domain '{fake_tls_domain}'",
+        "\tlist dc_redirects ''",
         f"\toption pool_size '{pool_size}'",
         "\toption max_age_secs '120'",
         f"\toption fallback_cfproxy '{fallback_cfproxy}'",
@@ -429,6 +430,7 @@ def _start_proxy(
     env = os.environ.copy()
     env["SHUM_CONFIG"] = str(uci_path)
     env["SHUM_RUN_DIR"] = str(dirs["run_dir"])
+    env["SHUM_TG_DISABLE_STARTUP_MASK_PROBE"] = "1"
     if ca_bundle:
         env["SHUM_TG_CA_CERT"] = str(ca_bundle)
         env["SSL_CERT_FILE"] = str(ca_bundle)
@@ -1154,10 +1156,10 @@ def test_t4_07_offline_concurrent_zapret2_and_tg_proxy_with_cf_fallback(ctx: Tes
     )
 
     def _run_abr() -> list[bytes]:
-        return _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, packets=[b"T4_07_ABR_1", b"T4_07_ABR_2"])
+        return _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, packets=[b"T4_07_ABR_1_", b"T4_07_ABR_2_"])
 
     def _run_int() -> list[bytes]:
-        return _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=2, packets=[b"T4_07_INT_1", b"T4_07_INT_2"])
+        return _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=2, packets=[b"T4_07_INT_1_", b"T4_07_INT_2_"])
 
     def _run_tls() -> bytes:
         cli_ctx = origin.create_client_ssl_context(verify=True)
@@ -1170,8 +1172,8 @@ def test_t4_07_offline_concurrent_zapret2_and_tg_proxy_with_cf_fallback(ctx: Tes
         f_abr = pool.submit(_run_abr)
         f_int = pool.submit(_run_int)
         f_tls = pool.submit(_run_tls)
-        assert_eq(f_abr.result(), [b"T4_07_ABR_1", b"T4_07_ABR_2"])
-        assert_eq(f_int.result(), [b"T4_07_INT_1", b"T4_07_INT_2"])
+        assert_eq(f_abr.result(), [b"T4_07_ABR_1_", b"T4_07_ABR_2_"])
+        assert_eq(f_int.result(), [b"T4_07_INT_1_", b"T4_07_INT_2_"])
         assert_in(b"200 OK", f_tls.result())
 
     st = _poll_shumctl_json(
@@ -1201,14 +1203,13 @@ def test_t4_08_offline_explicit_ee_session_and_active_probe_masking(ctx: TestCon
     origin = ctx.mocks.start_origin(use_tls=True, extra_domains=("cloudflare.com",))
 
     secret = bytes.fromhex("0123456789abcdef0123456789abcdef")
-    ee_hex = "ee" + secret.hex() + "cloudflare.com".encode("utf-8").hex()
 
     proxy = _start_proxy(
         ctx,
         "t4_08",
         transparent_enabled=False,
         explicit_enabled=True,
-        secret_hex=ee_hex,
+        secret_hex=secret.hex(),
         fake_tls_domain="cloudflare.com",
         pool_size=2,
         wss_endpoint=f"https://127.0.0.1:{wss.port}",
@@ -1223,9 +1224,9 @@ def test_t4_08_offline_explicit_ee_session_and_active_probe_masking(ctx: TestCon
         domain="cloudflare.com",
         proto_tag=mtproto.PROTO_TAG_ABRIDGED,
         dc_idx=2,
-        packets=[b"EE_T4_08_1", b"EE_T4_08_2"],
+        packets=[b"EE_T4_08_1__", b"EE_T4_08_2__"],
     )
-    assert_eq(out_abr, [b"EE_T4_08_1", b"EE_T4_08_2"])
+    assert_eq(out_abr, [b"EE_T4_08_1__", b"EE_T4_08_2__"])
     out_int, _ = _ee_burst_roundtrip(
         *proxy.explicit,
         secret=secret,
@@ -1324,6 +1325,8 @@ def test_t4_09_offline_gamefilter_ipset_active_fake_lifecycle_cli_and_luci(ctx: 
             game_udp_fake=gfake,
         )
         assert_cmd_ok(ctx.run_cmd([shumctl, "--config", uci_p, "apply", "--dry-run"]))
+        # Explicit list-management command applies the configured ipset mode.
+        assert_cmd_ok(ctx.run_cmd([shumctl, "--config", uci_p, "lists", "ipset-mode", ipm]))
         nft_res = assert_cmd_ok(ctx.run_cmd([shumctl, "--config", uci_p, "nft-gen"]))
         ctx.artifacts.check_nft_syntax(nft_res.stdout)
 

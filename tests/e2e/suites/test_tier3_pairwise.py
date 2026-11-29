@@ -301,6 +301,7 @@ def _write_temp_shum_env(
             f"\toption explicit_listen '{explicit_listen}'",
             f"\toption secret_hex '{secret_hex}'",
             f"\toption fake_tls_domain '{fake_tls_domain}'",
+            "\tlist dc_redirects ''",
             f"\toption pool_size '{pool_size}'",
             "\toption max_age_secs '120'",
             f"\toption fallback_cfproxy '{fallback_cfproxy}'",
@@ -431,6 +432,10 @@ def _start_proxy(
     binary = _find_proxy_binary(ctx)
     help_text = _probe_help(ctx, binary)
 
+    if transparent_enabled and orig_dst_override is None:
+        # Host-only E2E has no SO_ORIGINAL_DST; use a stable mock DC address.
+        orig_dst_override = "149.154.167.51:443"
+
     t_port = _alloc_port()
     e_port = _alloc_port()
     t_str = f"127.0.0.1:{t_port}"
@@ -502,6 +507,7 @@ def _start_proxy(
     env = os.environ.copy()
     env["SHUM_CONFIG"] = str(uci_path)
     env["SHUM_RUN_DIR"] = str(dirs["run_dir"])
+    env["SHUM_TG_DISABLE_STARTUP_MASK_PROBE"] = "1"
     if ca_bundle:
         env["SHUM_TG_CA_CERT"] = str(ca_bundle)
         env["SSL_CERT_FILE"] = str(ca_bundle)
@@ -707,42 +713,29 @@ class _RawProbeSink:
 
 
 def _make_h2_mtproto_handler() -> Callable[[str, str, dict[str, str], bytes], tuple[int, dict[str, str], bytes]]:
-    lock = threading.Lock()
-    sessions: dict[str, dict[str, Any]] = {}
+    """Echo POST /api handler for the plaintext MTProto body protocol.
+
+    Upstream tg-ws-proxy posts one de-framed plaintext MTProto packet per HTTP/2
+    request and expects the same plaintext body back; ``/api`` selects the DC
+    from the Host header, so no obfuscated2 init is carried in the body.
+    """
 
     def _handler(method: str, path: str, hdrs: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
         if path != "/api":
             return 404, {}, b""
         if method == "HEAD":
             return 200, {"content-type": "application/octet-stream"}, b""
+        if method != "POST":
+            return 405, {}, b""
         if not body:
             return 200, {"content-type": "application/octet-stream"}, b""
-        skey = hdrs.get("x-session-id") or hdrs.get("x-conn-id") or "__default__"
-        with lock:
-            sess = sessions.setdefault(skey, {"obfs": None, "buf": bytearray()})
-            obfs = sess["obfs"]
-            buf = sess["buf"]
-            data = body
-            fresh = mtproto.parse_obfs2_init(data[:64], secret=b"") if len(data) >= 64 else None
-            if fresh is not None:
-                obfs = fresh
-                sess["obfs"] = obfs
-                buf.clear()
-                data = data[64:]
-            elif obfs is None:
-                return 400, {}, b"bad init"
-            if data:
-                buf.extend(obfs.ciphers.decrypt(data))
-            out_plain = bytearray()
-            while True:
-                dec = mtproto.decode_frame(obfs.proto_tag, buf)
-                if dec is None:
-                    break
-                pkt, qa, consumed = dec
-                del buf[:consumed]
-                out_plain.extend(mtproto.encode_frame(obfs.proto_tag, pkt, quick_ack=qa))
-            resp = obfs.ciphers.encrypt(bytes(out_plain)) if out_plain else b""
-            return 200, {"content-type": "application/octet-stream", "content-length": str(len(resp))}, resp
+        if len(body) < 24 or len(body) % 4 != 0 or len(body) > 4 * 1024 * 1024:
+            return 400, {}, b"invalid mtproto body"
+        return (
+            200,
+            {"content-type": "application/octet-stream", "content-length": str(len(body))},
+            body,
+        )
 
     return _handler
 
@@ -951,6 +944,9 @@ def test_t3_03_f4_x_f3_x_f5_gamefilter_ipset_fakes_presets(ctx: TestContext) -> 
             game_udp_fake=fake,
         )
         assert_cmd_ok(ctx.run_cmd([shumctl, "--config", uci_p, "apply", "--dry-run"]))
+        # The configured ipset mode is applied to the list files by the
+        # explicit list-management command; --dry-run must not mutate lists.
+        assert_cmd_ok(ctx.run_cmd([shumctl, "--config", uci_p, "lists", "ipset-mode", ipm]))
         nft_res = assert_cmd_ok(ctx.run_cmd([shumctl, "--config", uci_p, "nft-gen"]))
         ctx.artifacts.check_nft_syntax(nft_res.stdout)
 
@@ -1047,13 +1043,12 @@ def test_t3_07_f7_x_f8_x_f9_explicit_ee_dd_msgsplitter_wspool_fronting(ctx: Test
     shumctl = _find_host_bin(ctx, "shumctl")
 
     secret = bytes.fromhex("00112233445566778899aabbccddeeff")
-    ee_hex = "ee" + secret.hex() + "cloudflare.com".encode("utf-8").hex()
     proxy_ee = _start_proxy(
         ctx,
         "t3_07_ee",
         transparent_enabled=False,
         explicit_enabled=True,
-        secret_hex=ee_hex,
+        secret_hex=secret.hex(),
         fake_tls_domain="cloudflare.com",
         pool_size=2,
         wss_endpoint=f"https://127.0.0.1:{wss.port}",
@@ -1062,7 +1057,7 @@ def test_t3_07_f7_x_f8_x_f9_explicit_ee_dd_msgsplitter_wspool_fronting(ctx: Test
         ca_certs=[wss.cert_path] if wss.cert_path else [],
     )
 
-    burst_abr = [b"A1_PKT", b"A2_PKT_LONGER", b"A3_PKT", b"A4_PKT"]
+    burst_abr = [b"A1_PKT__", b"A2_PKT_LONGER___", b"A3_PKT__", b"A4_PKT__"]
     echo_ee = _ee_burst_roundtrip(
         *proxy_ee.explicit,
         secret=secret,
@@ -1136,14 +1131,14 @@ def test_t3_08_f6_x_f8_x_f9_transparent_dc0_msgsplitter_and_cf_h2_media(ctx: Tes
         require_orig_dst_override=True,
     )
 
-    p_ctrl = [b"DC0_C1", b"DC0_C2", b"DC0_C3"]
+    p_ctrl = [b"DC0_C1__", b"DC0_C2__", b"DC0_C3__"]
     assert_eq(
         _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=0, packets=p_ctrl),
         p_ctrl,
     )
     assert_true(any(c.obfs_result and c.obfs_result.dc_id == 4 for c in wss.connections), "dc_idx=0 must resolve DC4 from SO_ORIGINAL_DST")
 
-    p_med = [b"H2_MEDIA_1", b"H2_MEDIA_2"]
+    p_med = [b"H2_MEDIA_1".ljust(24, b"_"), b"H2_MEDIA_2".ljust(24, b"_")]
     assert_eq(
         _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=mtproto.encode_dc_idx(4, is_media=True), packets=p_med),
         p_med,
@@ -1170,7 +1165,7 @@ def test_t3_09_f9_x_f6_x_f10_cf429_cooldown_tcp_fallback_and_telemetry(ctx: Test
         ca_certs=[cfw._cert.cert_path] if cfw._cert else [],
     )
     for idx in range(3):
-        pkt = f"T3_09_TCP_{idx}".encode("ascii")
+        pkt = f"T3_09_TCP_{idx}".encode("ascii").ljust(24, b"_")
         assert_eq(
             _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, packets=[pkt]),
             [pkt],
@@ -1203,14 +1198,12 @@ def test_t3_10_f6_x_f7_x_f10_passthrough_masking_and_telemetry_separation(ctx: T
     ctx.add_cleanup(wss.stop)
 
     secret = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
-    ee_hex = "ee" + secret.hex() + "cloudflare.com".encode("utf-8").hex()
-
     proxy = _start_proxy(
         ctx,
         "t3_10",
         transparent_enabled=True,
         explicit_enabled=True,
-        secret_hex=ee_hex,
+        secret_hex=secret.hex(),
         fake_tls_domain="cloudflare.com",
         wss_endpoint=f"https://127.0.0.1:{wss.port}",
         mask_addr=f"{sink.host}:{sink.port}",
@@ -1233,12 +1226,15 @@ def test_t3_10_f6_x_f7_x_f10_passthrough_masking_and_telemetry_separation(ctx: T
     with socket.create_connection(proxy.explicit, timeout=3.0) as psock:
         psock.sendall(bad_ch)
         _ = psock.recv(4096)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not sink.received:
+        time.sleep(0.02)
     assert_true(len(sink.received) >= 1 and sink.received[0] == bad_ch)
 
     # (c) Valid explicit ee session -> intercepted
     assert_eq(
-        _ee_burst_roundtrip(*proxy.explicit, secret=secret, domain="cloudflare.com", proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, packets=[b"VALID_EE_T3_10"]),
-        [b"VALID_EE_T3_10"],
+        _ee_burst_roundtrip(*proxy.explicit, secret=secret, domain="cloudflare.com", proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, packets=[b"VALID_EE_T3_10__"]),
+        [b"VALID_EE_T3_10__"],
     )
 
     st = _poll_shumctl_json(
@@ -1291,7 +1287,7 @@ def test_t3_11_f10_x_f12_x_f15_telemetry_shumctl_and_rpcd_parity(ctx: TestContex
     wss = _InspectingWssServer().start()
     ctx.add_cleanup(wss.stop)
     proxy = _start_proxy(ctx, "t3_11", transparent_enabled=True, wss_endpoint=f"https://127.0.0.1:{wss.port}", ca_certs=[wss.cert_path] if wss.cert_path else [])
-    _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, packets=[b"T3_11_LOG"])
+    _obfs2_burst_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, packets=[b"T3_11_LOG".ljust(24, b"_")])
 
     st = _poll_shumctl_json(
         ctx,

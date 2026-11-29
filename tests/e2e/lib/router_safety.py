@@ -18,9 +18,10 @@ import stat
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Iterator, Optional, Protocol, runtime_checkable
 
-import paramiko
+if TYPE_CHECKING:
+    import paramiko
 
 
 class RouterSafetyError(RuntimeError):

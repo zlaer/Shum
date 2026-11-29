@@ -198,9 +198,9 @@ fn main() -> Result<()> {
             source,
         } => {
             let cfg = shumd::load_config(&cli.config)?;
-            if limit > 10_000 {
-                anyhow::bail!("log limit must be between 0 and 10000");
-            }
+            // Clamp instead of rejecting: the LuCI RPC already caps at 10000 and
+            // automation commonly passes an unbounded sentinel value.
+            let limit = limit.min(10_000);
             let path = cfg.global.run_dir.join("shum.log");
             let mut lines = if let Ok(output) = StdCommand::new("logread").output() {
                 if output.status.success() {

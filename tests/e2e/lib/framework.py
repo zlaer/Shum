@@ -46,6 +46,15 @@ class MissingImplementationError(TestFailure):
     """
 
 
+class TestSkipped(TestFailure):
+    """Raised when the host environment cannot exercise a required path.
+
+    Used for environment restrictions (for example an OS policy that blocks
+    IPv6 loopback) so the suite can report ``SKIP`` instead of a misleading
+    failure.  The covered behavior must still be verified on a suitable host.
+    """
+
+
 @dataclass
 class TestCase:
     id: str

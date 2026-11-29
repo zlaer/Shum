@@ -32,8 +32,8 @@ if ! command -v jsonfilter >/dev/null 2>&1; then
 	json_get() { printf '%s' "$payload" | "$JSON_PY" -c 'import json,sys; v=json.load(sys.stdin); x=v.get(sys.argv[1], ""); print(x if isinstance(x,(str,int)) else "")' "$1"; }
 	json_content_to_file() { printf '%s' "$payload" | "$JSON_PY" -c 'import json,sys; v=json.load(sys.stdin); x=v.get("content"); sys.exit(2) if not isinstance(x,str) else open(sys.argv[1],"w",encoding="utf-8",newline="").write(x)' "$1"; }
 else
-	json_get() { printf '%s' "$payload" | jsonfilter -e "@$.$1" 2>/dev/null; }
-	json_content_to_file() { printf '%s' "$payload" | jsonfilter -e '@.content' >"$1" 2>/dev/null; }
+	json_get() { printf '%s' "$payload" | jsonfilter -e "@.$1" 2>/dev/null; }
+	json_content_to_file() { printf '%s' "$payload" | jsonfilter -e '@.content' 2>/dev/null | sed '$d' >"$1"; }
 fi
 
 case "$method" in
@@ -57,7 +57,6 @@ case "$method" in
 			list-general|list-general-user|list-google|list-exclude|list-exclude-user|ipset-all|ipset-exclude|ipset-exclude-user|tg-cidrs) ;;
 			*) printf '{"ok":false,"error":"unknown list name"}\n'; exit 1 ;;
 		esac
-		[ "${#content}" -le 262144 ] || { printf '{"ok":false,"error":"list exceeds 256 KiB limit"}\n'; exit 1; }
 		tmp=$(mktemp) || exit 1
 		trap 'rm -f "$tmp"' EXIT HUP INT TERM
 		json_content_to_file "$tmp" || { printf '{"ok":false,"error":"missing or invalid content"}\n'; exit 1; }

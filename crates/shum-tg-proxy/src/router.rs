@@ -187,9 +187,29 @@ pub async fn handle_transparent_conn(
         return;
     }
 
+    // A client that half-closes before sending a full 64-byte obfuscated2 header
+    // cannot be a valid MTProto session for a Telegram DC. Passing the partial
+    // prefix through would connect to the real DC and hold the client open
+    // until the upstream closes, so reject it immediately. Non-Telegram
+    // destinations keep the generic passthrough behavior.
+    let telegram_dst = ip_to_dc(orig_dst.ip()).is_some();
+    if saw_eof && peek_buf.len() < 64 && telegram_dst {
+        metrics.log(
+            LogLevel::Debug,
+            "router",
+            format!(
+                "incomplete initial handshake from {orig_dst} ({} bytes); closing",
+                peek_buf.len()
+            ),
+        );
+        let _ = stream.shutdown().await;
+        return;
+    }
+
     if peek_buf.len() >= 64
         && !looks_like_tls_client_hello(&peek_buf)
         && !looks_like_http(&peek_buf)
+        && !looks_like_ssh_banner(&peek_buf)
     {
         let hs: [u8; 64] = peek_buf[..64].try_into().expect("64B slice");
         if let Some(mut parsed) = parse_client_obfs2(&hs, None) {
@@ -234,10 +254,24 @@ pub async fn handle_transparent_conn(
             };
             let _ = dispatch_and_bridge(tm, metrics, ctx).await;
             return;
+        } else if telegram_dst {
+            // A full 64-byte prefix that is neither a recognized cleartext
+            // protocol nor a valid obfuscated2 header must not be replayed to
+            // a Telegram DC: the client is not a session we can route, and a
+            // passthrough would leak the probe upstream.
+            metrics.log(
+                LogLevel::Debug,
+                "router",
+                format!(
+                    "unrecognized 64-byte initial handshake from {orig_dst}; closing"
+                ),
+            );
+            drain_and_close(stream).await;
+            return;
         }
     }
 
-    // TLS ClientHello, HTTP, short, or unrecognized -> transparent passthrough to original dst
+    // TLS ClientHello, HTTP, SSH banner, or short cleartext -> transparent passthrough
     passthrough_stream(
         stream,
         peek_buf,
@@ -434,9 +468,17 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
             state.metrics.log(
                 LogLevel::Info,
                 "fake_tls",
-                format!("masking unauthenticated/replayed TLS probe to {fake_tls_domain}"),
+                format!(
+                    "masking unauthenticated/replayed TLS probe to {} (mask_addr={:?})",
+                    if fake_tls_domain.is_empty() {
+                        "<domain>"
+                    } else {
+                        fake_tls_domain.as_str()
+                    },
+                    state.overrides.mask_addr
+                ),
             );
-            let _ = mask_tls_probe(
+            if let Err(e) = mask_tls_probe(
                 stream,
                 &client_hello,
                 &fake_tls_domain,
@@ -444,7 +486,14 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
                 state.connector.as_ref(),
                 state.tm.cfg().bypass_mark,
             )
-            .await;
+            .await
+            {
+                state.metrics.log(
+                    LogLevel::Warn,
+                    "fake_tls",
+                    format!("TLS probe masking failed: {e}"),
+                );
+            }
         }
         return;
     }
