@@ -5,7 +5,7 @@ const listNames = [ 'list-general-user', 'list-exclude-user', 'ipset-exclude-use
 const getList = rpc.declare({ object: 'luci.shum', method: 'get_list', params: [ 'name' ] });
 const saveList = rpc.declare({ object: 'luci.shum', method: 'save_list', params: [ 'name', 'content' ] });
 
-export default view.extend({
+return view.extend({
 	load: function() {
 		return Promise.all(listNames.map(function(name) {
 			return getList(name).then(function(value) { return value || { name: name, content: '' }; })

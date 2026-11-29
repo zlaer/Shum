@@ -5,7 +5,7 @@
 
 const callPresets = rpc.declare({ object: 'luci.shum', method: 'presets' });
 
-export default view.extend({
+return view.extend({
 	load: function() {
 		return Promise.all([ uci.load('shum'), callPresets() ]).then(function(values) {
 			return { uci: values[0], catalog: values[1] };

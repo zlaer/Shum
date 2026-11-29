@@ -4,7 +4,7 @@
 
 const callStatus = rpc.declare({ object: 'luci.shum', method: 'status' });
 
-export default view.extend({
+return view.extend({
 	load: function() {
 		return callStatus().catch(function(error) {
 			return { error: String(error), running: false, tg_stats: {} };

@@ -1265,7 +1265,13 @@ def test_t1_f16_01_all_4_js_views_exist_and_pass_node_check(ctx: TestContext) ->
         assert_not_in(b"\r\n", raw, f"JS view {fname} must use LF line endings")
         text = raw.decode("utf-8")
         assert_false(re.search(r"[A-Za-z]:\\|\\Users\\", text), f"Hardcoded Windows path in {fname}")
-        ctx.artifacts.check_js_syntax(p)
+        assert_in("return view.extend", text, f"{fname} must use LuCI's `return view.extend(...)` format")
+        assert_not_in("export default", text, f"{fname} must not use ES module `export default`")
+        # LuCI compiles views inside a function wrapper; bare `return` is invalid
+        # for a standalone `node --check`, so check the wrapped form.
+        wrapped = ctx.tmp_dir / f"{fname}.wrapped.js"
+        wrapped.write_text("(function(){\n" + text + "\n})();\n", encoding="utf-8")
+        ctx.artifacts.check_js_syntax(wrapped)
 
 
 def test_t1_f16_02_status_js_rpc_bindings_live_polling_and_tg_stats(ctx: TestContext) -> None:

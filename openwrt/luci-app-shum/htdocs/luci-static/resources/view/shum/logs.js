@@ -4,7 +4,7 @@
 const getLogs = rpc.declare({ object: 'luci.shum', method: 'logs' });
 const sources = [ 'all', 'shumd', 'nfqws2', 'tg', 'logread' ];
 
-export default view.extend({
+return view.extend({
 	load: function() {
 		return getLogs({ source: 'all', limit: 100 }).then(function(data) { return data || { lines: [] }; })
 			.catch(function(error) { return { lines: [], error: String(error) }; });
