@@ -58,7 +58,7 @@ OP_CLOSE = 0x8
 OP_PING = 0x9
 OP_PONG = 0xA
 
-LUCI_VIEWS: tuple[str, ...] = ("status.js", "settings.js", "lists.js", "logs.js")
+LUCI_VIEWS: tuple[str, ...] = ("overview.js", "status.js", "settings.js", "lists.js", "logs.js")
 _HELP_CACHE: dict[Path, str] = {}
 
 

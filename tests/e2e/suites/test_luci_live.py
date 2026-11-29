@@ -46,7 +46,7 @@ from lib.framework import (
 # Authoritative Contracts & Constants
 # ---------------------------------------------------------------------------
 
-LUCI_VIEWS: tuple[str, ...] = ("status.js", "settings.js", "lists.js", "logs.js")
+LUCI_VIEWS: tuple[str, ...] = ("overview.js", "status.js", "settings.js", "lists.js", "logs.js")
 
 RPCD_METHODS: tuple[str, ...] = (
     "list",
@@ -1007,7 +1007,7 @@ def test_t1_f15_02_luci_menu_json_schema_and_4_tab_routing(ctx: TestContext) -> 
         f"Expected admin/services/shum or admin/network/shum route in {routes}",
     )
     assert_true(len(acls) >= 1, "menu.d JSON must declare depends.acl")
-    for expected_view in ("shum/status", "shum/settings", "shum/lists", "shum/logs"):
+    for expected_view in ("shum/overview", "shum/status", "shum/settings", "shum/lists", "shum/logs"):
         assert_in(expected_view, views, f"Menu missing view route {expected_view}")
 
 
@@ -1844,7 +1844,7 @@ def get_tests() -> list[TestCase]:
     return [
         # F15 (6 Tier 1 + 6 Tier 2, offline)
         TestCase("T1-F15-01", 1, "F15", "offline", "luci-app-shum Makefile & zero Lua runtime dependency", test_t1_f15_01_luci_makefile_and_zero_lua_dependency),
-        TestCase("T1-F15-02", 1, "F15", "offline", "LuCI menu.d JSON schema & 4-tab view routing", test_t1_f15_02_luci_menu_json_schema_and_4_tab_routing),
+        TestCase("T1-F15-02", 1, "F15", "offline", "LuCI menu.d JSON schema & 5-tab view routing", test_t1_f15_02_luci_menu_json_schema_and_4_tab_routing),
         TestCase("T1-F15-03", 1, "F15", "offline", "rpcd acl.d least-privilege permissions match menu ACL", test_t1_f15_03_rpcd_acl_least_privilege_permissions),
         TestCase("T1-F15-04", 1, "F15", "offline", "rpcd luci.shum ucode/ash compatibility & 7-method exposure", test_t1_f15_04_rpcd_script_ucode_ash_compat_and_7_methods),
         TestCase("T1-F15-05", 1, "F15", "offline", "rpcd <-> shumctl JSON contract parity (status, presets, lists, logs)", test_t1_f15_05_rpcd_shumctl_json_contract_parity),
@@ -1857,14 +1857,14 @@ def get_tests() -> list[TestCase]:
         TestCase("T2-F15-06", 2, "F15", "offline", "Negative: menu/acl referential integrity & malformed JSON rejection", test_t2_f15_06_negative_menu_acl_referential_integrity_and_malformed_json),
 
         # F16 (6 Tier 1 + 6 Tier 2, offline)
-        TestCase("T1-F16-01", 1, "F16", "offline", "All 4 LuCI ES6 JS views exist & pass node --check", test_t1_f16_01_all_4_js_views_exist_and_pass_node_check),
+        TestCase("T1-F16-01", 1, "F16", "offline", "All 5 LuCI ES6 JS views exist & pass node --check", test_t1_f16_01_all_4_js_views_exist_and_pass_node_check),
         TestCase("T1-F16-02", 1, "F16", "offline", "status.js RPC bindings, polling & tg_stats counters", test_t1_f16_02_status_js_rpc_bindings_live_polling_and_tg_stats),
         TestCase("T1-F16-03", 1, "F16", "offline", "settings.js toggles, 22-preset/fake/GameFilter/IPSet & custom params", test_t1_f16_03_settings_js_toggles_22_presets_fakes_gamefilter_ipset),
         TestCase("T1-F16-04", 1, "F16", "offline", "lists.js domain/IP/CIDR editor get_list/save_list roundtrip", test_t1_f16_04_lists_js_domain_ip_cidr_editor_get_and_save_list),
         TestCase("T1-F16-05", 1, "F16", "offline", "logs.js source filter, line limit & live refresh", test_t1_f16_05_logs_js_source_filter_limit_and_refresh),
         TestCase("T1-F16-06", 1, "F16", "offline", "Mock HTTP/ubus LuCI panel DOM check (+ Playwright when installed)", test_t1_f16_06_mock_http_ubus_panel_dom_and_optional_playwright),
         TestCase("T2-F16-01", 2, "F16", "offline", "Negative: check_js_syntax rejects broken ES6 & Lua CBI tokens", test_t2_f16_01_negative_check_js_syntax_rejects_broken_es6_and_lua_cbi),
-        TestCase("T2-F16-02", 2, "F16", "offline", "Security: XSS & unsafe sink hygiene across all 4 JS views", test_t2_f16_02_security_xss_and_unsafe_sink_hygiene),
+        TestCase("T2-F16-02", 2, "F16", "offline", "Security: XSS & unsafe sink hygiene across all 5 JS views", test_t2_f16_02_security_xss_and_unsafe_sink_hygiene),
         TestCase("T2-F16-03", 2, "F16", "offline", "Negative: JS views handle /ubus RPC error & HTTP 500 cleanly", test_t2_f16_03_negative_js_views_handle_ubus_error_and_http_500),
         TestCase("T2-F16-04", 2, "F16", "offline", "Boundary: empty tg_stats, zero logs & 1000-line list render", test_t2_f16_04_boundary_empty_stats_zero_logs_and_1000_line_list),
         TestCase("T2-F16-05", 2, "F16", "offline", "Negative: invalid domain/CIDR & save_list failure handling", test_t2_f16_05_negative_invalid_domain_cidr_and_save_list_error),

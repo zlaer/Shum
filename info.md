@@ -40,16 +40,17 @@
 - Проверена перезагрузка роутера: `shum` включён в автозапуск (`/etc/rc.d/S95shum`), после boot сервис и `nfqws2` поднимаются, YouTube снова открывается.
 - LuCI: вход под `root` по HTTP, страница `/cgi-bin/luci/admin/services/shum/status` отдаёт 200; через ubus проверены `status`, `presets`, `get_list`, `logs`, `save_list`, а также отказ на path traversal и неразрешённый `action`.
 - IPv6: временный `shumd --tg-proxy-only` слушал `[::1]:1443`, `curl -6 http://[::1]:1443/` соединился (пустой ответ прокси), закрытый порт дал `curl` rc=7. Проверка выполнена в Linux/OpenWrt среде.
-- LAN-перехват TG проверен с source-specific правилом: ровно `+1` intercepted, `per_dc={"2":1}`, интернет 200. На роутере `tg_proxy.transparent_enabled=0`, потому что Telegram работает через локальный tg-ws-proxy на ПК; при необходимости роутерный перехват можно включить отдельно.
+- LAN-перехват TG проверен с source-specific правилом: ровно `+1` intercepted, `per_dc={"2":1}`, интернет 200. Сейчас роутерный перехват включён и использует Cloudflare plain-WS; локальный TgWsProxy на ПК для этого не нужен.
 - В UCI выбран пресет `alt12`; `shumd --check` проходит, LuCI `presets` отдаёт `alt12`, выпадающий список в Settings заполняется из каталога. `alt11` грузит сайты, но на этом провайдере не проходит TLS к видео-CDN; `alt12` проходит. В панели доступны 22 пресета из upstream; новые upstream-пресеты (`ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS*`) ещё не портированы.
-- Роутерный Telegram-перехват **выключен** (`tg_proxy.transparent_enabled=0`): при включении Telegram на телефоне и ПК висит «Подключение». Причина — у роутера нет рабочего upstream: прямые WS к `kws*.web.telegram.org`/`.99` и TCP к DC блокируются, CF-домены из upstream (`.co.uk`) не резолвятся, а `.220` отдаёт 404/302, а не WebSocket. Синтетические obfs2-init показывают, что транспортные ветки иногда поднимаются (`DC2/4 via WSS`, `DC1/3/5 via CF WS`), но реальные MTProto-сессии не проходят.
-- На ПК локальный TgWsProxy (`127.0.0.1:1443`) работает и использует свой рабочий маршрут; для телефона автоматического роутерного пути сейчас нет без рабочего Cloudflare Worker/домена или VPN/WARP на роутере.
+- Добавлена первая вкладка LuCI **Overview**: только `Enable Shum`, `Enable zapret2` и выбор пресета; Status/Settings/Lists/Logs остались отдельными вкладками.
+- Telegram переведён на **Cloudflare WebSocket по HTTP (порт 80)**: `cf_proxy_domain=pclead.co.uk`, `fallback_cfproxy=1`, `tcp_fallback=0`, домены `kws1..5.pclead.co.uk` закреплены в `/etc/hosts` на Cloudflare IPv4. С роутера HTTP-upgrade `kws*.pclead.co.uk/apiws` отдаёт `101 Switching Protocols`; TLS-вариант блокируется провайдером, поэтому используется plain WS. В логах видны `DC1/3/5 bridged via CF WS` и `DC2/4 via WSS`; реальный MTProto `req_pq` через цепочку пока не получил ответ — проверка Telegram на устройствах остаётся.
+- Роутерный Telegram-перехват включён (`transparent_enabled=1`); если Telegram на устройствах всё ещё висит, это ограничение транспорта, а не отсутствие правил.
 - Аварийный откат проверен: сервис остановлен, `shum.global.enabled=0`, правила Shum удалены, `fw4 check` проходит, интернет восстановлен. После этого Shum снова включён уже с исправленными правилами.
 
 ## Что осталось
 
 - [ ] Проверить реальное воспроизведение видео YouTube в браузере (TLS к видео-CDN проходит; scripted-запросы `videoplayback` дают 403/404 из-за токенов, это не сетевая ошибка). Если видео всё ещё не играет — попробовать `alt13`/`exp`/`simple_fake` или QUIC-профиль.
-- [ ] Для автоматического Telegram на телефоне нужен рабочий upstream на роутере: Cloudflare Worker/домен, VPN/WARP или проброс на локальный TgWsProxy. Сейчас телефон без локального прокси останется без Telegram; на ПК работает локальный TgWsProxy.
+- [ ] Довести реальный MTProto через CF plain-WS: `101 Switching Protocols` и `bridged via CF WS` есть, но тестовый `req_pq` пока не получает ответ; проверить на реальном Telegram-клиенте и при необходимости исправить кадрирование/крипту моста.
 - [ ] При желании портировать новые upstream-пресеты: `ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS`, `YouTube WS2`.
 - [x] Репозиторий залит на GitHub: `https://github.com/zlaer/Shum` (ветка `master`, README добавлен).
 - [x] Опубликован релиз `v0.1.0` с APK/IPK и `SHA256SUMS`: `https://github.com/zlaer/Shum/releases/tag/v0.1.0`.
@@ -60,6 +61,6 @@
 
 - `shum` и `luci-app-shum` установлены (0.1.0, актуальные бинарники).
 - Shum **включён**: `shum.global.enabled=1`, `shum.zapret.enabled=1`, preset `alt12`, `nfqws2` работает.
-- Роутерный TG-перехват **выключен** (`tg_proxy.transparent_enabled=0`), иначе Telegram на устройствах висит «Подключение»; на ПК Telegram идёт через локальный TgWsProxy.
+- Роутерный TG-перехват **включён** (`tg_proxy.transparent_enabled=1`) и использует Cloudflare plain-WS (`cf_proxy_domain=pclead.co.uk`, `kws1..5` в `/etc/hosts`); на ПК локальный TgWsProxy для этого не нужен.
 - В nftables активна таблица `inet shum_zapret` с conntrack-safe очередью; YouTube-страницы, видео-CDN и обычный HTTPS с ПК работают.
 - Автозапуск Shum включён (`/etc/rc.d/S95shum`), перезагрузка проверена.

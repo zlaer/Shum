@@ -1318,7 +1318,7 @@ def test_t3_12_f16_x_f1_x_f11_luci_js_uci_schema_and_shumd_check(ctx: TestContex
         rglob_root="openwrt/luci-app-shum",
         rglob_pat="settings.js",
     )
-    for fn in ("status.js", "settings.js", "lists.js", "logs.js"):
+    for fn in ("overview.js", "status.js", "settings.js", "lists.js", "logs.js"):
         p = _find_openwrt_file(
             ctx,
             [f"openwrt/luci-app-shum/htdocs/luci-static/resources/view/shum/{fn}"],
@@ -1423,7 +1423,7 @@ def test_t3_15_f14_x_f15_x_f16_luci_package_rpcd_and_es6_js_layout(ctx: TestCont
     ipk_p = ctx.find_package("ipk", pattern="*luci-app-shum*.ipk")
 
     apk_info = ctx.artifacts.inspect_apk(apk_p)
-    for m in ("luci.shum", "status.js", "settings.js", "lists.js", "logs.js"):
+    for m in ("luci.shum", "overview.js", "status.js", "settings.js", "lists.js", "logs.js"):
         assert_true(apk_info.contains_text(m), f"luci-app-shum .apk missing {m}")
 
     ipk_info = ctx.artifacts.inspect_ipk(ipk_p)
@@ -1433,7 +1433,7 @@ def test_t3_15_f14_x_f15_x_f16_luci_package_rpcd_and_es6_js_layout(ctx: TestCont
     assert_true(rpcd_entry is not None and (rpcd_entry.mode & 0o111) != 0)
     assert_true(any("/usr/share/luci/menu.d/" in n for n in names))
     assert_true(any("/usr/share/rpcd/acl.d/" in n for n in names))
-    for fn in ("status.js", "settings.js", "lists.js", "logs.js"):
+    for fn in ("overview.js", "status.js", "settings.js", "lists.js", "logs.js"):
         assert_true(any(n.endswith(f"/www/luci-static/resources/view/shum/{fn}") for n in names))
 
 

@@ -7,7 +7,7 @@ It packages three pieces into two OpenWrt packages:
 
 - **`shum`** — Rust daemon/CLI, vendored `nfqws2`, Lua strategies, fake TLS/QUIC/STUN blobs,
   domain/IP lists, procd init script, firewall hotplug script.
-- **`luci-app-shum`** — four LuCI views (Status, Settings, Lists, Logs) and an `rpcd`
+- **`luci-app-shum`** — five LuCI views (Overview, Status, Settings, Lists, Logs) and an `rpcd`
   backend (`luci.shum`).
 
 The proxy accepts raw obfuscated2 MTProto from LAN clients, including media DCs, and routes
@@ -92,7 +92,9 @@ opkg install shum-0.1.0-aarch64_cortex-a53.ipk luci-app-shum-0.1.0-aarch64_corte
 ```
 
 The release config ships with `shum.global.enabled=0`, so installing does not start
-interception. Open **LuCI → Services → Shum**, choose a preset and enable only what you need.
+interception. Open **LuCI → Services → Shum → Overview** for the quick Enable Shum /
+Enable zapret2 switches and the preset selector; the other tabs expose full status,
+settings, lists, and logs.
 
 Packages are **unsigned**. Verify `SHA256SUMS` before installing, or build them yourself.
 
