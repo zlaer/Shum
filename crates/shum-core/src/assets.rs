@@ -166,6 +166,14 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
         let mut f = fs::File::create(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all()?;
+        // Runtime files (nfqws2.conf, Lua, fake blobs, hostlists) are read by
+        // nfqws2, which may run without root privileges. Do not let a root umask
+        // of 0077 turn them into unreadable 0600 files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))?;
+        }
         Ok(())
     })();
     if let Err(err) = write_res {

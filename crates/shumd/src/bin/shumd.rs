@@ -70,7 +70,40 @@ async fn main() -> Result<()> {
         None
     };
 
-    if !args.tg_proxy_only {
+    let nfqws2_pid = Arc::new(AtomicU32::new(0));
+    let mut supervisor = None;
+    if cfg.zapret.enabled && !args.tg_proxy_only {
+        let plan = shumd::compile_plan(&cfg)?;
+        let executable = std::env::var_os("SHUM_NFQWS2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/nfqws2"));
+        let args = plan.args;
+        let stop = cancel.clone();
+        let pid = nfqws2_pid.clone();
+        let nft = nft_path.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        supervisor = Some(tokio::spawn(async move {
+            supervise_nfqws2(executable, args, stop, pid, nft, Some(ready_tx)).await;
+        }));
+        // Do not install queue rules until nfqws2 is demonstrably running:
+        // a queued packet without a live queue handler is dropped by nftables,
+        // which would take the whole LAN offline.
+        match tokio::time::timeout(Duration::from_secs(8), ready_rx).await {
+            Ok(Ok(())) => {}
+            _ => {
+                warn!("nfqws2 did not become healthy; removing firewall rules");
+                cancel.cancel();
+                if let Some(handle) = proxy {
+                    handle.join().await;
+                }
+                if let Some(task) = supervisor {
+                    let _ = task.await;
+                }
+                remove_managed_nft();
+                anyhow::bail!("nfqws2 failed to start; firewall rules were not applied");
+            }
+        }
+    } else if !args.tg_proxy_only {
         if let Err(error) = apply_nft(&nft_path) {
             cancel.cancel();
             if let Some(handle) = proxy {
@@ -79,22 +112,6 @@ async fn main() -> Result<()> {
             return Err(error);
         }
     }
-
-    let nfqws2_pid = Arc::new(AtomicU32::new(0));
-    let supervisor = if cfg.zapret.enabled && !args.tg_proxy_only {
-        let plan = shumd::compile_plan(&cfg)?;
-        let executable = std::env::var_os("SHUM_NFQWS2")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/usr/bin/nfqws2"));
-        let args = plan.args;
-        let stop = cancel.clone();
-        let pid = nfqws2_pid.clone();
-        Some(tokio::spawn(async move {
-            supervise_nfqws2(executable, args, stop, pid).await;
-        }))
-    } else {
-        None
-    };
 
     let mut status = shumd::DaemonStatus::stopped(&cfg);
     status.running = true;
@@ -168,6 +185,8 @@ async fn supervise_nfqws2(
     args: Vec<String>,
     cancel: CancellationToken,
     pid: Arc<AtomicU32>,
+    nft_path: PathBuf,
+    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
     loop {
         if cancel.is_cancelled() {
@@ -192,25 +211,89 @@ async fn supervise_nfqws2(
         };
         pid.store(child.id().unwrap_or(0), Ordering::Relaxed);
         info!("started nfqws2 pid={}", pid.load(Ordering::Relaxed));
+
+        // Give the process a moment to fail on missing/unreadable config,
+        // hostlists or blobs before any queue rule is installed.
+        let mut startup_exit = None;
+        for _ in 0..15 {
+            if cancel.is_cancelled() {
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    startup_exit = Some(status);
+                    break;
+                }
+                Ok(None) => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                }
+                Err(e) => {
+                    warn!("failed to poll nfqws2: {e}");
+                    break;
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            pid.store(0, Ordering::Relaxed);
+            break;
+        }
+
+        if let Some(status) = startup_exit {
+            pid.store(0, Ordering::Relaxed);
+            warn!("nfqws2 exited during startup ({status}); firewall rules left unapplied");
+            remove_managed_nft();
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            }
+        }
+
+        if let Err(e) = apply_nft(&nft_path) {
+            warn!("nfqws2 is running but applying firewall rules failed: {e}");
+            remove_managed_nft();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            pid.store(0, Ordering::Relaxed);
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            }
+        }
+        if let Some(tx) = ready.take() {
+            let _ = tx.send(());
+        }
+        info!("nfqws2 is running; firewall rules applied");
+
         let result = tokio::select! {
             _ = cancel.cancelled() => {
-                if let Err(e) = child.kill().await { warn!("failed to stop nfqws2: {e}"); }
+                let _ = child.kill().await;
                 let _ = child.wait().await;
+                pid.store(0, Ordering::Relaxed);
                 break;
             },
             result = child.wait() => result,
         };
         pid.store(0, Ordering::Relaxed);
+        // Fail open: if nfqws2 dies, remove the queue rules immediately so
+        // packet forwarding is not blackholed while it is restarting.
+        remove_managed_nft();
         if let Err(e) = result {
             warn!("error waiting for nfqws2: {e}");
         } else if !cancel.is_cancelled() {
-            warn!("nfqws2 exited; restarting after a short delay");
+            warn!("nfqws2 exited; firewall rules removed, restarting after a short delay");
         }
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(1)) => {},
         }
     }
+    remove_managed_nft();
 }
 
 fn refresh_status(

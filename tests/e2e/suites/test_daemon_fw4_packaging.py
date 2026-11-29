@@ -668,9 +668,10 @@ def test_t1_f13_04_nft_gen_table_shum_zapret_predefrag_and_nfqueue(ctx: TestCont
     ctx.artifacts.check_nft_syntax(nft)
 
     assert_in("table inet shum_zapret", nft)
-    assert_in("notrack", nft)
+    assert_not_in("notrack", nft, "NFQUEUE rules must keep conntrack/NAT working")
     assert_in("0x40000000", nft)
     assert_in("queue num 200 bypass", nft)
+    assert_in("meta mark != 0x40000000", nft)
     assert_true("flow" in nft and ("return" in nft or "offload" in nft), "Expected flow_offload exemption rule")
 
 
@@ -1046,7 +1047,7 @@ def get_tests() -> list[TestCase]:
         TestCase("T1-F13-01", 1, "F13", "offline", "Default OpenWrt /etc/config/shum passes validate_shum_uci", test_t1_f13_01_openwrt_default_uci_passes_validate_shum_uci),
         TestCase("T1-F13-02", 1, "F13", "offline", "OpenWrt /etc/init.d/shum procd script structure & HUP reload", test_t1_f13_02_openwrt_init_d_procd_script_structure),
         TestCase("T1-F13-03", 1, "F13", "offline", "OpenWrt hotplug script 90-shum structure", test_t1_f13_03_openwrt_hotplug_script_structure),
-        TestCase("T1-F13-04", 1, "F13", "offline", "nft-gen table inet shum_zapret predefrag notrack & NFQUEUE bypass", test_t1_f13_04_nft_gen_table_shum_zapret_predefrag_and_nfqueue),
+        TestCase("T1-F13-04", 1, "F13", "offline", "nft-gen table inet shum_zapret predefrag conntrack-safe NFQUEUE bypass", test_t1_f13_04_nft_gen_table_shum_zapret_predefrag_and_nfqueue),
         TestCase("T1-F13-05", 1, "F13", "offline", "nft-gen fw4 dstnat Telegram REDIRECT excluding 0x08000000", test_t1_f13_05_nft_gen_fw4_dstnat_telegram_redirect),
         TestCase("T1-F13-06", 1, "F13", "offline", "nft-gen incorporates GameFilter TCP/UDP port ranges", test_t1_f13_06_nft_gen_incorporates_game_filter_port_ranges),
         TestCase("T2-F13-01", 2, "F13", "offline", "Boundary: flow_offload_exempt=0 vs 1 toggles offload bypass rules", test_t2_f13_01_boundary_flow_offload_exempt_toggle),

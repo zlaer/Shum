@@ -76,17 +76,17 @@ pub fn render_nft(cfg: &ShumConfig) -> Result<String> {
         }
         if !plan.nft_ports.tcp_ports.is_empty() {
             out.push_str(&format!(
-                "    tcp dport {{ {} }} meta mark set 0x{:08x} notrack queue num {} bypass\n",
-                fmt_ports(&plan.nft_ports.tcp_ports, &plan.nft_ports.tcp_ranges),
+                "    meta mark != 0x{:08x} tcp dport {{ {} }} queue num {} bypass\n",
                 cfg.zapret.fwmark,
+                fmt_ports(&plan.nft_ports.tcp_ports, &plan.nft_ports.tcp_ranges),
                 cfg.zapret.qnum
             ));
         }
         if !plan.nft_ports.udp_ports.is_empty() {
             out.push_str(&format!(
-                "    udp dport {{ {} }} meta mark set 0x{:08x} notrack queue num {} bypass\n",
-                fmt_ports(&plan.nft_ports.udp_ports, &plan.nft_ports.udp_ranges),
+                "    meta mark != 0x{:08x} udp dport {{ {} }} queue num {} bypass\n",
                 cfg.zapret.fwmark,
+                fmt_ports(&plan.nft_ports.udp_ports, &plan.nft_ports.udp_ranges),
                 cfg.zapret.qnum
             ));
         }

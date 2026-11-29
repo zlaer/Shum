@@ -1794,7 +1794,7 @@ def test_t2_f17_04_live_boundary_mark_isolation_and_flow_offload_exemption(ctx: 
         sess.exec("/etc/init.d/shum start", timeout=30.0, check=True)
         _, ztbl, _ = sess.exec("nft list table inet shum_zapret", check=True)
         assert_in("0x40000000", ztbl)
-        assert_in("notrack", ztbl)
+        assert_not_in("notrack", ztbl)
         assert_in("queue num", ztbl)
         _, dstnat, _ = sess.exec("nft list chain inet fw4 dstnat", check=True)
         assert_in("0x08000000", dstnat)

@@ -10,7 +10,7 @@
 ## Completed and verified
 
 - [x] Windows `aarch64-unknown-linux-musl` cross-build works with `cargo-zigbuild` and repository-local Zig caches; no OpenWrt SDK is needed.
-- [x] Rebuilt current ARM `shumd` (`9e275b82…`) and `shumctl` (`d4c3d645…`) from the latest Rust sources; `nfqws2` is unchanged (`957d2567…`).
+- [x] Rebuilt current ARM `shumd` (`2ec380d6…`) and `shumctl` (`5bbcb92a…`) from the latest Rust sources; `nfqws2` is unchanged (`957d2567…`).
 - [x] Repacked APK/IPK; package payloads contain the new binaries. `dist/SHA256SUMS` and `dist/aarch64/SHA256SUMS` were regenerated and verified.
 - [x] `cargo test --offline --workspace`: 45 passed (15 core, 23 proxy unit, 7 proxy integration).
 - [x] Offline E2E: 201/201 passed, 0 skipped. `T1-F06-06` passes once the host VPN/tunnel is disabled; the IPv6 path was also verified on OpenWrt.
@@ -25,7 +25,11 @@
   - E2E temp directories are created with a usable Windows DACL, and tier3/tier4 proxy tests pass a mock original destination.
 - [x] Deployed the new APK/LuCI APK to Cudy WR3000S / OpenWrt 25.12.5 (`aarch64_cortex-a53`); installed binary hashes match the artifacts.
 - [x] `shumd --check`, `shumctl doctor --json`, and `fw4 check` pass on the router.
-- [x] `nfqws2 --version` works (v1.0.8), and a generated ruleset with `zapret.enabled=1` plus TG interception passes `nft -c -f` without being applied. No live traffic was sent through nfqws2.
+- [x] `nfqws2 --version` works (v1.0.8), and active zapret was verified on the router with `alt11`: `nfqws2` stays running, `queue num 200 bypass` rules apply, and the PC loads `https://www.youtube.com/`, `https://example.com/`, and `https://github.com/` with HTTP 200.
+- [x] Fixed the outage root cause: the nftables queue rule no longer uses `notrack` and no longer sets `0x40000000` before `queue`. `notrack` broke conntrack/NAT and the pre-queue mark made nfqws2 treat every packet as its own generated packet and pass it unmodified. The rule is now `meta mark != 0x40000000 ... queue num N bypass`.
+- [x] `nfqws2` now starts before firewall rules are applied, and rules are removed if it exits (fail-open). If it never becomes healthy, `shumd` exits without installing a queue, so the LAN cannot be blackholed.
+- [x] Runtime files are written with mode `0644`; nfqws2 drops root by default (UID 0x7FFFFFFF) and could not read `0600` hostlists written through LuCI.
+- [x] Router reboot verified: `shum` is enabled at boot (`/etc/rc.d/S95shum`), `shumd` and `nfqws2` come up automatically, and YouTube still loads afterwards.
 - [x] LuCI verified in an authenticated HTTP session: status page returns 200; `ubus`/HTTP RPC calls for `status`, `presets`, `get_list`, `logs`, and `save_list` work; path traversal and unsupported actions are rejected.
 - [x] LuCI views use the real LuCI `return view.extend(...)` format instead of ES-module `export default`, fixing the browser `SyntaxError` on the Status page. Installed views on the router were re-deployed and compile in a LuCI-style function wrapper.
 - [x] IPv6 listener verified on OpenWrt: `shumd --tg-proxy-only` listened on `[::1]:1443`, a `curl -6` connection succeeded (empty proxy reply), and a closed port returned connection refused.
@@ -37,7 +41,6 @@
 
 ## Still to do
 
-- [ ] Test active **zapret** (nfqws2) on the router with a known-good provider-specific preset and an agreed recovery window. zapret was deliberately not enabled in this pass to avoid repeating the earlier client-internet outage.
 - [ ] Port newer upstream presets if needed: `ALT14`, `FAKE TLS AUTO ALT4`, `YouTube WS`, `YouTube WS2`.
 - [x] Pushed the repository to `https://github.com/zlaer/Shum` (`master`).
 - [x] Published release `v0.1.0` with APK/IPK packages and `SHA256SUMS`: `https://github.com/zlaer/Shum/releases/tag/v0.1.0`.
@@ -46,6 +49,7 @@
 ## Router installation
 
 - `shum` and `luci-app-shum` (0.1.0) are installed with the current binaries.
-- They are stopped, UCI-disabled (`shum.global.enabled=0`), and disabled at boot.
-- `/etc/config/shum` was restored after the active test; the only intentional change is `shum.zapret.preset=alt11`.
-- No active Shum nftables rules remain; only the normal `inet fw4` table is present.
+- Shum is **enabled** (`shum.global.enabled=1`, `shum.zapret.enabled=1`, preset `alt11`) and running; `nfqws2` is active.
+- Router-side Telegram interception is disabled (`tg_proxy.transparent_enabled=0`); Telegram currently works through a local tg-ws-proxy on the PC.
+- Boot autostart is enabled (`/etc/rc.d/S95shum`) and a reboot test passed.
+- The active `inet shum_zapret` table uses conntrack-safe queue rules; YouTube and ordinary HTTPS work from the PC.
