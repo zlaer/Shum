@@ -1,0 +1,108 @@
+name: release
+
+on:
+  push:
+    branches: ["arena/e73f458b-shum"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Fetch crates
+        run: cargo fetch --locked
+
+      - name: Unit tests
+        run: cargo test --workspace --locked
+
+      - name: Install zig
+        run: |
+          set -euo pipefail
+          ZIG=0.13.0
+          curl -fsSL "https://ziglang.org/download/${ZIG}/zig-linux-x86_64-${ZIG}.tar.xz" -o /tmp/zig.tar.xz
+          sudo tar -xf /tmp/zig.tar.xz -C /opt
+          sudo ln -sf "/opt/zig-linux-x86_64-${ZIG}/zig" /usr/local/bin/zig
+          zig version
+
+      - name: Cross toolchain wrappers
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/zigbin
+          printf '#!/bin/sh\nexec zig cc -target aarch64-linux-musl "$@"\n' > /tmp/zigbin/aarch64-linux-musl-gcc
+          printf '#!/bin/sh\nexec zig ar "$@"\n' > /tmp/zigbin/aarch64-linux-musl-ar
+          cp /tmp/zigbin/aarch64-linux-musl-gcc /tmp/zigbin/aarch64-unknown-linux-musl-gcc
+          chmod +x /tmp/zigbin/*
+
+      - name: Build aarch64 packages
+        env:
+          TARGET: aarch64-unknown-linux-musl
+          ARCH: aarch64_cortex-a53
+          LINKER: /tmp/zigbin/aarch64-unknown-linux-musl-gcc
+          CC: /tmp/zigbin/aarch64-linux-musl-gcc
+          AR: /tmp/zigbin/aarch64-linux-musl-ar
+          CFLAGS: -O2
+        run: |
+          rm -f dist/aarch64/*.ipk dist/aarch64/*.apk
+          ./scripts/build-all.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shum-aarch64
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          TAG="v${VERSION}"
+          NOTES="Mobile Telegram stability, second pass.
+
+          The field logs show tier-1 sessions dying 100-600 ms after the handshake with
+          \"peer closed connection without sending TLS close_notify\": the dial succeeds, the
+          DPI then resets the TLS session, and every client reconnect was sent back into that
+          same dying path (65 TLS resets, 0 Cloudflare fallbacks in the same window).
+
+          - one early upstream death now benches direct WS for 60 s (doubling to 30 min per
+            consecutive strike), so the retry lands on the Cloudflare WS tier that survives
+          - a session that lives 30 s restores the fast path
+          - a second strike switches the dial variant to domain fronting
+          - client hang-ups no longer count against tier-1
+          - session outcomes are counted separately: session_close_client / session_close_upstream /
+            session_close_upstream_error / session_close_client_error, plus passthrough_errors
+          - new E2E T2-F06-10 (early death -> bench -> retry via Cloudflare)
+
+          Packages: shum-${VERSION}-aarch64_cortex-a53.ipk/.apk, luci-app-shum-${VERSION}-*.{ipk,apk}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Shum ${VERSION}" --notes "$NOTES"
+            gh release upload "$TAG" dist/aarch64/SHA256SUMS dist/aarch64/*.ipk dist/aarch64/*.apk --clobber
+          else
+            gh release create "$TAG" --title "Shum ${VERSION}" --notes "$NOTES" \
+              dist/aarch64/SHA256SUMS dist/aarch64/*.ipk dist/aarch64/*.apk
+          fi
