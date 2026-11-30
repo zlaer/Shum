@@ -777,28 +777,6 @@ def test_self_07_mock_wss_server_and_fronting(ctx: TestContext) -> None:
     assert_in("404 Not Found", resp3)
 
 
-def test_self_08_mock_cf_worker_server(ctx: TestContext) -> None:
-    cf = ctx.mocks.start_cf_worker(use_tls=True, rate_limit_429_count=1, retry_after="3600")
-    ssl_ctx = cf.create_client_ssl_context(verify=True)
-
-    # First connection gets 429 + Retry-After
-    s1, r1 = _ws_handshake(
-        cf.host, cf.port, path="/apiws?dst=149.154.167.51&dc=2", host_hdr="worker.example.com", sni="localhost", ssl_ctx=ssl_ctx
-    )
-    s1.close()
-    assert_in("429 Too Many Requests", r1)
-    assert_in("Retry-After: 3600", r1)
-
-    # Second connection succeeds with 101 and records dst/dc query params
-    s2, r2 = _ws_handshake(
-        cf.host, cf.port, path="/apiws?dst=149.154.167.51&dc=2", host_hdr="worker.example.com", sni="localhost", ssl_ctx=ssl_ctx
-    )
-    s2.close()
-    assert_in("101 Switching Protocols", r2)
-    assert_eq(cf.connections[1].query["dst"], ["149.154.167.51"])
-    assert_eq(cf.connections[1].query["dc"], ["2"])
-
-
 def test_self_09_mock_cf_h2_server(ctx: TestContext) -> None:
     # Verify HPACK Huffman roundtrip on full ASCII + binary bytes
     sample = b"application/octet-stream; custom-token-!#$%&*+"
@@ -1464,7 +1442,6 @@ def get_tests() -> list[TestCase]:
         TestCase("SELF-05", 0, "INFRA", "self-test", "MTProto abridged, intermediate & padded packet codecs", test_self_05_mtproto_frame_codecs),
         TestCase("SELF-06", 0, "INFRA", "self-test", "MockTelegramDcServer obfuscated2 + 3-framing echo verification", test_self_06_mock_telegram_dc_server),
         TestCase("SELF-07", 0, "INFRA", "self-test", "MockWssServer /apiws & /apiws_test MTProto-over-WSS & SNI domain fronting", test_self_07_mock_wss_server_and_fronting),
-        TestCase("SELF-08", 0, "INFRA", "self-test", "MockCfWorkerServer /apiws?dst=&dc= & configurable 429 Retry-After", test_self_08_mock_cf_worker_server),
         TestCase("SELF-09", 0, "INFRA", "self-test", "MockCfH2Server TLS ALPN h2, HPACK Huffman & multiplexed streams", test_self_09_mock_cf_h2_server),
         TestCase("SELF-10", 0, "INFRA", "self-test", "MockOriginServer TLS SNI capture & plain HTTP origin", test_self_10_mock_origin_server),
         TestCase("SELF-11", 0, "INFRA", "self-test", "RouterSession live safety lock, snapshot, idempotent restore & exception rollback", test_self_11_router_safety_snapshot_and_rollback),

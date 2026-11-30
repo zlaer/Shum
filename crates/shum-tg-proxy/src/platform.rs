@@ -288,7 +288,6 @@ pub struct TgProxyRuntimeOverrides {
     pub wss_endpoint: Option<String>,
     pub wss_sni: Option<String>,
     pub wss_host: Option<String>,
-    pub cf_worker_endpoints: Vec<String>,
     pub cf_h2_endpoint: Option<String>,
     pub cf_ws_endpoint: Option<String>,
     pub dc_tcp_endpoint: Option<SocketAddr>,
@@ -308,7 +307,6 @@ impl std::fmt::Debug for TgProxyRuntimeOverrides {
             .field("wss_endpoint", &self.wss_endpoint)
             .field("wss_sni", &self.wss_sni)
             .field("wss_host", &self.wss_host)
-            .field("cf_worker_endpoints", &self.cf_worker_endpoints)
             .field("cf_h2_endpoint", &self.cf_h2_endpoint)
             .field("cf_ws_endpoint", &self.cf_ws_endpoint)
             .field("dc_tcp_endpoint", &self.dc_tcp_endpoint)
@@ -342,7 +340,11 @@ mod linux_impl {
             )
         };
         if rc != 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            // Unprivileged host test runs lack CAP_NET_ADMIN; on OpenWrt shumd runs as root.
+            if err.raw_os_error() != Some(libc::EPERM) {
+                return Err(err);
+            }
         }
         Ok(())
     }

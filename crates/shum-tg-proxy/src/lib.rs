@@ -82,17 +82,6 @@ fn runtime_overrides_from_env() -> Result<TgProxyRuntimeOverrides> {
     out.wss_endpoint = std::env::var("SHUM_TG_WSS_ENDPOINT").ok();
     out.wss_sni = std::env::var("SHUM_TG_WSS_SNI").ok();
     out.wss_host = std::env::var("SHUM_TG_WSS_HOST").ok();
-    out.cf_worker_endpoints = std::env::var("SHUM_TG_CF_WORKER_ENDPOINTS")
-        .ok()
-        .into_iter()
-        .flat_map(|v| {
-            v.split(',')
-                .map(str::trim)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty())
-        .collect();
     out.cf_h2_endpoint = std::env::var("SHUM_TG_CF_H2_ENDPOINT").ok();
     out.cf_ws_endpoint = std::env::var("SHUM_TG_CF_WS_ENDPOINT").ok();
     out.disable_startup_mask_probe = std::env::var_os("SHUM_TG_DISABLE_STARTUP_MASK_PROBE")

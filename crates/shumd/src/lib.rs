@@ -74,7 +74,7 @@ pub fn render_nft(cfg: &ShumConfig) -> Result<String> {
     if cfg.global.enabled && cfg.zapret.enabled {
         out.push_str("table inet shum_zapret {\n");
         out.push_str(
-            "  chain predefrag {\n    type filter hook prerouting priority raw; policy accept;\n",
+            "  chain predefrag {\n    type filter hook prerouting priority mangle; policy accept;\n",
         );
         if cfg.zapret.flow_offload_exempt {
             out.push_str(&format!(
@@ -101,7 +101,7 @@ pub fn render_nft(cfg: &ShumConfig) -> Result<String> {
         out.push_str("  }\n");
         if !plan.nft_ports.tcp_ports.is_empty() {
             out.push_str(
-                "  chain local_out {\n    type filter hook output priority raw; policy accept;\n",
+                "  chain local_out {\n    type filter hook postrouting priority mangle; policy accept;\n",
             );
             if cfg.zapret.flow_offload_exempt {
                 out.push_str(&format!(
@@ -344,12 +344,7 @@ pub fn prepare_check(cfg: &ShumConfig) -> Result<(PathBuf, PathBuf)> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("output path has no parent")?;
-    fs::create_dir_all(parent)?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    fs::rename(tmp, path)?;
-    Ok(())
+    Ok(shum_core::assets::atomic_write_bytes(path, bytes)?)
 }
 
 pub fn list_payload(cfg: &ShumConfig) -> Result<serde_json::Value> {
@@ -456,9 +451,10 @@ mod tests {
         save_list(&cfg, "tg-cidrs", "149.154.160.0/20\n203.0.113.0/24\n").unwrap();
 
         let nft = render_nft(&cfg).unwrap();
-        // Router-originated bypass_mark WSS traffic is queued in output hook for nfqws2 desync
+        // Router-originated bypass_mark WSS traffic is queued in postrouting mangle (post-SNAT/conntrack) for nfqws2 desync
+        assert!(nft.contains("type filter hook prerouting priority mangle; policy accept;"));
         assert!(nft.contains("chain local_out"));
-        assert!(nft.contains("type filter hook output priority raw; policy accept;"));
+        assert!(nft.contains("type filter hook postrouting priority mangle; policy accept;"));
         assert!(nft.contains("meta mark 0x08000000 tcp dport"));
         // Standalone shum_tg nat + stale non-DNAT TCP reset guard + port 8443 + tg-cidrs.txt sync
         assert!(nft.contains("table inet shum_tg"));

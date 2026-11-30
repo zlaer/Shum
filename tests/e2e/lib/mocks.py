@@ -4,7 +4,6 @@ Includes:
 - ``EphemeralCert``: Self-signed ECDSA P-256 X.509 cert/key with SANs.
 - ``MockTelegramDcServer``: TCP MTProto DC (obfuscated2 + abridged/intermediate/padded).
 - ``MockWssServer``: TLS/HTTP RFC 6455 WebSocket ``/apiws`` & ``/apiws_test`` + SNI capture.
-- ``MockCfWorkerServer``: ``/apiws?dst=...&dc=...`` WS tunnel + configurable HTTP 429.
 - ``MockCfH2Server`` & ``MinimalH2Client``: Pure-Python RFC 9113 HTTP/2 + RFC 7541 HPACK
   (static + dynamic table + Appendix B Huffman) over TLS ALPN ``h2``.
 - ``MockOriginServer``: TLS (with SNI capture) & plain HTTP origin for masking/passthrough.
@@ -313,7 +312,7 @@ class MockTelegramDcServer(_AsyncMockServer):
 
 
 # ---------------------------------------------------------------------------
-# 2. MockWssServer & MockCfWorkerServer (RFC 6455 WebSocket over TLS / HTTP)
+# 2. MockWssServer (RFC 6455 WebSocket over TLS / HTTP)
 # ---------------------------------------------------------------------------
 
 OP_CONT = 0x0
@@ -569,38 +568,6 @@ class MockWssServer(_AsyncMockServer):
                 reply = mtproto.encode_frame(obfs_state.proto_tag, pkt, quick_ack=quick_ack)
                 writer.write(_build_ws_frame(OP_BINARY, obfs_state.ciphers.encrypt(reply)))
                 await writer.drain()
-
-
-class MockCfWorkerServer(MockWssServer):
-    def __init__(
-        self,
-        *,
-        use_tls: bool = True,
-        rate_limit_429_count: int = 0,
-        always_429: bool = False,
-        retry_after: str = "3600",
-        mtproto_mode: bool = True,
-        extra_domains: tuple[str, ...] = (),
-    ) -> None:
-        super().__init__(
-            use_tls=use_tls,
-            paths={"/apiws"},
-            mtproto_mode=mtproto_mode,
-            extra_domains=extra_domains,
-        )
-        self.rate_limit_429_count = rate_limit_429_count
-        self.always_429 = always_429
-        self.retry_after = retry_after
-        self._remaining_429 = rate_limit_429_count
-
-    def _check_override_status(
-        self, rec: WssConnectionRecord
-    ) -> Optional[tuple[int, dict[str, str], bytes]]:
-        if self.always_429 or self._remaining_429 > 0:
-            if self._remaining_429 > 0:
-                self._remaining_429 -= 1
-            return 429, {"Retry-After": self.retry_after}, b""
-        return super()._check_override_status(rec)
 
 
 # ---------------------------------------------------------------------------
@@ -1726,12 +1693,6 @@ class MockFactory:
     def start_wss_server(self, **kwargs: Any) -> MockWssServer:
         srv = MockWssServer(**kwargs).start()
         assert isinstance(srv, MockWssServer)
-        self._servers.append(srv)
-        return srv
-
-    def start_cf_worker(self, **kwargs: Any) -> MockCfWorkerServer:
-        srv = MockCfWorkerServer(**kwargs).start()
-        assert isinstance(srv, MockCfWorkerServer)
         self._servers.append(srv)
         return srv
 

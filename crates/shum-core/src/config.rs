@@ -261,7 +261,6 @@ pub struct TgProxyConfig {
     pub dc_redirects: Vec<DcRedirect>,
     pub pool_size: usize,
     pub max_age_secs: u64,
-    pub cf_worker_domains: Vec<String>,
     pub cf_proxy_domain: String,
     pub fallback_cfproxy: bool,
     pub tcp_fallback: bool,
@@ -309,7 +308,6 @@ impl Default for TgProxyConfig {
             ],
             pool_size: 4,
             max_age_secs: 120,
-            cf_worker_domains: Vec::new(),
             cf_proxy_domain: String::new(),
             fallback_cfproxy: true,
             tcp_fallback: true,
@@ -352,7 +350,6 @@ impl ShumConfig {
         let mut seen_dc_list = false;
         let mut seen_v4_list = false;
         let mut seen_v6_list = false;
-        let mut seen_cf_workers = false;
         let mut seen_custom_profiles = false;
 
         for (idx, raw_line) in input.lines().enumerate() {
@@ -440,13 +437,8 @@ impl ShumConfig {
                             }
                         }
                         (UciSection::TgProxy, "cf_worker_domains") => {
-                            if !seen_cf_workers {
-                                cfg.tg_proxy.cf_worker_domains.clear();
-                                seen_cf_workers = true;
-                            }
-                            if !val.trim().is_empty() {
-                                cfg.tg_proxy.cf_worker_domains.push(val.trim().to_string());
-                            }
+                            // Legacy compatibility: silently ignore deprecated Cloudflare Worker entries
+                            // if present in an older /etc/config/shum preserved across upgrades.
                         }
                         (UciSection::TgProxy, "telegram_cidrs_v4") => {
                             if !val.trim().is_empty() {
@@ -628,9 +620,6 @@ impl ShumConfig {
             "\toption max_age_secs '{}'\n",
             self.tg_proxy.max_age_secs
         ));
-        for w in &self.tg_proxy.cf_worker_domains {
-            out.push_str(&format!("\tlist cf_worker_domains '{}'\n", escape_uci(w)));
-        }
         out.push_str(&format!(
             "\toption cf_proxy_domain '{}'\n",
             escape_uci(&self.tg_proxy.cf_proxy_domain)
@@ -704,9 +693,6 @@ impl ShumConfig {
         }
         reject_uci_newlines("tg_proxy.secret_hex", &self.tg_proxy.secret_hex)?;
         reject_uci_newlines("tg_proxy.fake_tls_domain", &self.tg_proxy.fake_tls_domain)?;
-        for (i, w) in self.tg_proxy.cf_worker_domains.iter().enumerate() {
-            reject_uci_newlines(&format!("tg_proxy.cf_worker_domains[{i}]"), w)?;
-        }
         reject_uci_newlines("tg_proxy.cf_proxy_domain", &self.tg_proxy.cf_proxy_domain)?;
 
         if PresetCatalog::get(&self.zapret.preset).is_none() {
