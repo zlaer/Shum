@@ -70,9 +70,25 @@ json_escape() {
 	printf '%s' "${1-}" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# Optional progress channel used by the LuCI updater job (See luci.shum).
+# A single-line JSON object is atomically replaced so the UI can poll it while
+# the (potentially multi-minute) download and install run in the background.
+STATE_FILE="${SHUM_UPDATE_STATE:-}"
+
+state_write() {
+	[ -n "$STATE_FILE" ] || return 0
+	# --check is a one-shot CLI/cached call; only real installs publish progress.
+	[ "$MODE" = "update" ] || return 0
+	mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+	printf '%s\n' "$1" > "$STATE_FILE.tmp" 2>/dev/null || return 0
+	mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || true
+	return 0
+}
+
 json_error() {
 	msg=$(json_escape "${1-update failed}")
 	cur=$(json_escape "${CURRENT_VERSION:-unknown}")
+	state_write "{\"state\":\"failed\",\"ok\":false,\"current_version\":\"$cur\",\"error\":\"$msg\"}"
 	if [ "$AS_JSON" -eq 1 ]; then
 		printf '{"ok":false,"current_version":"%s","error":"%s"}\n' "$cur" "$msg"
 	else
@@ -118,13 +134,18 @@ version_lt() {
 	}'
 }
 
+# http_fetch <url> <dest> [max_seconds]
+# Idle-read timeout is kept short so a blackholed host fails fast instead of
+# hanging the caller; max_seconds bounds the whole transfer (curl only).
 http_fetch() {
 	url="$1"
 	dest="$2"
+	limit="${3:-20}"
 	if command -v uclient-fetch >/dev/null 2>&1; then
 		uclient-fetch -q -T 15 -O "$dest" "$url" 2>/dev/null
 	elif command -v curl >/dev/null 2>&1; then
-		curl -fsSL --connect-timeout 10 --max-time 30 -H "User-Agent: shum-update" -o "$dest" "$url" 2>/dev/null
+		curl -fsSL --connect-timeout 8 --max-time "$limit" --retry 1 \
+			-H "User-Agent: shum-update" -o "$dest" "$url" 2>/dev/null
 	elif command -v wget >/dev/null 2>&1; then
 		wget -q -T 15 -O "$dest" "$url" 2>/dev/null
 	else
@@ -154,8 +175,10 @@ else
 	API_URL="$API_BASE/latest"
 fi
 
+state_write "{\"state\":\"metadata\",\"current_version\":\"$(json_escape "$CURRENT_VERSION")\"}"
+
 REL_JSON="$TMP_DIR/release.json"
-if ! http_fetch "$API_URL" "$REL_JSON" || [ ! -s "$REL_JSON" ]; then
+if ! http_fetch "$API_URL" "$REL_JSON" 20 || [ ! -s "$REL_JSON" ]; then
 	json_error "cannot reach GitHub Releases API ($API_URL)"
 fi
 
@@ -254,26 +277,52 @@ else
 fi
 [ -f /usr/libexec/rpcd/luci.shum ] && LUCI_INSTALLED=1
 
+# Large assets may take minutes on a throttled mobile uplink, so the caller
+# surfaces byte progress through the state channel while this runs.
+ASSET_FETCH_TIMEOUT="${SHUM_UPDATE_ASSET_TIMEOUT:-900}"
+
 fetch_release_asset() {
 	asset_name="$1"
 	dest_path="$2"
-	if http_fetch "$DL_BASE/$TAG_NAME/$asset_name" "$dest_path" && [ -s "$dest_path" ]; then
+	if http_fetch "$DL_BASE/$TAG_NAME/$asset_name" "$dest_path" "$ASSET_FETCH_TIMEOUT" && [ -s "$dest_path" ]; then
 		return 0
 	fi
 	rm -f "$dest_path"
-	if http_fetch "$RAW_BASE/$TAG_NAME/dist/aarch64/$asset_name" "$dest_path" && [ -s "$dest_path" ]; then
+	if http_fetch "$RAW_BASE/$TAG_NAME/dist/aarch64/$asset_name" "$dest_path" "$ASSET_FETCH_TIMEOUT" && [ -s "$dest_path" ]; then
 		return 0
 	fi
 	rm -f "$dest_path"
-	if http_fetch "https://github.com/$REPO/raw/$TAG_NAME/dist/aarch64/$asset_name" "$dest_path" && [ -s "$dest_path" ]; then
+	if http_fetch "https://github.com/$REPO/raw/$TAG_NAME/dist/aarch64/$asset_name" "$dest_path" "$ASSET_FETCH_TIMEOUT" && [ -s "$dest_path" ]; then
 		return 0
 	fi
 	rm -f "$dest_path"
 	return 1
 }
 
+# fetch_release_asset_progress <asset_name> <dest_path> [completed_count]
+# Runs the download in the background and publishes "<bytes>" progress ~1/s.
+fetch_release_asset_progress() {
+	prog_asset="$1"
+	prog_dest="$2"
+	prog_done="${3:-0}"
+	rm -f "$prog_dest"
+	state_write "{\"state\":\"downloading\",\"asset\":\"$(json_escape "$prog_asset")\",\"bytes\":0,\"completed\":$prog_done}"
+	( fetch_release_asset "$prog_asset" "$prog_dest" ) &
+	prog_pid=$!
+	while kill -0 "$prog_pid" 2>/dev/null; do
+		prog_bytes=$(wc -c < "$prog_dest" 2>/dev/null | tr -d ' \t' || true)
+		case "$prog_bytes" in ''|*[!0-9]*) prog_bytes=0 ;; esac
+		state_write "{\"state\":\"downloading\",\"asset\":\"$(json_escape "$prog_asset")\",\"bytes\":$prog_bytes,\"completed\":$prog_done}"
+		sleep 1
+	done
+	if wait "$prog_pid"; then
+		return 0
+	fi
+	return 1
+}
+
 SUMS_FILE="$TMP_DIR/SHA256SUMS"
-if ! fetch_release_asset "SHA256SUMS" "$SUMS_FILE"; then
+if ! fetch_release_asset_progress "SHA256SUMS" "$SUMS_FILE" 0; then
 	json_error "failed to download SHA256SUMS for $TAG_NAME"
 fi
 
@@ -292,14 +341,14 @@ verify_asset() {
 
 SHUM_PATH="$TMP_DIR/$SHUM_PKG"
 [ "$AS_JSON" -eq 1 ] || printf 'Downloading %s...\n' "$SHUM_PKG"
-fetch_release_asset "$SHUM_PKG" "$SHUM_PATH" || json_error "failed to download $SHUM_PKG"
+fetch_release_asset_progress "$SHUM_PKG" "$SHUM_PATH" 1 || json_error "failed to download $SHUM_PKG"
 verify_asset "$SHUM_PKG" "$SHUM_PATH"
 
 INSTALL_FILES="$SHUM_PATH"
 if [ "$LUCI_INSTALLED" -eq 1 ]; then
 	LUCI_PATH="$TMP_DIR/$LUCI_PKG"
 	[ "$AS_JSON" -eq 1 ] || printf 'Downloading %s...\n' "$LUCI_PKG"
-	fetch_release_asset "$LUCI_PKG" "$LUCI_PATH" || json_error "failed to download $LUCI_PKG"
+	fetch_release_asset_progress "$LUCI_PKG" "$LUCI_PATH" 2 || json_error "failed to download $LUCI_PKG"
 	verify_asset "$LUCI_PKG" "$LUCI_PATH"
 	INSTALL_FILES="$INSTALL_FILES $LUCI_PATH"
 fi
@@ -315,6 +364,7 @@ if [ -d /etc/shum/lists ]; then
 	done
 fi
 
+state_write "{\"state\":\"installing\",\"previous_version\":\"$(json_escape "$CURRENT_VERSION")\",\"tag\":\"$(json_escape "$TAG_NAME")\"}"
 [ "$AS_JSON" -eq 1 ] || printf 'Installing packages via %s...\n' "$PKG_MGR"
 # shellcheck disable=SC2086
 if [ "$PKG_MGR" = "apk" ]; then
@@ -338,14 +388,15 @@ if [ -d "$BACKUP_DIR/lists" ]; then
 	done
 fi
 
+state_write "{\"state\":\"restarting\",\"previous_version\":\"$(json_escape "$CURRENT_VERSION")\",\"tag\":\"$(json_escape "$TAG_NAME")\"}"
 if [ -x /etc/init.d/shum ] && [ "$(uci -q get shum.global.enabled 2>/dev/null || echo 0)" = "1" ]; then
 	/etc/init.d/shum restart >/dev/null 2>&1 || true
 fi
-if [ -x /etc/init.d/rpcd ] && [ "$LUCI_INSTALLED" -eq 1 ]; then
-	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
-fi
 
+# Publish the result before touching rpcd: this script may itself be running as
+# an rpcd child, and reloading rpcd tears that process tree down.
 NEW_VERSION=$(detect_current_version)
+state_write "{\"state\":\"done\",\"ok\":true,\"updated\":true,\"previous_version\":\"$(json_escape "$CURRENT_VERSION")\",\"current_version\":\"$(json_escape "$NEW_VERSION")\",\"tag\":\"$(json_escape "$TAG_NAME")\"}"
 if [ "$AS_JSON" -eq 1 ]; then
 	printf '{"ok":true,"updated":true,"previous_version":"%s","current_version":"%s","tag":"%s"}\n' \
 		"$(json_escape "$CURRENT_VERSION")" \
@@ -353,4 +404,10 @@ if [ "$AS_JSON" -eq 1 ]; then
 		"$(json_escape "$TAG_NAME")"
 else
 	printf 'Updated Shum %s -> %s.\n' "$CURRENT_VERSION" "$NEW_VERSION"
+fi
+
+# rpcd re-execs exec-plugins per call, so a reload is only cosmetic; do it from
+# a detached child so it cannot truncate our JSON output above.
+if [ -x /etc/init.d/rpcd ] && [ "$LUCI_INSTALLED" -eq 1 ]; then
+	( sleep 2; /etc/init.d/rpcd reload ) >/dev/null 2>&1 &
 fi
