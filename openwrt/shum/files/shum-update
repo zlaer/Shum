@@ -327,6 +327,10 @@ fi
 if [ -f "$BACKUP_DIR/shum.uci" ]; then
 	cp -p "$BACKUP_DIR/shum.uci" /etc/config/shum
 fi
+if command -v uci >/dev/null 2>&1; then
+	uci -q delete shum.tg_proxy.cf_worker_domains 2>/dev/null || true
+	uci -q commit shum 2>/dev/null || true
+fi
 if [ -d "$BACKUP_DIR/lists" ]; then
 	mkdir -p /etc/shum/lists
 	for f in "$BACKUP_DIR/lists/"*; do

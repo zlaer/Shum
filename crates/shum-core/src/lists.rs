@@ -170,7 +170,62 @@ impl ListManager {
                 atomic_write_bytes(&path, default_content.as_bytes())?;
             }
         }
+        self.ensure_list_general_required_domains()?;
         Ok(())
+    }
+
+    /// Ensures upgraded installations have `sprinthost.ru` and built-in Cloudflare relay
+    /// domains in `list-general.txt` without overwriting custom user edits.
+    fn ensure_list_general_required_domains(&self) -> Result<()> {
+        const REQUIRED_DOMAINS: &[&str] = &[
+            "sprinthost.ru",
+            "pclead.co.uk",
+            "offshor.co.uk",
+            "cakeisalie.co.uk",
+            "noskomnadzor.co.uk",
+            "lovetrue.co.uk",
+            "sorokdva.co.uk",
+            "pyatdesyatdva.co.uk",
+            "kartoshka.co.uk",
+            "sorokodin.co.uk",
+            "pyatdesyatodin.co.uk",
+            "notelega.co.uk",
+            "ebally.co.uk",
+            "nebally.co.uk",
+            "havegreatday.co.uk",
+            "pomogite.co.uk",
+            "fixtelega.co.uk",
+            "sadnews.co.uk",
+            "onedaychamp.co.uk",
+            "stopblocking.co.uk",
+            "nothingthere.co.uk",
+        ];
+        let path = self.path_for(ListKind::ListGeneral);
+        let Ok(existing) = fs::read_to_string(&path) else {
+            return Ok(());
+        };
+        let present: std::collections::HashSet<String> = existing
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let missing: Vec<&str> = REQUIRED_DOMAINS
+            .iter()
+            .copied()
+            .filter(|d| !present.contains(*d))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        for d in missing {
+            updated.push_str(d);
+            updated.push('\n');
+        }
+        atomic_write_bytes(&path, updated.as_bytes())
     }
 
     pub fn read_list(&self, kind: ListKind) -> Result<String> {

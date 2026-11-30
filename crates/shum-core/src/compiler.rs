@@ -272,6 +272,10 @@ impl<'a> PlanBuilder<'a> {
     fn hostlist_gen(&mut self, prof: &mut Vec<String>) {
         prof.push(self.list_arg("--hostlist", "list-general.txt"));
         prof.push(self.list_arg("--hostlist", "list-general-user.txt"));
+        // Built-in workerless Telegram transport SNIs (`WsPool` fronting SNI `sprinthost.ru`
+        // and `CfH2`/`CfWs` `*.co.uk` domains) so `shum-tg-proxy` outbound TLS/HTTP traffic
+        // queued via `local_out` is desynced by `nfqws2` out-of-the-box without editing lists.
+        prof.push("--hostlist-domains=sprinthost.ru,co.uk".to_string());
     }
 
     fn exclude_all(&mut self, prof: &mut Vec<String>) {

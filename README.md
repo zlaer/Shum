@@ -10,10 +10,11 @@ It packages three pieces into two OpenWrt packages:
 - **`luci-app-shum`** — five LuCI views (Overview, Status, Settings, Lists, Logs) and an `rpcd`
   backend (`luci.shum`).
 
-The proxy accepts raw obfuscated2 MTProto from LAN clients, including media DCs, and routes
-upstream through a five-tier transport chain: direct WebSocket pool with domain fronting,
-Cloudflare Worker pool, Cloudflare HTTP/2 `/api` media multiplexing, Cloudflare WebSocket
-balancer, and direct TCP fallback. Explicit MTProto (`dd` and Fake-TLS `ee`) is supported too.
+The proxy accepts raw obfuscated2 and plain MTProto from LAN and mobile clients, including
+media DCs, and routes upstream through a four-tier workerless transport chain: direct WebSocket
+pool with domain fronting (`sprinthost.ru`), Cloudflare HTTP/2 `/api` media multiplexing,
+Cloudflare WebSocket balancer (`*.co.uk` relays), and direct TCP fallback. Explicit MTProto
+(`dd` and Fake-TLS `ee`) is supported too.
 
 ## Features
 
@@ -55,6 +56,14 @@ balancer, and direct TCP fallback. Explicit MTProto (`dd` and Fake-TLS `ee`) is 
 pwsh -File scripts/build-all.ps1
 ```
 
+```sh
+# Linux: aarch64 binaries, APK/IPK, SHA256 manifests
+# Zig ships a self-contained aarch64 musl libc, so it can serve as the cross
+# toolchain for both the C dependencies (ring) and the Rust linker.
+export CC=/path/to/zig-cc-aarch64 AR=/path/to/zig-ar
+./scripts/build-all.sh
+```
+
 Artifacts land in `dist/`:
 
 ```text
@@ -67,8 +76,8 @@ dist/aarch64/SHA256SUMS
 dist/SHA256SUMS
 ```
 
-On Linux, the OpenWrt SDK can build the same packages with `openwrt/shum/Makefile` and
-`openwrt/luci-app-shum/Makefile`.
+On Linux the same packages are produced by `scripts/build-all.sh`, or by the OpenWrt SDK
+with `openwrt/shum/Makefile` and `openwrt/luci-app-shum/Makefile`.
 
 ## Install
 
@@ -79,16 +88,16 @@ packages and verify `SHA256SUMS` before installing.
 Copy the packages to the router and install them:
 
 ```sh
-scp dist/aarch64/shum-0.2.0-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
-scp dist/aarch64/luci-app-shum-0.2.0-all.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/shum-0.3.0-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/luci-app-shum-0.3.0-all.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
-apk add --allow-untrusted /tmp/shum-0.2.0-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.2.0-all.apk
+apk add --allow-untrusted /tmp/shum-0.3.0-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.3.0-all.apk
 ```
 
 For `opkg`-based images use the `.ipk` files instead:
 
 ```sh
-opkg install shum-0.2.0-aarch64_cortex-a53.ipk luci-app-shum-0.2.0-aarch64_cortex-a53.ipk
+opkg install shum-0.3.0-aarch64_cortex-a53.ipk luci-app-shum-0.3.0-aarch64_cortex-a53.ipk
 ```
 
 ## Updating on the router

@@ -368,7 +368,6 @@ def _default_rpc_state() -> dict[str, Any]:
                 "active_connections": 1,
                 "ws_connections": 5,
                 "front": 3,
-                "cf_worker": 1,
                 "cf_h2": 1,
                 "cf_ws": 0,
                 "tcp_fallback": 0,
