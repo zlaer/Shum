@@ -75,6 +75,12 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Collect log on failure
+        if: failure()
+        run: |
+          echo "build failed; see the workflow run" > /tmp/fail.txt
+          ls -la dist/aarch64 2>/dev/null >> /tmp/fail.txt || true
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
