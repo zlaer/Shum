@@ -52,7 +52,6 @@ pub struct TgProxyStats {
     pub active_connections: u64,
     pub ws_connections: u64,
     pub front: u64,
-    pub cf_worker: u64,
     pub cf_h2: u64,
     pub cf_ws: u64,
     pub tcp_fallback: u64,
@@ -83,7 +82,6 @@ pub struct TgProxyMetrics {
     active_connections: AtomicU64,
     ws_connections: AtomicU64,
     front: AtomicU64,
-    cf_worker: AtomicU64,
     cf_h2: AtomicU64,
     cf_ws: AtomicU64,
     tcp_fallback: AtomicU64,
@@ -117,7 +115,6 @@ impl TgProxyMetrics {
             active_connections: AtomicU64::new(0),
             ws_connections: AtomicU64::new(0),
             front: AtomicU64::new(0),
-            cf_worker: AtomicU64::new(0),
             cf_h2: AtomicU64::new(0),
             cf_ws: AtomicU64::new(0),
             tcp_fallback: AtomicU64::new(0),
@@ -171,10 +168,6 @@ impl TgProxyMetrics {
 
     pub fn inc_front(&self) {
         self.front.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_cf_worker(&self) {
-        self.cf_worker.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_cf_h2(&self) {
@@ -276,7 +269,6 @@ impl TgProxyMetrics {
             active_connections: self.active_connections.load(Ordering::Relaxed),
             ws_connections: self.ws_connections.load(Ordering::Relaxed),
             front: self.front.load(Ordering::Relaxed),
-            cf_worker: self.cf_worker.load(Ordering::Relaxed),
             cf_h2: self.cf_h2.load(Ordering::Relaxed),
             cf_ws: self.cf_ws.load(Ordering::Relaxed),
             tcp_fallback: self.tcp_fallback.load(Ordering::Relaxed),
@@ -461,7 +453,6 @@ mod tests {
         m.inc_active();
         m.inc_ws();
         m.inc_front();
-        m.inc_cf_worker();
         m.inc_cf_h2();
         m.inc_cf_ws();
         m.inc_tcp_fallback();
@@ -477,7 +468,6 @@ mod tests {
         assert_eq!(snap.active_connections, 0);
         assert_eq!(snap.ws_connections, 1);
         assert_eq!(snap.front, 1);
-        assert_eq!(snap.cf_worker, 1);
         assert_eq!(snap.cf_h2, 1);
         assert_eq!(snap.cf_ws, 1);
         assert_eq!(snap.tcp_fallback, 1);

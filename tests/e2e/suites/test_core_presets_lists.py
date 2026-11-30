@@ -566,7 +566,7 @@ def test_t1_f01_05_full_uci_options_and_lists_applied(ctx: TestContext) -> None:
         extra_tg_lines=[
             "\tlist dc_redirects '2=149.154.167.220'",
             "\tlist dc_redirects '4=149.154.167.220'",
-            "\tlist cf_worker_domains 'worker.example.workers.dev'",
+            "\toption cf_proxy_domain 'pclead.co.uk'",
             "\tlist telegram_cidrs_v4 '91.108.56.0/22'",
             "\tlist telegram_cidrs_v6 '2001:b28:f23d::/48'",
         ],

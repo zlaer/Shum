@@ -837,10 +837,19 @@ def check_js_syntax(path_or_text: Union[str, Path]) -> None:
     # `return view.extend(...)` is valid there but not in a standalone script.
     # Validate the same wrapped shape the LuCI loader uses.
     check_text = text
+    wrapped = False
     if "'require view'" in text or '"require view"' in text:
         check_text = "(function(){\n" + text + "\n})();\n"
+        wrapped = True
 
-    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+    # Node >= 22 with --experimental-detect-module silently accepts broken
+    # ESM syntax when checking a .js file, so force .mjs for top-level
+    # import/export snippets to get a real parse.
+    suffix = ".js"
+    if not wrapped and re.search(r"(?m)^\s*(import|export)\b", text):
+        suffix = ".mjs"
+
+    with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8") as tf:
         tf.write(check_text)
         check_path = Path(tf.name)
     try:

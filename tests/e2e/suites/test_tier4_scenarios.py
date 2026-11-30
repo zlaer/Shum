@@ -210,7 +210,6 @@ def _write_uci_env(
     secret_hex: str = "",
     fake_tls_domain: str = "cloudflare.com",
     pool_size: int = 2,
-    cf_worker_domains: Sequence[str] = (),
     cf_proxy_domain: str = "",
     fallback_cfproxy: int = 1,
     tcp_fallback: int = 1,
@@ -265,8 +264,6 @@ def _write_uci_env(
         f"\toption tcp_fallback '{tcp_fallback}'",
         f"\toption bypass_mark '{bypass_mark}'",
     ]
-    for c in cf_worker_domains:
-        lines.append(f"\tlist cf_worker_domains '{c}'")
     if cf_proxy_domain:
         lines.append(f"\toption cf_proxy_domain '{cf_proxy_domain}'")
     lines.append("")
@@ -348,12 +345,10 @@ def _start_proxy(
     secret_hex: str = "",
     fake_tls_domain: str = "cloudflare.com",
     pool_size: int = 2,
-    cf_worker_domains: Sequence[str] = (),
     cf_proxy_domain: str = "",
     fallback_cfproxy: bool = True,
     tcp_fallback: bool = True,
     wss_endpoint: Optional[str] = None,
-    cf_worker_endpoints: Optional[Sequence[str]] = None,
     cf_ws_endpoint: Optional[str] = None,
     mask_addr: Optional[str] = None,
     orig_dst_override: Optional[str] = None,
@@ -380,7 +375,6 @@ def _start_proxy(
         secret_hex=secret_hex,
         fake_tls_domain=fake_tls_domain,
         pool_size=pool_size,
-        cf_worker_domains=cf_worker_domains,
         cf_proxy_domain=cf_proxy_domain,
         fallback_cfproxy=1 if fallback_cfproxy else 0,
         tcp_fallback=1 if tcp_fallback else 0,
@@ -418,12 +412,6 @@ def _start_proxy(
             if cands[0] == "--tg-orig-dst-override":
                 orig_supported = True
 
-    if cf_worker_endpoints:
-        wf = _pick_flag(help_text, ("--tg-cf-worker-endpoint", "--cf-worker-endpoint"))
-        if wf:
-            for ep in cf_worker_endpoints:
-                cmd.extend([wf, ep])
-
     if require_orig_dst_override and not orig_supported and not re.search(r"\bSHUM_TG_TEST_ORIG_DST\b", help_text):
         raise MissingImplementationError("Proxy binary lacks --tg-orig-dst-override / SHUM_TG_TEST_ORIG_DST")
 
@@ -436,8 +424,6 @@ def _start_proxy(
         env["SSL_CERT_FILE"] = str(ca_bundle)
     if wss_endpoint:
         env["SHUM_TG_WSS_ENDPOINT"] = wss_endpoint
-    if cf_worker_endpoints:
-        env["SHUM_TG_CF_WORKER_ENDPOINTS"] = ",".join(cf_worker_endpoints)
     if cf_ws_endpoint:
         env["SHUM_TG_CF_WS_ENDPOINT"] = cf_ws_endpoint
     if mask_addr:
@@ -1113,7 +1099,6 @@ def test_t4_07_offline_concurrent_zapret2_and_tg_proxy_with_cf_fallback(ctx: Tes
         bypass_mark="0x08000000",
         zapret_enabled=1,
         transparent_enabled=1,
-        cf_worker_domains=["w1.example.com"],
         cf_proxy_domain="cf-ws.example.com",
         fallback_cfproxy=1,
         tcp_fallback=1,
@@ -1132,9 +1117,8 @@ def test_t4_07_offline_concurrent_zapret2_and_tg_proxy_with_cf_fallback(ctx: Tes
     doc_res = assert_cmd_ok(ctx.run_cmd([shumctl, "--config", uci_comb, "doctor", "--json"]))
     assert_eq(ctx.artifacts.check_json_syntax(doc_res.stdout).get("ok"), True)
 
-    # 2. Live offline proxy cascade: dead direct WS -> 429 CF Worker -> healthy cf_ws + TLS passthrough
+    # 2. Live offline proxy workerless cascade: dead direct WS -> healthy cf_ws + TLS passthrough
     dead_ws = _alloc_port()
-    cfw = ctx.mocks.start_cf_worker(use_tls=True, always_429=True, retry_after="3600", extra_domains=("w1.example.com",))
     cf_wss = _InspectingWssServer(extra_domains=("cf-ws.example.com",)).start()
     ctx.add_cleanup(cf_wss.stop)
     origin = ctx.mocks.start_origin(use_tls=True, extra_domains=("api.telegram.org",))
@@ -1143,15 +1127,13 @@ def test_t4_07_offline_concurrent_zapret2_and_tg_proxy_with_cf_fallback(ctx: Tes
         ctx,
         "t4_07_proxy",
         transparent_enabled=True,
-        cf_worker_domains=["w1.example.com"],
         cf_proxy_domain="cf-ws.example.com",
         fallback_cfproxy=True,
         tcp_fallback=True,
         wss_endpoint=f"https://127.0.0.1:{dead_ws}",
-        cf_worker_endpoints=[f"https://127.0.0.1:{cfw.port}"],
         cf_ws_endpoint=f"https://127.0.0.1:{cf_wss.port}",
         orig_dst_override=f"{origin.host}:{origin.port}",
-        ca_certs=[p for p in (cfw._cert.cert_path if cfw._cert else None, cf_wss.cert_path) if p],
+        ca_certs=[p for p in (cf_wss.cert_path,) if p],
         require_orig_dst_override=True,
     )
 

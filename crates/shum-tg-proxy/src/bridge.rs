@@ -46,12 +46,11 @@ pub struct ClientBridgeContext<S> {
     pub clt_enc: Option<Aes256Ctr>,
 }
 
-/// Routes an authenticated MTProto client session through the 5-tier transport hierarchy:
+/// Routes an authenticated MTProto client session through the workerless 4-tier transport hierarchy:
 /// 1) Direct `WsPool` (+ Domain Fronting)
-/// 2) `CfWorkerPool` (`splitter = None`)
-/// 3) `CfH2Pool` (for `is_media` + `!is_test_dc` when eligible)
-/// 4) `CfWs` (Cloudflare domain balancer, `!is_test_dc`)
-/// 5) `TcpFallback` (direct obfuscated2 TCP with backoff)
+/// 2) `CfH2Pool` (for `is_media` + `!is_test_dc` when eligible)
+/// 3) `CfWs` (Cloudflare domain balancer, `!is_test_dc`)
+/// 4) `TcpFallback` (direct obfuscated2 TCP with backoff)
 pub async fn dispatch_and_bridge<S>(
     tm: Arc<TransportManager>,
     metrics: Arc<TgProxyMetrics>,
@@ -105,39 +104,7 @@ where
         ws.close().await;
     }
 
-    // Tier 2: Cloudflare Worker Pool (splitter = None)
-    if let Some((ws, worker_host)) = tm
-        .connect_cf_worker(ctx.dc.dc_id, dc_key, ctx.dc.is_test_dc, ctx.orig_dst)
-        .await
-    {
-        let (relay_init, mut tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
-        let mut first_frame = Vec::with_capacity(64 + ctx.initial_plain.len());
-        first_frame.extend_from_slice(&relay_init);
-        let extra_len = ctx.initial_plain.len() as u64;
-        if !ctx.initial_plain.is_empty() {
-            let mut enc_initial = std::mem::take(&mut ctx.initial_plain);
-            tg_enc.apply_keystream(&mut enc_initial);
-            first_frame.extend_from_slice(&enc_initial);
-        }
-        if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&first_frame))
-            .await
-            .is_ok_and(|r| r.is_ok())
-        {
-            if extra_len > 0 {
-                metrics.add_bytes_in(Some(dc_key), extra_len);
-            }
-            metrics.inc_cf_worker();
-            metrics.log(
-                LogLevel::Info,
-                "bridge",
-                format!("DC{} bridged via CF Worker ({worker_host})", ctx.dc.dc_id),
-            );
-            return bridge_ws_session(ctx, ws, tg_enc, tg_dec, None, dc_key, metrics).await;
-        }
-        ws.close().await;
-    }
-
-    // Tier 3: Cloudflare H2 Media Pool
+    // Tier 2: Cloudflare H2 Media Pool
     if tm.should_try_cf_h2(ctx.dc.is_media, ctx.dc.is_test_dc) {
         match bridge_cf_h2(&tm, &metrics, &mut ctx, dc_key).await {
             Ok(()) => return Ok(()),
@@ -155,7 +122,7 @@ where
         }
     }
 
-    // Tier 4: Cloudflare Proxy WS Balancer
+    // Tier 3: Cloudflare Proxy WS Balancer
     if !ctx.dc.is_test_dc {
         if let Some((ws, cf_host)) = tm.connect_cf_ws(ctx.dc.dc_id).await {
             let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
@@ -185,7 +152,7 @@ where
         }
     }
 
-    // Tier 5: Direct TCP Fallback
+    // Tier 4: Direct TCP Fallback
     if let Some((mut tg_tcp, dst)) = tm
         .connect_tcp_fallback(ctx.dc.dc_id, ctx.dc.is_test_dc, ctx.orig_dst)
         .await

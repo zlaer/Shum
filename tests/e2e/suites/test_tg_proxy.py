@@ -280,7 +280,6 @@ def _write_uci_config(
     dc_redirects: Sequence[str] = (),
     pool_size: int = 2,
     max_age_secs: int = 30,
-    cf_worker_domains: Sequence[str] = (),
     cf_proxy_domain: str = "",
     fallback_cfproxy: bool = True,
     tcp_fallback: bool = True,
@@ -345,12 +344,6 @@ def _write_uci_config(
         [
             f"\toption pool_size '{pool_size}'",
             f"\toption max_age_secs '{max_age_secs}'",
-        ]
-    )
-    for w in cf_worker_domains:
-        lines.append(f"\tlist cf_worker_domains '{_escape_uci(w)}'")
-    lines.extend(
-        [
             f"\toption cf_proxy_domain '{_escape_uci(cf_proxy_domain)}'",
             f"\toption fallback_cfproxy '{'1' if fallback_cfproxy else '0'}'",
             f"\toption tcp_fallback '{'1' if tcp_fallback else '0'}'",
@@ -435,7 +428,6 @@ def _start_proxy(
     fake_tls_domain: str = "example.com",
     pool_size: int = 2,
     max_age_secs: int = 30,
-    cf_worker_domains: Sequence[str] = (),
     cf_proxy_domain: str = "",
     fallback_cfproxy: bool = True,
     tcp_fallback: bool = True,
@@ -443,7 +435,6 @@ def _start_proxy(
     wss_endpoint: Optional[str] = None,
     wss_sni: Optional[str] = None,
     wss_host: Optional[str] = None,
-    cf_worker_endpoints: Optional[Sequence[str]] = None,
     cf_h2_endpoint: Optional[str] = None,
     cf_ws_endpoint: Optional[str] = None,
     dc_tcp_endpoint: Optional[str] = None,
@@ -485,7 +476,6 @@ def _start_proxy(
         fake_tls_domain=fake_tls_domain,
         pool_size=pool_size,
         max_age_secs=max_age_secs,
-        cf_worker_domains=cf_worker_domains,
         cf_proxy_domain=cf_proxy_domain,
         fallback_cfproxy=fallback_cfproxy,
         tcp_fallback=tcp_fallback,
@@ -523,12 +513,6 @@ def _start_proxy(
             if candidates[0] == "--tg-orig-dst-override":
                 orig_dst_flag_supported = True
 
-    if cf_worker_endpoints:
-        wf = _pick_supported_flag(help_text, ("--tg-cf-worker-endpoint", "--cf-worker-endpoint"))
-        if wf:
-            for ep in cf_worker_endpoints:
-                cmd.extend([wf, ep])
-
     if require_orig_dst_override and not orig_dst_flag_supported and not re.search(r"\bSHUM_TG_TEST_ORIG_DST\b", help_text):
         raise MissingImplementationError(
             "Proxy binary does not advertise a public original-dst override (--tg-orig-dst-override / SHUM_TG_TEST_ORIG_DST) required for opaque-box SO_ORIGINAL_DST tests"
@@ -548,8 +532,6 @@ def _start_proxy(
         env["SHUM_TG_WSS_SNI"] = wss_sni
     if wss_host:
         env["SHUM_TG_WSS_HOST"] = wss_host
-    if cf_worker_endpoints:
-        env["SHUM_TG_CF_WORKER_ENDPOINTS"] = ",".join(cf_worker_endpoints)
     if cf_h2_endpoint:
         env["SHUM_TG_CF_H2_ENDPOINT"] = cf_h2_endpoint
     if cf_ws_endpoint:
@@ -1077,6 +1059,28 @@ def _start_inspecting_wss(ctx: TestContext, **kw: Any) -> _InspectingWssServer:
     srv = _InspectingWssServer(**kw).start()
     ctx.add_cleanup(srv.stop)
     return srv
+
+
+def _active_ws_record(wss: _InspectingWssServer) -> _InspectingWsRecord:
+    """Return the WS connection that actually carried obfuscated2 traffic.
+
+    ``pool_size`` defaults to 4, so the proxy warms up extra *idle* WS
+    connections in the background via ``schedule_ws_refill``. Those idle
+    connections never send an obfs2 init (``obfs_result is None``) and may
+    land in ``connections[-1]`` at any moment, so the last connection is not
+    necessarily the one the client session used.
+    """
+    deadline = time.monotonic() + 3.0
+    while True:
+        for rec in reversed(wss.connections):
+            if rec.obfs_result is not None:
+                return rec
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    raise AssertionError(
+        f"no WS connection carried an obfs2 init (connections={len(wss.connections)})"
+    )
 
 
 class _RawProbeSink:
@@ -2167,7 +2171,7 @@ def test_t1_f08_01_abridged_short_and_extended_discrete_ws_frames(ctx: TestConte
                 del dec[: res[2]]
     assert_eq(got[0], (p1, False))
     assert_eq(got[1], (p2, True))
-    rec = wss.connections[-1]
+    rec = _active_ws_record(wss)
     assert_true(rec.relay_init_raw is not None and rec.relay_init_raw != init)
     assert_true(mtproto.is_valid_obfs2_prefix(rec.relay_init_raw or b""))
     data_frames = rec.raw_frames[1:]  # frame 0 is relay_init
@@ -2202,7 +2206,7 @@ def test_t1_f08_02_intermediate_four_cipher_bidirectional(ctx: TestContext) -> N
                 replies.append((res[0], res[1]))
                 del dec[: res[2]]
     assert_eq(replies, pkts)
-    rec = wss.connections[-1]
+    rec = _active_ws_record(wss)
     assert_true(rec.obfs_result is not None and rec.obfs_result.proto_tag == mtproto.PROTO_TAG_INTERMEDIATE)
     upstream_frames = [f[2] for f in rec.raw_frames[1:]]
     assert_eq(len(upstream_frames), 3)
@@ -2235,7 +2239,7 @@ def test_t1_f08_03_padded_mtproto_framing_with_padding(ctx: TestContext) -> None
                 assert_eq(res[0], msg)
                 assert_true(res[1])
                 break
-    rec = wss.connections[-1]
+    rec = _active_ws_record(wss)
     assert_eq(len(rec.raw_frames[1:]), 1)
     assert_eq(rec.decrypted_packets, [msg])
 
@@ -2264,8 +2268,9 @@ def test_t1_f08_04_explicit_ee_dd_to_raw_ws_four_cipher_bridge(ctx: TestContext)
         payload=payload,
     )
     assert_eq(echo, payload)
-    assert_true(wss.connections[-1].obfs_result is not None)
-    assert_eq(wss.connections[-1].decrypted_packets, [payload])
+    rec = _active_ws_record(wss)
+    assert_true(rec.obfs_result is not None)
+    assert_eq(rec.decrypted_packets, [payload])
 
 
 def test_t1_f08_05_five_packet_burst_discrete_framing_and_ctr_sync(ctx: TestContext) -> None:
@@ -2295,7 +2300,7 @@ def test_t1_f08_05_five_packet_burst_discrete_framing_and_ctr_sync(ctx: TestCont
                 got.append(res[0])
                 del dec[: res[2]]
     assert_eq(got, pkts)
-    assert_eq(len(wss.connections[-1].raw_frames[1:]), 5)
+    assert_eq(len(_active_ws_record(wss).raw_frames[1:]), 5)
 
 
 def test_t1_f08_06_relay_init_reserved_byte_avoidance_25_sessions(ctx: TestContext) -> None:
@@ -2389,10 +2394,11 @@ def test_t2_f08_03_fragmented_upstream_ws_and_unsolicited_ping(ctx: TestContext)
     payload = b"FRAGMENTED_UPSTREAM_WS_TEST_48B_PAYLOAD_12345678"
     echo = _obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=2, payload=payload)
     assert_eq(echo, payload)
+    rec = _active_ws_record(wss)
     deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline and wss.connections[-1].pongs_received < 1:
+    while time.monotonic() < deadline and rec.pongs_received < 1:
         time.sleep(0.02)
-    assert_true(wss.connections[-1].pongs_received >= 1, "Expected proxy to reply OP_PONG to unsolicited OP_PING")
+    assert_true(rec.pongs_received >= 1, "Expected proxy to reply OP_PONG to unsolicited OP_PING")
 
 
 def test_t2_f08_04_invalid_abridged_zero_word_headers_rejected(ctx: TestContext) -> None:
@@ -2530,25 +2536,23 @@ def test_t1_f09_02_domain_fronting_sni_vs_host_header(ctx: TestContext) -> None:
     assert_in(used[0].path, {"/apiws", "/apiws_test"})
 
 
-def test_t1_f09_03_cf_worker_pool_routing_and_query_params(ctx: TestContext) -> None:
+def test_t1_f09_03_cf_ws_sticky_dc_subdomain_routing(ctx: TestContext) -> None:
     dead_ws = _alloc_port("127.0.0.1")
-    w1 = ctx.mocks.start_cf_worker(mtproto_mode=True, extra_domains=("w1.example.com",))
-    w2 = ctx.mocks.start_cf_worker(mtproto_mode=True, extra_domains=("w2.example.com",))
+    cf_ws = ctx.mocks.start_wss_server(mtproto_mode=True, extra_domains=("kws2.cf-ws.example.com", "kws4.cf-ws.example.com", "cf-ws.example.com"))
     proxy = _start_proxy(
         ctx,
         transparent_enabled=True,
-        cf_worker_domains=["w1.example.com", "w2.example.com"],
-        fallback_cfproxy=False,
+        cf_proxy_domain="cf-ws.example.com",
+        fallback_cfproxy=True,
         tcp_fallback=False,
         wss_endpoint=f"https://127.0.0.1:{dead_ws}",
-        cf_worker_endpoints=[f"https://127.0.0.1:{w1.port}", f"https://127.0.0.1:{w2.port}"],
-        ca_certs=[p for p in (w1._cert.cert_path if w1._cert else None, w2._cert.cert_path if w2._cert else None) if p],
+        cf_ws_endpoint=f"https://127.0.0.1:{cf_ws.port}",
+        ca_certs=[cf_ws._cert.cert_path] if cf_ws._cert else [],
     )
-    assert_eq(_obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=2, payload=b"CFW_DC2_OK_12345"), b"CFW_DC2_OK_12345")
-    assert_eq(_obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=4, payload=b"CFW_DC4_OK_12345"), b"CFW_DC4_OK_12345")
-    all_conns = w1.connections + w2.connections
-    assert_true(any(c.path == "/apiws" and c.query.get("dc") == ["2"] and bool(c.query.get("dst")) for c in all_conns))
-    assert_true(any(c.path == "/apiws" and c.query.get("dc") == ["4"] and bool(c.query.get("dst")) for c in all_conns))
+    assert_eq(_obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=2, payload=b"CFWS_DC2_OK_1234"), b"CFWS_DC2_OK_1234")
+    assert_eq(_obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_INTERMEDIATE, dc_idx=4, payload=b"CFWS_DC4_OK_1234"), b"CFWS_DC4_OK_1234")
+    assert_true(any(c.path == "/apiws" and c.host_header == "kws2.cf-ws.example.com" for c in cf_ws.connections))
+    assert_true(any(c.path == "/apiws" and c.host_header == "kws4.cf-ws.example.com" for c in cf_ws.connections))
 
 
 def test_t1_f09_04_cf_h2_pool_media_dc_endpoint(ctx: TestContext) -> None:
@@ -2625,50 +2629,47 @@ def test_t1_f09_06_tcp_fallback_direct_to_dc(ctx: TestContext) -> None:
     assert_true(any(c.valid and c.dc_id == 2 and len(c.packets_in) == 3 for c in dc.connections))
 
 
-def test_t2_f09_01_cf_worker_429_cooldown_and_rotation(ctx: TestContext) -> None:
+def test_t2_f09_01_cf_ws_429_cooldown_and_tcp_fallback(ctx: TestContext) -> None:
     dead_ws = _alloc_port("127.0.0.1")
-    w1 = ctx.mocks.start_cf_worker(always_429=True, retry_after="3600", extra_domains=("w1.example.com",))
-    w2 = ctx.mocks.start_cf_worker(always_429=False, extra_domains=("w2.example.com",))
+    cf_429 = ctx.mocks.start_wss_server(force_http_status=429, extra_domains=("kws2.cf-ws.example.com", "cf-ws.example.com"))
+    dc = ctx.mocks.start_dc_server(secret=b"", response_mode="echo")
     proxy = _start_proxy(
         ctx,
         transparent_enabled=True,
-        cf_worker_domains=["w1.example.com", "w2.example.com"],
-        fallback_cfproxy=False,
-        tcp_fallback=False,
+        cf_proxy_domain="cf-ws.example.com",
+        fallback_cfproxy=True,
+        tcp_fallback=True,
         wss_endpoint=f"https://127.0.0.1:{dead_ws}",
-        cf_worker_endpoints=[f"https://127.0.0.1:{w1.port}", f"https://127.0.0.1:{w2.port}"],
-        ca_certs=[p for p in (w1._cert.cert_path if w1._cert else None, w2._cert.cert_path if w2._cert else None) if p],
+        cf_ws_endpoint=f"https://127.0.0.1:{cf_429.port}",
+        dc_tcp_endpoint=f"{dc.host}:{dc.port}",
+        ca_certs=[cf_429._cert.cert_path] if cf_429._cert else [],
     )
     for i in range(3):
         msg = f"COOLDOWN_{i:02d}_OK__".encode("ascii")[:16]
         assert_eq(_obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, payload=msg), msg)
-    assert_eq(len(w1.connections), 1, f"Cooled-down worker w1 should only be hit once, got {len(w1.connections)}")
-    assert_eq(w1.connections[0].status_returned, 429)
-    assert_eq(len(w2.connections), 3)
+    assert_true(len(cf_429.connections) >= 1)
+    assert_eq(cf_429.connections[0].status_returned, 429)
+    assert_eq(len(dc.connections), 3)
 
 
-def test_t2_f09_02_full_cascade_ws502_cf429_cfws_refused_to_tcp(ctx: TestContext) -> None:
+def test_t2_f09_02_full_cascade_ws502_cfws_refused_to_tcp(ctx: TestContext) -> None:
     wss_502 = ctx.mocks.start_wss_server(force_http_status=502)
-    w_429 = ctx.mocks.start_cf_worker(always_429=True, extra_domains=("w1.example.com",))
     dead_cf_ws = _alloc_port("127.0.0.1")
     dc = ctx.mocks.start_dc_server(secret=b"", response_mode="echo")
     proxy = _start_proxy(
         ctx,
         transparent_enabled=True,
-        cf_worker_domains=["w1.example.com"],
         cf_proxy_domain="cf-ws.example.com",
         fallback_cfproxy=True,
         tcp_fallback=True,
         wss_endpoint=f"https://127.0.0.1:{wss_502.port}",
-        cf_worker_endpoints=[f"https://127.0.0.1:{w_429.port}"],
         cf_ws_endpoint=f"https://127.0.0.1:{dead_cf_ws}",
         dc_tcp_endpoint=f"{dc.host}:{dc.port}",
-        ca_certs=[p for p in (wss_502._cert.cert_path if wss_502._cert else None, w_429._cert.cert_path if w_429._cert else None) if p],
+        ca_certs=[wss_502._cert.cert_path] if wss_502._cert else [],
     )
     echo = _obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, payload=b"CASCADE_ALL_TO_TCP!!")
     assert_eq(echo, b"CASCADE_ALL_TO_TCP!!")
     assert_true(any(c.status_returned == 502 for c in wss_502.connections))
-    assert_true(any(c.status_returned == 429 for c in w_429.connections))
     assert_true(any(c.valid and c.dc_id == 2 for c in dc.connections))
 
 
@@ -2693,22 +2694,22 @@ def test_t2_f09_03_blackhole_upstream_timeout_triggers_fallback(ctx: TestContext
 
 def test_t2_f09_04_ws_302_redirect_no_loop_falls_back(ctx: TestContext) -> None:
     wss_302 = ctx.mocks.start_wss_server(force_http_status=302, redirect_location="https://telegram.org/")
-    w_ok = ctx.mocks.start_cf_worker(always_429=False, extra_domains=("w1.example.com",))
+    cf_ok = ctx.mocks.start_wss_server(mtproto_mode=True, extra_domains=("kws2.cf-ws.example.com", "cf-ws.example.com"))
     proxy = _start_proxy(
         ctx,
         transparent_enabled=True,
-        cf_worker_domains=["w1.example.com"],
-        fallback_cfproxy=False,
+        cf_proxy_domain="cf-ws.example.com",
+        fallback_cfproxy=True,
         tcp_fallback=False,
         wss_endpoint=f"https://127.0.0.1:{wss_302.port}",
-        cf_worker_endpoints=[f"https://127.0.0.1:{w_ok.port}"],
-        ca_certs=[p for p in (wss_302._cert.cert_path if wss_302._cert else None, w_ok._cert.cert_path if w_ok._cert else None) if p],
+        cf_ws_endpoint=f"https://127.0.0.1:{cf_ok.port}",
+        ca_certs=[p for p in (wss_302._cert.cert_path if wss_302._cert else None, cf_ok._cert.cert_path if cf_ok._cert else None) if p],
     )
     echo = _obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, payload=b"NO_302_LOOP_OK!!")
     assert_eq(echo, b"NO_302_LOOP_OK!!")
     assert_eq(len(wss_302.connections), 1)
     assert_eq(wss_302.connections[0].status_returned, 302)
-    assert_eq(len(w_ok.connections), 1)
+    assert_eq(len(cf_ok.connections), 1)
 
 
 def test_t2_f09_05_cf_h2_500_and_mtproto_404_recovery(ctx: TestContext) -> None:
@@ -2742,16 +2743,16 @@ def test_t2_f09_05_cf_h2_500_and_mtproto_404_recovery(ctx: TestContext) -> None:
 
 def test_t2_f09_06_all_transports_exhausted_closes_cleanly(ctx: TestContext) -> None:
     wss_503 = ctx.mocks.start_wss_server(force_http_status=503)
-    w_429 = ctx.mocks.start_cf_worker(always_429=True, extra_domains=("w1.example.com",))
+    cf_429 = ctx.mocks.start_wss_server(force_http_status=429, extra_domains=("kws2.cf-ws.example.com", "cf-ws.example.com"))
     proxy = _start_proxy(
         ctx,
         transparent_enabled=True,
-        cf_worker_domains=["w1.example.com"],
-        fallback_cfproxy=False,
+        cf_proxy_domain="cf-ws.example.com",
+        fallback_cfproxy=True,
         tcp_fallback=False,
         wss_endpoint=f"https://127.0.0.1:{wss_503.port}",
-        cf_worker_endpoints=[f"https://127.0.0.1:{w_429.port}"],
-        ca_certs=[p for p in (wss_503._cert.cert_path if wss_503._cert else None, w_429._cert.cert_path if w_429._cert else None) if p],
+        cf_ws_endpoint=f"https://127.0.0.1:{cf_429.port}",
+        ca_certs=[p for p in (wss_503._cert.cert_path if wss_503._cert else None, cf_429._cert.cert_path if cf_429._cert else None) if p],
     )
     init, ciphers = mtproto.build_obfs2_init(mtproto.PROTO_TAG_ABRIDGED, dc_idx=2)
     t0 = time.monotonic()
@@ -2896,33 +2897,10 @@ def test_t1_f10_02_per_transport_telemetry_counters(ctx: TestContext) -> None:
     tg_ws = _extract_tg_stats(st_ws)
     assert_true(tg_ws.get("ws_connections", tg_ws.get("ws", 0)) >= 1, f"Expected WS transport counter >=1: {tg_ws}")
     assert_eq(tg_ws.get("tcp_fallback", 0), 0)
+    assert_true("cf_worker" not in tg_ws, f"cf_worker counter must be absent: {tg_ws}")
     proxy_ws.stop()
 
-    # CF Worker transport counter
     dead_ws = _alloc_port("127.0.0.1")
-    cfw = ctx.mocks.start_cf_worker(mtproto_mode=True, extra_domains=("w1.example.com",))
-    proxy_cfw = _start_proxy(
-        ctx,
-        transparent_enabled=True,
-        cf_worker_domains=["w1.example.com"],
-        fallback_cfproxy=False,
-        tcp_fallback=False,
-        wss_endpoint=f"https://127.0.0.1:{dead_ws}",
-        cf_worker_endpoints=[f"https://127.0.0.1:{cfw.port}"],
-        ca_certs=[cfw._cert.cert_path] if cfw._cert else [],
-    )
-    _obfs2_roundtrip_tcp(*proxy_cfw.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, payload=b"T_CFW_COUNTER_12")
-    st_cfw = _poll_shumctl_json(
-        ctx,
-        ["status", "--json"],
-        run_dir=proxy_cfw.run_dir,
-        uci_path=proxy_cfw.uci_path,
-        predicate=lambda s: _extract_tg_stats(s).get("cf_worker", 0) >= 1,
-        timeout=2.0,
-    )
-    tg_cfw = _extract_tg_stats(st_cfw)
-    assert_true(tg_cfw.get("cf_worker", 0) >= 1, f"Expected cf_worker >= 1: {tg_cfw}")
-    proxy_cfw.stop()
 
     # CF H2 media transport counter
     h2 = ctx.mocks.start_cf_h2(handler=_make_h2_mtproto_handler())
@@ -3307,12 +3285,12 @@ def get_tests() -> list[TestCase]:
         # F9 (6 Tier 1 + 6 Tier 2 = 12)
         TestCase("T1-F09-01", 1, "F9", "offline", "WsPool warm WS pooling & connection reuse under pool_size=2", test_t1_f09_01_ws_pool_warm_pooling_and_reuse),
         TestCase("T1-F09-02", 1, "F9", "offline", "Domain fronting TLS SNI (sprinthost.ru) vs HTTP Host (kws2.web.telegram.org)", test_t1_f09_02_domain_fronting_sni_vs_host_header),
-        TestCase("T1-F09-03", 1, "F9", "offline", "CfWorkerPool /apiws?dst=&dc= routing & worker selection", test_t1_f09_03_cf_worker_pool_routing_and_query_params),
+        TestCase("T1-F09-03", 1, "F9", "offline", "CfWs kws{dc} subdomain routing across DC2 & DC4", test_t1_f09_03_cf_ws_sticky_dc_subdomain_routing),
         TestCase("T1-F09-04", 1, "F9", "offline", "CfH2Pool HTTP/2 POST /api media endpoint for media DC (dc_idx < 0)", test_t1_f09_04_cf_h2_pool_media_dc_endpoint),
-        TestCase("T1-F09-05", 1, "F9", "offline", "CfWs domain balancer routing when direct WS & CF Workers unavailable", test_t1_f09_05_cf_ws_domain_balancer_routing),
+        TestCase("T1-F09-05", 1, "F9", "offline", "CfWs domain balancer routing when direct WS unavailable", test_t1_f09_05_cf_ws_domain_balancer_routing),
         TestCase("T1-F09-06", 1, "F9", "offline", "TcpFallback direct obfuscated2 TCP to DC when WS/CF unavailable", test_t1_f09_06_tcp_fallback_direct_to_dc),
-        TestCase("T2-F09-01", 2, "F9", "offline", "Boundary: CfWorkerPool HTTP 429 Retry-After cooldown & worker rotation", test_t2_f09_01_cf_worker_429_cooldown_and_rotation),
-        TestCase("T2-F09-02", 2, "F9", "offline", "Cascade: Direct WS 502 -> CF Worker 429 -> CfWs refused -> TcpFallback", test_t2_f09_02_full_cascade_ws502_cf429_cfws_refused_to_tcp),
+        TestCase("T2-F09-01", 2, "F9", "offline", "Boundary: CfWs HTTP 429 cooldown & TcpFallback recovery", test_t2_f09_01_cf_ws_429_cooldown_and_tcp_fallback),
+        TestCase("T2-F09-02", 2, "F9", "offline", "Cascade: Direct WS 502 -> CfWs refused -> TcpFallback", test_t2_f09_02_full_cascade_ws502_cfws_refused_to_tcp),
         TestCase("T2-F09-03", 2, "F9", "offline", "Corner: blackholed/hanging upstream timeout triggers fallback cleanly", test_t2_f09_03_blackhole_upstream_timeout_triggers_fallback),
         TestCase("T2-F09-04", 2, "F9", "offline", "Negative: direct WS HTTP 302 redirect avoids loop & falls back", test_t2_f09_04_ws_302_redirect_no_loop_falls_back),
         TestCase("T2-F09-05", 2, "F9", "offline", "Negative: CfH2Pool HTTP/2 500 error recovery without daemon crash", test_t2_f09_05_cf_h2_500_and_mtproto_404_recovery),

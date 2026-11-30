@@ -61,7 +61,6 @@ from .mocks import (
     EphemeralCert,
     MinimalH2Client,
     MockCfH2Server,
-    MockCfWorkerServer,
     MockFactory,
     MockOriginServer,
     MockTelegramDcServer,
