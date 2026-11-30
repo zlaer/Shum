@@ -820,6 +820,7 @@ class _InspectingWssServer:
         trickle_reply: bool = False,
         send_ping: bool = False,
         extra_domains: tuple[str, ...] = (),
+        close_after_ms: Optional[int] = None,
     ) -> None:
         self.host = "127.0.0.1"
         self.port = 0
@@ -830,6 +831,9 @@ class _InspectingWssServer:
         self.trickle_reply = trickle_reply
         self.send_ping = send_ping
         self.extra_domains = extra_domains
+        # Simulates a DPI that lets the handshake through and then kills the
+        # TLS session a few hundred ms later.
+        self.close_after_ms = close_after_ms
         self._sni_map: dict[int, Optional[str]] = {}
         self.connections: list[_InspectingWsRecord] = []
         self._live_writers: list[asyncio.StreamWriter] = []
@@ -908,6 +912,10 @@ class _InspectingWssServer:
         writer.write(("\r\n".join(resp) + "\r\n\r\n").encode("ascii"))
         await writer.drain()
         self._live_writers.append(writer)
+
+        if self.close_after_ms is not None:
+            await asyncio.sleep(self.close_after_ms / 1000.0)
+            return
 
         if self.send_ping:
             writer.write(mocks._build_ws_frame(OP_PING, b"ping-inspect"))
@@ -1570,6 +1578,67 @@ def test_t2_f06_09_ws_keepalive_ping_keeps_idle_session(ctx: TestContext) -> Non
         f"no WS keepalive ping on an idle session (pings={rec.pings_received})",
     )
     assert_true(rec.status_returned == 101, "keepalive session did not stay upgraded")
+
+
+def test_t2_f06_10_early_tier1_death_benches_direct_ws(ctx: TestContext) -> None:
+    """A tier-1 session killed right after setup must not be retried blindly.
+
+    Field logs show "peer closed connection without sending TLS close_notify"
+    ~200 ms after the handshake: the dial succeeds, the DPI kills the session,
+    and the client reconnects into the same dying path because nothing recorded
+    the failure. One early death has to take tier-1 out of rotation so the
+    retry lands on the Cloudflare tier, which survives.
+    """
+    dying = _start_inspecting_wss(ctx, mtproto_mode=True, close_after_ms=120)
+    cf = ctx.mocks.start_wss_server(
+        mtproto_mode=True,
+        extra_domains=("kws2.cf-ws.example.com", "cf-ws.example.com"),
+    )
+    proxy = _start_proxy(
+        ctx,
+        transparent_enabled=True,
+        cf_proxy_domain="cf-ws.example.com",
+        fallback_cfproxy=True,
+        tcp_fallback=False,
+        pool_size=1,
+        wss_endpoint=f"https://127.0.0.1:{dying.port}",
+        cf_ws_endpoint=f"https://127.0.0.1:{cf.port}",
+        ca_certs=[c for c in (dying.cert_path, cf._cert.cert_path if cf._cert else None) if c],
+        orig_dst_override="149.154.167.51:443",
+        require_orig_dst_override=True,
+    )
+    payload = b"EARLY_DEATH_TEST"
+
+    # First session: the mock kills the TLS session right after the upgrade.
+    try:
+        _obfs2_roundtrip_tcp(
+            *proxy.transparent_v4,
+            proto_tag=mtproto.PROTO_TAG_INTERMEDIATE,
+            dc_idx=2,
+            payload=payload,
+            timeout=3.0,
+        )
+    except (EOFError, OSError, socket.timeout):
+        pass
+    assert_true(
+        any(rec.status_returned == 101 for rec in dying.connections),
+        "the dying upstream never accepted a WebSocket upgrade",
+    )
+
+    # Give the proxy a moment to classify the death and bench tier-1.
+    time.sleep(0.6)
+    echo = _obfs2_roundtrip_tcp(
+        *proxy.transparent_v4,
+        proto_tag=mtproto.PROTO_TAG_INTERMEDIATE,
+        dc_idx=2,
+        payload=payload,
+        timeout=5.0,
+    )
+    assert_eq(echo, payload, "session after an early tier-1 death was not bridged")
+    assert_true(
+        any(rec.status_returned == 101 and rec.host_header == "kws2.cf-ws.example.com" for rec in cf.connections),
+        "the retry did not use the Cloudflare WS tier",
+    )
 
 
 def test_t1_f06_04_transparent_tls_passthrough_preserves_sni(ctx: TestContext) -> None:
@@ -3412,6 +3481,7 @@ def get_tests() -> list[TestCase]:
         TestCase("T2-F06-07", 2, "F6", "offline", "Boundary: non-DC obfs2 dc_idx falls back to the destination IP", test_t2_f06_07_transparent_non_dc_idx_falls_back_to_destination_ip),
         TestCase("T2-F06-08", 2, "F6", "offline", "Corner: stale pooled WS is redialled instead of dropping the session", test_t2_f06_08_stale_pooled_ws_is_redialled_transparently),
         TestCase("T2-F06-09", 2, "F6", "offline", "Boundary: idle upstream WS receives keepalive pings", test_t2_f06_09_ws_keepalive_ping_keeps_idle_session),
+        TestCase("T2-F06-10", 2, "F6", "offline", "Corner: early tier-1 death benches direct WS and retries via Cloudflare", test_t2_f06_10_early_tier1_death_benches_direct_ws),
         TestCase("T1-F06-04", 1, "F6", "offline", "Transparent TLS ClientHello passthrough preserves SNI to origin", test_t1_f06_04_transparent_tls_passthrough_preserves_sni),
         TestCase("T1-F06-05", 1, "F6", "offline", "Transparent HTTP and unknown non-MTProto passthrough to origin", test_t1_f06_05_transparent_http_and_unknown_passthrough),
         TestCase("T1-F06-06", 1, "F6", "offline", "Dual-stack IPv6 transparent listener and SO_MARK 0x08000000 contract", test_t1_f06_06_ipv6_transparent_and_so_mark_contract),
