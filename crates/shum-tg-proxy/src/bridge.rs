@@ -282,8 +282,8 @@ async fn bridge_ws_session<S>(
     mut splitter: Option<MsgSplitter>,
     dc_key: i16,
     metrics: Arc<TgProxyMetrics>,
-    /// Tier-1 feedback: (transport manager, fronted) so early deaths can steer
-    /// the next dial variant. `None` for tiers that do not share this path.
+    // Tier-1 feedback: (transport manager, fronted) so early deaths can steer
+    // the next dial variant. `None` for tiers that do not share this path.
     health: Option<(Arc<TransportManager>, bool)>,
 ) -> Result<()>
 where
