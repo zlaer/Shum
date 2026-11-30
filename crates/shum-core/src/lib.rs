@@ -5,6 +5,8 @@ pub mod error;
 pub mod lists;
 pub mod presets;
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub use assets::{
     ensure_bin_assets, ensure_lua_assets, find_fake_blob, FakeBlobInfo, DEFAULT_DISCORD_UDP_FAKE,
     DEFAULT_GAME_UDP_FAKE, DEFAULT_IPSET_ALL, DEFAULT_IPSET_BACKUP, DEFAULT_IPSET_EXCLUDE,

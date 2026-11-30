@@ -2,7 +2,7 @@
 param(
     [string]$Target = "aarch64-unknown-linux-musl",
     [string]$Arch = "aarch64_cortex-a53",
-    [string]$Version = "0.1.0",
+    [string]$Version = "",
     [string]$NfqwsTarget = "aarch64-linux-musl",
     [string]$Linker = "",
     [string]$ApkTool = ""
@@ -10,6 +10,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if (-not $Version) {
+    $Version = (Get-Content -LiteralPath (Join-Path $RepoRoot "VERSION") -Raw).Trim()
+}
 & (Join-Path $PSScriptRoot "build-rust.ps1") -Target $Target -Profile release -Linker $Linker
 if ($LASTEXITCODE -ne 0) { throw "Rust build failed" }
 & (Join-Path $PSScriptRoot "build-nfqws2.ps1") -Target $NfqwsTarget
@@ -25,6 +28,8 @@ $dist = Join-Path $RepoRoot "dist\aarch64"
 Copy-Item -LiteralPath (Join-Path $dist "shumd") -Destination (Join-Path $stage "usr\bin\shumd") -Force
 Copy-Item -LiteralPath (Join-Path $dist "shumctl") -Destination (Join-Path $stage "usr\bin\shumctl") -Force
 Copy-Item -LiteralPath (Join-Path $dist "nfqws2") -Destination (Join-Path $stage "usr\bin\nfqws2") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\shum-update") -Destination (Join-Path $stage "usr\bin\shum-update") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "VERSION") -Destination (Join-Path $stage "usr\share\shum\VERSION") -Force
 Copy-Item -LiteralPath (Join-Path $dist "lua") -Destination (Join-Path $stage "usr\share\shum\lua") -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $dist "bin") -Destination (Join-Path $stage "usr\share\shum\bin") -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "openwrt\shum\files\shum.config") -Destination (Join-Path $stage "etc\config\shum") -Force
@@ -55,7 +60,7 @@ $apkCommand = if ($ApkTool) { $ApkTool } else { (Get-Command apk -ErrorAction Si
 $packages = @($ipk, $luciIpk)
 $apkArgs = @()
 if ($apkCommand) { $apkArgs = @("--apk-tool", $apkCommand) }
-python (Join-Path $PSScriptRoot "pack-apk.py") --root $stage --output (Join-Path $dist "shum-$Version-$Arch.apk") --name shum --version $Version --arch $Arch --depends nftables --depends kmod-nft-queue @apkArgs
+python (Join-Path $PSScriptRoot "pack-apk.py") --root $stage --output (Join-Path $dist "shum-$Version-$Arch.apk") --name shum --version $Version --arch $Arch --depends nftables --depends kmod-nft-queue --depends kmod-nft-nat @apkArgs
 if ($LASTEXITCODE -ne 0) { throw "APK packaging failed" }
 python (Join-Path $PSScriptRoot "pack-apk.py") --root $luciStage --output (Join-Path $dist "luci-app-shum-$Version-all.apk") --name luci-app-shum --version $Version --arch noarch --description "LuCI control panel for Shum" --depends shum --depends luci-base --depends rpcd-mod-ucode --depends ucode @apkArgs
 if ($LASTEXITCODE -ne 0) { throw "LuCI APK packaging failed" }

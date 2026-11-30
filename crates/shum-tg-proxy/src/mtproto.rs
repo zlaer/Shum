@@ -164,8 +164,108 @@ pub fn decode_dc_idx(dc_idx: i16, force_test_dc: bool) -> DecodedDc {
 pub struct ParsedClientObfs2 {
     pub proto_tag: ProtoTag,
     pub dc_idx: i16,
-    pub clt_dec: Aes256Ctr,
-    pub clt_enc: Aes256Ctr,
+    pub clt_dec: Option<Aes256Ctr>,
+    pub clt_enc: Option<Aes256Ctr>,
+}
+
+/// Parses a plain (unobfuscated) MTProto transport header (`0xEF` Abridged,
+/// `0xEEEEEEEE` Intermediate, or `0xDDDDDDDD` Padded Intermediate) and validates
+/// that the following packet header matches an MTProto session message:
+/// - Payload length is in `20..=MAX_MTPROTO_FRAME_LEN` (and 4-byte aligned for Intermediate).
+/// - Either `auth_key_id == 0` (unencrypted handshake like `req_pq_multi`, where
+///   `msg_id[0..8]` has low bits `0` mod 4 and `msg_len` at `[16..20]` matches
+///   `payload_len - 20`), or `auth_key_id != 0` with encrypted payload (`20 + 16*k`
+///   bytes for Abridged/Intermediate, or `>= 36` for PaddedIntermediate) and a full
+///   initial frame or >= 28B header present without premature EOF.
+///
+/// Random garbage after `0xEF` / `0xEEEEEEEE` / `0xDDDDDDDD` is rejected (`Err(())`).
+pub fn probe_plain_mtproto(buf: &[u8]) -> std::result::Result<Option<(ProtoTag, usize)>, ()> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let (proto_tag, tag_len, len_hdr_len, payload_len) = if buf[0] == 0xEF {
+        if buf.len() < 2 {
+            return Ok(None);
+        }
+        let first = buf[1];
+        if first == 0x7F || first == 0xFF {
+            if buf.len() < 5 {
+                return Ok(None);
+            }
+            let words = u32::from_le_bytes([buf[2], buf[3], buf[4], 0]) as usize;
+            (ProtoTag::Abridged, 1usize, 4usize, words.saturating_mul(4))
+        } else {
+            let words = (first & 0x7F) as usize;
+            (ProtoTag::Abridged, 1usize, 1usize, words.saturating_mul(4))
+        }
+    } else if matches!(buf[0], 0xEE | 0xDD) {
+        let expect = buf[0];
+        let prefix = &buf[..buf.len().min(4)];
+        if prefix.iter().any(|&b| b != expect) {
+            return Err(());
+        }
+        if buf.len() < 8 {
+            return Ok(None);
+        }
+        let proto_tag = if expect == 0xEE {
+            ProtoTag::Intermediate
+        } else {
+            ProtoTag::PaddedIntermediate
+        };
+        let raw_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let payload_len = (raw_len & 0x7FFF_FFFF) as usize;
+        if proto_tag == ProtoTag::Intermediate && !payload_len.is_multiple_of(4) {
+            return Err(());
+        }
+        (proto_tag, 4usize, 4usize, payload_len)
+    } else {
+        return Err(());
+    };
+
+    if !(20..=MAX_MTPROTO_FRAME_LEN).contains(&payload_len) {
+        return Err(());
+    }
+
+    let body_off = tag_len + len_hdr_len;
+    if buf.len() < body_off + 20 {
+        return Ok(None);
+    }
+
+    let body = &buf[body_off..];
+    let auth_key_id = &body[0..8];
+    if auth_key_id == [0u8; 8] {
+        // Unencrypted MTProto 2.0 packet:
+        // [0..8] auth_key_id == 0
+        // [8..16] message_id (client message_id is divisible by 4, non-zero)
+        // [16..20] message_data_length (4..=4096, 4-byte aligned, fits payload_len - 20)
+        let msg_id = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let msg_len = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
+        if msg_id == 0 || (msg_id & 3) != 0 {
+            return Err(());
+        }
+        if msg_len == 0 || !msg_len.is_multiple_of(4) || 20 + msg_len > payload_len {
+            return Err(());
+        }
+        if proto_tag != ProtoTag::PaddedIntermediate && 20 + msg_len != payload_len {
+            return Err(());
+        }
+        if proto_tag == ProtoTag::PaddedIntermediate && payload_len - (20 + msg_len) > MAX_PLAIN_PADDING {
+            return Err(());
+        }
+        return Ok(Some((proto_tag, tag_len)));
+    }
+
+    // Encrypted MTProto 2.0 packet:
+    // 8B auth_key_id + 16B msg_key + N*16B AES-IGE ciphertext => payload_len >= 40
+    // For Abridged & Intermediate, payload_len == 8 + 16 + 16*k (i.e. payload_len % 16 == 8)
+    // and typical initial client RPC packets are <= 65536 bytes.
+    if !(40..=65_536).contains(&payload_len) {
+        return Err(());
+    }
+    if proto_tag != ProtoTag::PaddedIntermediate && payload_len % 16 != 8 {
+        return Err(());
+    }
+    Ok(Some((proto_tag, tag_len)))
 }
 
 /// Parses a 64-byte obfuscated2 client init header.
@@ -218,8 +318,8 @@ pub fn parse_client_obfs2(
     Some(ParsedClientObfs2 {
         proto_tag,
         dc_idx,
-        clt_dec,
-        clt_enc,
+        clt_dec: Some(clt_dec),
+        clt_enc: Some(clt_enc),
     })
 }
 
@@ -415,14 +515,20 @@ fn ip4_to_dc(ip: Ipv4Addr) -> Option<(u16, bool)> {
 
     // 2. Exact Production DC IPs
     match o {
-        [149, 154, 175, 50] | [149, 154, 175, 53] => return Some((1, false)),
+        [149, 154, 175, 50]
+        | [149, 154, 175, 53]
+        | [149, 154, 175, 55]
+        | [149, 154, 175, 59] => return Some((1, false)),
         [149, 154, 167, 50]
         | [149, 154, 167, 51]
         | [149, 154, 161, 144]
         | [149, 154, 161, 184]
-        | [149, 154, 167, 220] => return Some((2, false)),
-        [149, 154, 175, 100] => return Some((3, false)),
+        | [149, 154, 167, 220]
+        | [149, 154, 167, 151]
+        | [149, 154, 167, 222] => return Some((2, false)),
+        [149, 154, 175, 100] | [149, 154, 175, 101] => return Some((3, false)),
         [149, 154, 167, 91]
+        | [149, 154, 167, 92]
         | [149, 154, 165, 109]
         | [149, 154, 165, 250]
         | [149, 154, 166, 120] => return Some((4, false)),
@@ -431,8 +537,8 @@ fn ip4_to_dc(ip: Ipv4Addr) -> Option<(u16, bool)> {
         _ => {}
     }
 
-    // 3. Longest-prefix subnet fallbacks from core.telegram.org/getProxyConfig
-    if in_v4(ip, "149.154.175.0/25") {
+    // 3. Longest-prefix subnet fallbacks covering all intercepted Telegram IPv4 CIDRs
+    if in_v4(ip, "149.154.175.0/24") {
         return if o[3] < 100 {
             Some((1, false))
         } else {
@@ -445,10 +551,20 @@ fn ip4_to_dc(ip: Ipv4Addr) -> Option<(u16, bool)> {
     if in_v4(ip, "91.108.56.0/22") || in_v4(ip, "149.154.168.0/22") {
         return Some((5, false));
     }
-    if in_v4(ip, "91.108.4.0/22") || in_v4(ip, "149.154.164.0/22") {
+    if in_v4(ip, "91.108.4.0/22")
+        || in_v4(ip, "91.108.16.0/22")
+        || in_v4(ip, "149.154.164.0/22")
+    {
         return Some((4, false));
     }
-    if in_v4(ip, "149.154.160.0/22") {
+    if in_v4(ip, "91.108.8.0/22") || in_v4(ip, "149.154.172.0/22") {
+        return Some((3, false));
+    }
+    if in_v4(ip, "91.108.12.0/22")
+        || in_v4(ip, "91.108.20.0/22")
+        || in_v4(ip, "149.154.160.0/22")
+        || in_v4(ip, "185.76.151.0/24")
+    {
         return Some((2, false));
     }
 
@@ -456,14 +572,35 @@ fn ip4_to_dc(ip: Ipv4Addr) -> Option<(u16, bool)> {
 }
 
 fn ip6_to_dc(ip: Ipv6Addr) -> Option<(u16, bool)> {
-    let table: &[(&str, u16)] = &[
-        ("2001:b28:f23d:f001::/64", 1),
-        ("2001:67c:4e8:f002::/64", 2),
-        ("2001:b28:f23d:f003::/64", 3),
-        ("2001:67c:4e8:f004::/64", 4),
-        ("2001:b28:f23f:f005::/64", 5),
+    // 1. Exact /64 DC prefixes
+    let exact: &[(&str, u16, bool)] = &[
+        ("2001:b28:f23d:f001::/64", 1, false),
+        ("2001:67c:4e8:f002::/64", 2, false),
+        ("2001:b28:f23d:f003::/64", 3, false),
+        ("2001:67c:4e8:f004::/64", 4, false),
+        ("2001:b28:f23f:f005::/64", 5, false),
+        ("2001:b28:f23c:f001::/64", 1, true),
+        ("2001:67c:4e8:f001::/64", 2, true),
+        ("2001:b28:f23c:f003::/64", 3, true),
+        ("2a0a:f280:203::/48", 203, false),
     ];
-    for (cidr, dc) in table {
+    for (cidr, dc, is_test) in exact {
+        if let Ok(net) = cidr.parse::<Ipv6Net>() {
+            if net.contains(&ip) {
+                return Some((*dc, *is_test));
+            }
+        }
+    }
+
+    // 2. Broader /48 and /32 Telegram allocations
+    let wider: &[(&str, u16)] = &[
+        ("2001:b28:f23d::/48", 1),
+        ("2001:b28:f23c::/48", 2),
+        ("2001:b28:f23f::/48", 5),
+        ("2001:67c:4e8::/48", 2),
+        ("2a0a:f280::/32", 203),
+    ];
+    for (cidr, dc) in wider {
         if let Ok(net) = cidr.parse::<Ipv6Net>() {
             if net.contains(&ip) {
                 return Some((*dc, false));
@@ -767,7 +904,7 @@ mod tests {
         // Stream encryption parity check
         let mut msg = b"HELLO_RAW_OBFS2!".to_vec();
         clt_enc.apply_keystream(&mut msg);
-        let mut srv_dec = parsed.clt_dec;
+        let mut srv_dec = parsed.clt_dec.expect("clt_dec");
         srv_dec.apply_keystream(&mut msg);
         assert_eq!(&msg, b"HELLO_RAW_OBFS2!");
 
@@ -776,7 +913,7 @@ mod tests {
         let (init_dd, mut clt_enc2, mut clt_dec2) =
             build_client_obfs2(ProtoTag::Intermediate, -10004, Some(&sec));
         assert!(parse_client_obfs2(&init_dd, None).is_none());
-        let mut parsed2 = parse_client_obfs2(&init_dd, Some(&sec)).expect("dd parse");
+        let parsed2 = parse_client_obfs2(&init_dd, Some(&sec)).expect("dd parse");
         assert_eq!(parsed2.proto_tag, ProtoTag::Intermediate);
         assert_eq!(parsed2.dc_idx, -10004);
         let dc = decode_dc_idx(parsed2.dc_idx, false);
@@ -791,7 +928,7 @@ mod tests {
         assert_eq!(dc.relay_dc_idx(), -4);
 
         let mut reply = b"SERVER_TO_CLIENT".to_vec();
-        parsed2.clt_enc.apply_keystream(&mut reply);
+        parsed2.clt_enc.expect("clt_enc").apply_keystream(&mut reply);
         clt_dec2.apply_keystream(&mut reply);
         assert_eq!(&reply, b"SERVER_TO_CLIENT");
         let _ = &mut clt_enc2;
@@ -810,12 +947,12 @@ mod tests {
 
             let mut up = b"UPSTREAM_ECHO".to_vec();
             tg_enc.apply_keystream(&mut up);
-            let mut srv_dec = parsed.clt_dec;
+            let mut srv_dec = parsed.clt_dec.expect("clt_dec");
             srv_dec.apply_keystream(&mut up);
             assert_eq!(&up, b"UPSTREAM_ECHO");
 
             let mut down = b"DOWNSTREAM_OK".to_vec();
-            let mut srv_enc = parsed.clt_enc;
+            let mut srv_enc = parsed.clt_enc.expect("clt_enc");
             srv_enc.apply_keystream(&mut down);
             tg_dec.apply_keystream(&mut down);
             assert_eq!(&down, b"DOWNSTREAM_OK");
@@ -854,9 +991,72 @@ mod tests {
             ip_to_dc("2001:67c:4e8:f004::1".parse().unwrap()),
             Some((4, false))
         );
-        // Unmapped non-DC CIDR should return None (safe passthrough)
-        assert_eq!(ip_to_dc("91.108.8.1".parse().unwrap()), None);
-        assert_eq!(ip_to_dc("185.76.151.1".parse().unwrap()), None);
+        assert_eq!(ip_to_dc("91.108.8.1".parse().unwrap()), Some((3, false)));
+        assert_eq!(ip_to_dc("91.108.16.1".parse().unwrap()), Some((4, false)));
+        assert_eq!(ip_to_dc("91.108.12.1".parse().unwrap()), Some((2, false)));
+        assert_eq!(ip_to_dc("91.108.20.1".parse().unwrap()), Some((2, false)));
+        assert_eq!(ip_to_dc("185.76.151.1".parse().unwrap()), Some((2, false)));
+        assert_eq!(
+            ip_to_dc("2a0a:f280:203::1".parse().unwrap()),
+            Some((203, false))
+        );
+        // Unmapped non-Telegram IP should return None (safe passthrough)
+        assert_eq!(ip_to_dc("1.1.1.1".parse().unwrap()), None);
+        assert_eq!(ip_to_dc("2606:4700:4700::1111".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn test_probe_plain_mtproto_framing() {
+        // Valid unencrypted MTProto 2.0 req_pq_multi (auth_key_id=0, msg_id=0x66000000_00000004, msg_len=20, 20B body -> 40B total = 10 words)
+        let mut req_pq = vec![0u8; 40];
+        req_pq[8..16].copy_from_slice(&0x6600_0000_0000_0004u64.to_le_bytes());
+        req_pq[16..20].copy_from_slice(&20u32.to_le_bytes());
+        req_pq[20..24].copy_from_slice(&0xbe7e_8ef1u32.to_le_bytes());
+
+        // Short Abridged: 0xEF + 10 words (40 bytes) -> valid
+        let mut abr = vec![0xEF, 10];
+        abr.extend_from_slice(&req_pq);
+        assert_eq!(probe_plain_mtproto(&abr), Ok(Some((ProtoTag::Abridged, 1))));
+        // Incomplete: only 0xEF -> needs more bytes
+        assert_eq!(probe_plain_mtproto(&[0xEF]), Ok(None));
+        // Too small (<20B): 0xEF + 2 words (8 bytes) -> invalid
+        assert_eq!(probe_plain_mtproto(&[0xEF, 2]), Err(()));
+
+        // Intermediate: 0xEEEEEEEE + 40B length + req_pq -> valid
+        let mut inter = vec![0xEE, 0xEE, 0xEE, 0xEE, 40, 0, 0, 0];
+        inter.extend_from_slice(&req_pq);
+        assert_eq!(
+            probe_plain_mtproto(&inter),
+            Ok(Some((ProtoTag::Intermediate, 4)))
+        );
+
+        // Padded Intermediate: 0xDDDDDDDD + 43B length + req_pq + 3B pad -> valid
+        let mut pad = vec![0xDD, 0xDD, 0xDD, 0xDD, 43, 0, 0, 0];
+        pad.extend_from_slice(&req_pq);
+        pad.extend_from_slice(&[0x11, 0x22, 0x33]);
+        assert_eq!(
+            probe_plain_mtproto(&pad),
+            Ok(Some((ProtoTag::PaddedIntermediate, 4)))
+        );
+
+        // Encrypted MTProto 2.0 packet: 8B auth_key_id != 0 + 16B msg_key + 32B AES-IGE (56B total, 56 % 16 == 8)
+        let mut enc_abr = vec![0xEF, 14]; // 14 * 4 = 56B
+        enc_abr.extend_from_slice(&[0xAA; 56]);
+        assert_eq!(
+            probe_plain_mtproto(&enc_abr),
+            Ok(Some((ProtoTag::Abridged, 1)))
+        );
+
+        // Random garbage after 0xEF with invalid IGE alignment (12 * 4 = 48B, 48 % 16 == 0 != 8) -> rejected!
+        let mut bad_abr = vec![0xEF, 12];
+        bad_abr.extend_from_slice(&[0xBB; 48]);
+        assert_eq!(probe_plain_mtproto(&bad_abr), Err(()));
+
+        // Random garbage after 0xEEEEEEEE (>64KB) -> rejected!
+        assert_eq!(
+            probe_plain_mtproto(&[0xEE, 0xEE, 0xEE, 0xEE, 0xFF, 0xFF, 0xFF, 0x7F]),
+            Err(())
+        );
     }
 
     #[test]

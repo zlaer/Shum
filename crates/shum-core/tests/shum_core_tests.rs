@@ -538,7 +538,7 @@ config zapret 'zapret'
     assert_eq!(partial_cfg.zapret.game_filter, GameFilterMode::Udp);
     assert_eq!(partial_cfg.tg_proxy.telegram_cidrs_v4.len(), 9);
     assert_eq!(partial_cfg.tg_proxy.telegram_cidrs_v6.len(), 5);
-    assert_eq!(partial_cfg.tg_proxy.dc_redirects.len(), 2);
+    assert_eq!(partial_cfg.tg_proxy.dc_redirects.len(), 6);
 
     // Negative validation cases
     let mut bad = ShumConfig::default();

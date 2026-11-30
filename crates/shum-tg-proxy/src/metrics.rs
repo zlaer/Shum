@@ -160,7 +160,7 @@ impl TgProxyMetrics {
     pub fn dec_active(&self) {
         let _ = self
             .active_connections
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
             });
     }
