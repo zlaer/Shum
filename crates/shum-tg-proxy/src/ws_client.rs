@@ -374,6 +374,11 @@ impl RawWebSocket {
         Ok(Self { reader, writer })
     }
 
+    /// True when the connection still looks usable (used for pooled sockets).
+    pub async fn probe_alive(&mut self, timeout: Duration) -> bool {
+        self.reader.probe_alive(timeout).await
+    }
+
     pub fn split(self) -> (WsReader, Arc<Mutex<WsWriter>>) {
         (self.reader, self.writer)
     }
@@ -400,6 +405,19 @@ impl WsWriter {
 
     pub async fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
         self.send_frame(OP_PONG, payload).await
+    }
+
+    /// Keepalive ping. Idle WebSocket upgrades through CF/ISP paths are often
+    /// reaped after ~60 s; a periodic ping keeps the session usable.
+    pub async fn send_ping(&mut self, payload: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(TgProxyError::WsProtocol("websocket already closed".into()));
+        }
+        self.send_frame(OP_PING, payload).await
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     pub async fn close(&mut self, code: u16) {
@@ -514,6 +532,33 @@ impl WsReader {
                     )));
                 }
             }
+        }
+    }
+
+    /// Cheap liveness probe for a socket that has been sitting in the idle
+    /// pool. Reads whatever the peer already sent into `self.buf` (so nothing is
+    /// lost for the real frame parser) and reports `false` on EOF/reset.
+    ///
+    /// Cancel-safe: bytes are kept in `self.buf`, never discarded.
+    pub async fn probe_alive(&mut self, timeout: Duration) -> bool {
+        if self.closed {
+            return false;
+        }
+        if !self.buf.is_empty() {
+            return true;
+        }
+        match tokio::time::timeout(timeout, self.inner.read_buf(&mut self.buf)).await {
+            Ok(Ok(n)) if n > 0 => true,
+            Ok(Ok(_)) => {
+                self.closed = true;
+                false
+            }
+            Ok(Err(_)) => {
+                self.closed = true;
+                false
+            }
+            // Nothing pending: the peer has not torn the connection down.
+            Err(_) => true,
         }
     }
 

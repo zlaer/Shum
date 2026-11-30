@@ -57,6 +57,12 @@ pub struct TgProxyStats {
     pub tcp_fallback: u64,
     pub masked: u64,
     pub errors: u64,
+    /// Pooled sockets discarded because they were already dead.
+    pub pool_stale: u64,
+    /// Sessions that never reached any transport (all four tiers refused).
+    pub setup_errors: u64,
+    /// Bridged sessions torn down by an IO/protocol error mid-flight.
+    pub session_errors: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub pool_hits: u64,
@@ -87,6 +93,9 @@ pub struct TgProxyMetrics {
     tcp_fallback: AtomicU64,
     masked: AtomicU64,
     errors: AtomicU64,
+    pool_stale: AtomicU64,
+    setup_errors: AtomicU64,
+    session_errors: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     pool_hits: AtomicU64,
@@ -120,6 +129,9 @@ impl TgProxyMetrics {
             tcp_fallback: AtomicU64::new(0),
             masked: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            pool_stale: AtomicU64::new(0),
+            setup_errors: AtomicU64::new(0),
+            session_errors: AtomicU64::new(0),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             pool_hits: AtomicU64::new(0),
@@ -184,6 +196,22 @@ impl TgProxyMetrics {
 
     pub fn inc_masked(&self) {
         self.masked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_pool_stale(&self) {
+        self.inc_pool_stale_by(1);
+    }
+
+    pub fn inc_pool_stale_by(&self, n: u64) {
+        self.pool_stale.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn inc_setup_errors(&self) {
+        self.setup_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_session_errors(&self) {
+        self.session_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_errors(&self) {
@@ -274,6 +302,9 @@ impl TgProxyMetrics {
             tcp_fallback: self.tcp_fallback.load(Ordering::Relaxed),
             masked: self.masked.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
+            pool_stale: self.pool_stale.load(Ordering::Relaxed),
+            setup_errors: self.setup_errors.load(Ordering::Relaxed),
+            session_errors: self.session_errors.load(Ordering::Relaxed),
             bytes_in: self.bytes_in.load(Ordering::Relaxed),
             bytes_out: self.bytes_out.load(Ordering::Relaxed),
             pool_hits: self.pool_hits.load(Ordering::Relaxed),

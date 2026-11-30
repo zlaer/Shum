@@ -832,6 +832,7 @@ class _InspectingWssServer:
         self.extra_domains = extra_domains
         self._sni_map: dict[int, Optional[str]] = {}
         self.connections: list[_InspectingWsRecord] = []
+        self._live_writers: list[asyncio.StreamWriter] = []
         self._cert: Optional[mocks.EphemeralCert] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -906,6 +907,7 @@ class _InspectingWssServer:
         rec.status_returned = 101
         writer.write(("\r\n".join(resp) + "\r\n\r\n").encode("ascii"))
         await writer.drain()
+        self._live_writers.append(writer)
 
         if self.send_ping:
             writer.write(mocks._build_ws_frame(OP_PING, b"ping-inspect"))
@@ -991,6 +993,24 @@ class _InspectingWssServer:
                         is_fin = idx == len(parts) - 1
                         await self._send_ws_bytes(writer, mocks._build_ws_frame(op, part, fin=is_fin))
 
+    def drop_connections(self, *, hard: bool = True) -> int:
+        """Reset/close every upgraded socket, as a reaped tunnel would."""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return 0
+        dropped = 0
+        for writer in list(self._live_writers):
+            try:
+                sock = writer.get_extra_info("socket")
+                if hard and sock is not None:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                loop.call_soon_threadsafe(writer.close)
+                dropped += 1
+            except Exception:
+                continue
+        self._live_writers.clear()
+        return dropped
+
     def start(self) -> "_InspectingWssServer":
         def _runner() -> None:
             loop = asyncio.new_event_loop()
@@ -1039,6 +1059,10 @@ class _InspectingWssServer:
         except Exception:
             pass
         finally:
+            try:
+                self._live_writers.remove(writer)
+            except ValueError:
+                pass
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -1457,6 +1481,95 @@ def test_t2_f06_07_transparent_non_dc_idx_falls_back_to_destination_ip(ctx: Test
             f"dc_idx={bogus_idx} should resolve to DC{expected_dc} from {dc_ip}, got {conn.obfs_result}",
         )
         proxy.stop()
+
+
+def test_t2_f06_08_stale_pooled_ws_is_redialled_transparently(ctx: TestContext) -> None:
+    """A pooled WS that died while idle must not cost the client its session.
+
+    Mobile ISP/CF edges reset idle upgrades constantly. If the proxy trusts a
+    stale pooled socket, the first frame write fails, the session dies and
+    Telegram blinks "connecting" for a second. The bridge has to redial a fresh
+    WS and keep the session on the fastest tier instead.
+    """
+    wss = _start_inspecting_wss(ctx, mtproto_mode=True)
+    proxy = _start_proxy(
+        ctx,
+        transparent_enabled=True,
+        secret_hex="",
+        pool_size=2,
+        max_age_secs=60,
+        wss_endpoint=f"https://127.0.0.1:{wss.port}",
+        ca_certs=[wss.cert_path] if wss.cert_path else [],
+        orig_dst_override="149.154.167.51:443",
+        require_orig_dst_override=True,
+    )
+
+    def roundtrip(tag: str) -> tuple[bytes, bytes]:
+        payload = tag.encode("ascii").ljust(20, b"X")[:20]
+        echo = _obfs2_roundtrip_tcp(
+            *proxy.transparent_v4,
+            proto_tag=mtproto.PROTO_TAG_INTERMEDIATE,
+            dc_idx=2,
+            payload=payload,
+        )
+        return payload, echo
+
+    warm_payload, warm_echo = roundtrip("WARMUP_POOL")
+    assert_eq(warm_echo, warm_payload, "warm-up session was not bridged")
+
+    # Let schedule_ws_refill fill the idle pool, then reset every socket.
+    deadline = time.monotonic() + 3.0
+    while len(wss.connections) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert_true(wss.drop_connections() >= 1, "no idle pooled WS to drop")
+    time.sleep(0.3)  # give the kernel time to deliver the reset
+
+    reset_payload, reset_echo = roundtrip("AFTER_RESET")
+    assert_eq(reset_echo, reset_payload, "session after a pooled reset was not bridged")
+
+    served = [r for r in wss.connections if r.obfs_result is not None]
+    assert_true(len(served) >= 2, f"expected a redialled session, saw {len(served)} served WS")
+
+
+def test_t2_f06_09_ws_keepalive_ping_keeps_idle_session(ctx: TestContext) -> None:
+    """Long-lived Telegram sessions must not be reaped for going idle."""
+    wss = _start_inspecting_wss(ctx, mtproto_mode=True)
+    proxy = _start_proxy(
+        ctx,
+        transparent_enabled=True,
+        secret_hex="",
+        wss_endpoint=f"https://127.0.0.1:{wss.port}",
+        ca_certs=[wss.cert_path] if wss.cert_path else [],
+        orig_dst_override="149.154.167.51:443",
+        require_orig_dst_override=True,
+        extra_env={"SHUM_TG_WS_KEEPALIVE_SECS": "1"},
+    )
+    proto_tag = mtproto.PROTO_TAG_INTERMEDIATE
+    init, ciphers = mtproto.build_obfs2_init(proto_tag, dc_idx=2, secret=b"")
+    payload = b"IDLEKEEPALIVE!!!"
+    framed = mtproto.encode_frame(proto_tag, payload)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(6.0)
+        sock.connect(proxy.transparent_v4)
+        sock.sendall(init + ciphers.encrypt(framed))
+        dec_buf = bytearray()
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise AssertionError("session closed while waiting for echo")
+            dec_buf.extend(ciphers.decrypt(chunk))
+            if mtproto.decode_frame(proto_tag, dec_buf, strip_mode="mod4") is not None:
+                break
+        # Keep the session idle and open, as Telegram does between updates.
+        time.sleep(2.5)
+
+    rec = _active_ws_record(wss)
+    assert_true(
+        rec.pings_received >= 1,
+        f"no WS keepalive ping on an idle session (pings={rec.pings_received})",
+    )
+    assert_true(rec.status_returned == 101, "keepalive session did not stay upgraded")
 
 
 def test_t1_f06_04_transparent_tls_passthrough_preserves_sni(ctx: TestContext) -> None:
@@ -3297,6 +3410,8 @@ def get_tests() -> list[TestCase]:
         TestCase("T1-F06-02", 1, "F6", "offline", "Transparent raw obfuscated2 preserves media (dc_idx=-4) and test DC (10002)", test_t1_f06_02_transparent_media_and_test_dc_routing),
         TestCase("T1-F06-03", 1, "F6", "offline", "Transparent dc_idx=0 resolves DC via SO_ORIGINAL_DST IP-to-DC fallback", test_t1_f06_03_transparent_dc_idx_zero_orig_dst_ip_fallback),
         TestCase("T2-F06-07", 2, "F6", "offline", "Boundary: non-DC obfs2 dc_idx falls back to the destination IP", test_t2_f06_07_transparent_non_dc_idx_falls_back_to_destination_ip),
+        TestCase("T2-F06-08", 2, "F6", "offline", "Corner: stale pooled WS is redialled instead of dropping the session", test_t2_f06_08_stale_pooled_ws_is_redialled_transparently),
+        TestCase("T2-F06-09", 2, "F6", "offline", "Boundary: idle upstream WS receives keepalive pings", test_t2_f06_09_ws_keepalive_ping_keeps_idle_session),
         TestCase("T1-F06-04", 1, "F6", "offline", "Transparent TLS ClientHello passthrough preserves SNI to origin", test_t1_f06_04_transparent_tls_passthrough_preserves_sni),
         TestCase("T1-F06-05", 1, "F6", "offline", "Transparent HTTP and unknown non-MTProto passthrough to origin", test_t1_f06_05_transparent_http_and_unknown_passthrough),
         TestCase("T1-F06-06", 1, "F6", "offline", "Dual-stack IPv6 transparent listener and SO_MARK 0x08000000 contract", test_t1_f06_06_ipv6_transparent_and_so_mark_contract),

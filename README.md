@@ -13,7 +13,9 @@ It packages three pieces into two OpenWrt packages:
 The proxy accepts raw obfuscated2 and plain MTProto from LAN and mobile clients, including
 media DCs, and routes upstream through a four-tier workerless transport chain: direct WebSocket
 pool with domain fronting (`sprinthost.ru`), Cloudflare HTTP/2 `/api` media multiplexing,
-Cloudflare WebSocket balancer (`*.co.uk` relays), and direct TCP fallback. Explicit MTProto
+Cloudflare WebSocket balancer (`*.co.uk` relays), and direct TCP fallback. Pooled upstream
+sockets are liveness-checked before reuse and kept warm with WebSocket pings, so an idle session
+survives edges that reap quiet upgrades instead of costing the client a visible reconnect. Explicit MTProto
 (`dd` and Fake-TLS `ee`) is supported too.
 
 ## Features
@@ -88,16 +90,16 @@ packages and verify `SHA256SUMS` before installing.
 Copy the packages to the router and install them:
 
 ```sh
-scp dist/aarch64/shum-0.3.1-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
-scp dist/aarch64/luci-app-shum-0.3.1-all.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/shum-0.3.2-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/luci-app-shum-0.3.2-all.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
-apk add --allow-untrusted /tmp/shum-0.3.1-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.3.1-all.apk
+apk add --allow-untrusted /tmp/shum-0.3.2-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.3.2-all.apk
 ```
 
 For `opkg`-based images use the `.ipk` files instead:
 
 ```sh
-opkg install shum-0.3.1-aarch64_cortex-a53.ipk luci-app-shum-0.3.1-aarch64_cortex-a53.ipk
+opkg install shum-0.3.2-aarch64_cortex-a53.ipk luci-app-shum-0.3.2-aarch64_cortex-a53.ipk
 ```
 
 ## Updating on the router
@@ -182,7 +184,7 @@ cargo test --offline --workspace
 python tests/e2e/run_e2e.py --mode offline
 ```
 
-The offline suite covers 201 tests and passes in full on a Windows host (IPv6 loopback is also
+The offline suite covers 207 tests and passes in full on a Windows host (IPv6 loopback is also
 exercised once the host VPN/tunnel is disabled), and the IPv6 path is additionally verified on
 OpenWrt. Live router tests:
 
