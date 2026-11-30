@@ -690,11 +690,16 @@ impl TransportManager {
     /// (direct or fronted SNI) is being reset upstream — something a dial-time
     /// failure never reveals, so without this feedback the proxy keeps handing
     /// sessions to a path that the DPI kills 200 ms later.
+    ///
+    /// `upstream_end` is true when the *upstream* half ended the session. A DPI
+    /// kill arrives as a plain EOF with no TLS close_notify, which is reported
+    /// as a clean `UpstreamClosed` rather than an error, so both count as
+    /// evidence; only client-initiated hangs-up are ignored.
     pub async fn note_ws_session_end(
         self: &Arc<Self>,
         fronted: bool,
         alive: Duration,
-        clean: bool,
+        upstream_end: bool,
         metrics: &TgProxyMetrics,
     ) {
         if alive >= WS_HEALTHY_SESSION {
@@ -705,7 +710,7 @@ impl TransportManager {
             *guard = None;
             return;
         }
-        if clean || alive >= WS_EARLY_DEATH {
+        if !upstream_end || alive >= WS_EARLY_DEATH {
             return;
         }
 
