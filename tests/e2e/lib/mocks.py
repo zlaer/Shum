@@ -264,6 +264,7 @@ class DcConnectionRecord:
     valid: bool
     packets_in: list[bytes] = field(default_factory=list)
     bytes_in: int = 0
+    init_hex: str = ""
 
 
 class MockTelegramDcServer(_AsyncMockServer):
@@ -294,6 +295,7 @@ class MockTelegramDcServer(_AsyncMockServer):
                     is_media=False,
                     is_test_dc=False,
                     valid=False,
+                    init_hex=init.hex(),
                 )
             )
             return
@@ -306,6 +308,7 @@ class MockTelegramDcServer(_AsyncMockServer):
             is_media=parsed.is_media,
             is_test_dc=parsed.is_test_dc,
             valid=True,
+            init_hex=init.hex(),
         )
         self.connections.append(rec)
 
