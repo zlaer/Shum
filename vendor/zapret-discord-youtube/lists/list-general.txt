@@ -57,3 +57,9 @@ betterttv.net
 localizeapi.com
 klipy.com
 live-video.net
+telegram.org
+web.telegram.org
+t.me
+telesco.pe
+telegram-cdn.org
+cdn-telegram.org

@@ -17,7 +17,9 @@ use crate::fake_tls::{
     verify_client_hello,
 };
 use crate::metrics::{LogLevel, TgProxyMetrics};
-use crate::mtproto::{ParsedSecret, decode_dc_idx, ip_to_dc, parse_client_obfs2};
+use crate::mtproto::{
+    DecodedDc, ParsedSecret, decode_dc_idx, ip_to_dc, parse_client_obfs2, probe_plain_mtproto,
+};
 use crate::platform::{OriginalDstResolver, OutboundConnector, TgProxyRuntimeOverrides};
 use crate::transport::TransportManager;
 
@@ -145,12 +147,22 @@ pub async fn handle_transparent_conn(
         }
     };
 
+    let mapped_dst_dc = ip_to_dc(orig_dst.ip());
+    let telegram_dst = mapped_dst_dc.is_some();
+
     let mut peek_buf = Vec::with_capacity(64);
     let mut tmp = [0u8; 64];
     let deadline = tokio::time::Instant::now() + PEEK_TIMEOUT;
     let mut saw_eof = false;
+    let mut plain_mtproto = None;
 
     loop {
+        if telegram_dst {
+            if let Ok(Some(found)) = probe_plain_mtproto(&peek_buf) {
+                plain_mtproto = Some(found);
+                break;
+            }
+        }
         if peek_buf.len() >= 64
             || looks_like_tls_client_hello(&peek_buf)
             || looks_like_http(&peek_buf)
@@ -187,12 +199,38 @@ pub async fn handle_transparent_conn(
         return;
     }
 
+    // Plain (unobfuscated) MTProto transport (`0xef`, `0xeeeeeeee`, `0xdddddddd`)
+    // sent by mobile clients directly to a known Telegram DC IP.
+    if !saw_eof {
+        if let (Some((proto_tag, hdr_len)), Some((mapped_dc, mapped_test))) =
+            (plain_mtproto, mapped_dst_dc)
+        {
+            metrics.inc_intercepted();
+            let dc = DecodedDc {
+                dc_id: mapped_dc,
+                is_media: false,
+                is_test_dc: overrides.force_test_dc || mapped_test,
+            };
+            let extra = peek_buf[hdr_len..].to_vec();
+            let ctx = ClientBridgeContext {
+                stream,
+                initial_plain: extra,
+                proto_tag,
+                dc,
+                orig_dst: Some(orig_dst),
+                clt_dec: None,
+                clt_enc: None,
+            };
+            let _ = dispatch_and_bridge(tm, metrics, ctx).await;
+            return;
+        }
+    }
+
     // A client that half-closes before sending a full 64-byte obfuscated2 header
     // cannot be a valid MTProto session for a Telegram DC. Passing the partial
     // prefix through would connect to the real DC and hold the client open
     // until the upstream closes, so reject it immediately. Non-Telegram
     // destinations keep the generic passthrough behavior.
-    let telegram_dst = ip_to_dc(orig_dst.ip()).is_some();
     if saw_eof && peek_buf.len() < 64 && telegram_dst {
         metrics.log(
             LogLevel::Debug,
@@ -215,7 +253,7 @@ pub async fn handle_transparent_conn(
         if let Some(mut parsed) = parse_client_obfs2(&hs, None) {
             let mut dc = decode_dc_idx(parsed.dc_idx, overrides.force_test_dc);
             if dc.dc_id == 0 {
-                if let Some((mapped_dc, mapped_test)) = ip_to_dc(orig_dst.ip()) {
+                if let Some((mapped_dc, mapped_test)) = mapped_dst_dc {
                     dc.dc_id = mapped_dc;
                     dc.is_test_dc = dc.is_test_dc || mapped_test;
                 } else {
@@ -242,13 +280,16 @@ pub async fn handle_transparent_conn(
             metrics.inc_intercepted();
             let mut extra = peek_buf[64..].to_vec();
             if !extra.is_empty() {
-                parsed.clt_dec.apply_keystream(&mut extra);
+                if let Some(ref mut dec) = parsed.clt_dec {
+                    dec.apply_keystream(&mut extra);
+                }
             }
             let ctx = ClientBridgeContext {
                 stream,
                 initial_plain: extra,
                 proto_tag: parsed.proto_tag,
                 dc,
+                orig_dst: telegram_dst.then_some(orig_dst),
                 clt_dec: parsed.clt_dec,
                 clt_enc: parsed.clt_enc,
             };
@@ -453,6 +494,7 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
                         initial_plain: Vec::new(),
                         proto_tag: parsed.proto_tag,
                         dc,
+                        orig_dst: None,
                         clt_dec: parsed.clt_dec,
                         clt_enc: parsed.clt_enc,
                     };
@@ -533,13 +575,16 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
         state.metrics.inc_intercepted();
         let mut extra = buf[64..].to_vec();
         if !extra.is_empty() {
-            parsed.clt_dec.apply_keystream(&mut extra);
+            if let Some(ref mut dec) = parsed.clt_dec {
+                dec.apply_keystream(&mut extra);
+            }
         }
         let ctx = ClientBridgeContext {
             stream,
             initial_plain: extra,
             proto_tag: parsed.proto_tag,
             dc,
+            orig_dst: None,
             clt_dec: parsed.clt_dec,
             clt_enc: parsed.clt_enc,
         };
