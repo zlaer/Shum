@@ -306,6 +306,7 @@ impl OriginalDstResolver for DynamicOrigDstResolver {
 
 #[derive(Clone, Debug)]
 struct WsConnRecord {
+    #[allow(dead_code)]
     path: String,
     host_header: String,
     sni: Option<String>,
@@ -1268,12 +1269,10 @@ async fn test_f08_msg_splitter_trickle_fragmentation_ping_and_invalid_rejection(
 }
 
 #[tokio::test]
-async fn test_f09_real_tls_fronting_cf_worker_429_h2_media_cf_ws_and_tcp_fallback() {
+async fn test_f09_real_tls_fronting_h2_media_cf_ws_and_tcp_fallback() {
     let cert = generate_test_cert(&[
         "kws2.web.telegram.org",
         "sprinthost.ru",
-        "w1.example.com",
-        "w2.example.com",
         "kws2.cf-ws.example.com",
         "kws2.pclead.co.uk",
     ]);
@@ -1339,81 +1338,7 @@ async fn test_f09_real_tls_fronting_cf_worker_429_h2_media_cf_ws_and_tcp_fallbac
     h_a.join().await;
     wss_cancel.cancel();
 
-    // --- 9b: CF Worker 429 cooldown + rotation ---
-    let (w1_addr, w1_recs, w1_cancel) = spawn_mock_ws_server(MockWssOptions {
-        tls_acceptor: Some(ws_acc.clone()),
-        force_status: Some(429),
-        retry_after: Some("3600".to_string()),
-        redirect_location: None,
-        send_ping: false,
-        fragment_reply: false,
-    })
-    .await;
-    let (w2_addr, w2_recs, w2_cancel) = spawn_mock_ws_server(MockWssOptions {
-        tls_acceptor: Some(ws_acc.clone()),
-        force_status: None,
-        retry_after: None,
-        redirect_location: None,
-        send_ping: false,
-        fragment_reply: false,
-    })
-    .await;
-
-    let dead_port = {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let metrics_b = Arc::new(TgProxyMetrics::new(64));
-    let cancel_b = CancellationToken::new();
-    let cfg_b = TgProxyConfig {
-        transparent_enabled: true,
-        transparent_listen_v4: "127.0.0.1:0".to_string(),
-        transparent_listen_v6: String::new(),
-        cf_worker_domains: vec!["w1.example.com".into(), "w2.example.com".into()],
-        fallback_cfproxy: false,
-        tcp_fallback: false,
-        ..TgProxyConfig::default()
-    };
-    let ov_b = TgProxyRuntimeOverrides {
-        orig_dst_resolver: Some(resolver.clone()),
-        outbound_connector: Some(connector.clone()),
-        custom_ca_pem: cert.ca_pem.clone(),
-        wss_endpoint: Some(format!("ws://127.0.0.1:{dead_port}")),
-        cf_worker_endpoints: vec![
-            format!("https://127.0.0.1:{}", w1_addr.port()),
-            format!("https://127.0.0.1:{}", w2_addr.port()),
-        ],
-        ..TgProxyRuntimeOverrides::default()
-    };
-    let h_b = start_with_overrides(cfg_b, metrics_b.clone(), cancel_b.clone(), ov_b)
-        .await
-        .unwrap();
-    let addr_b = h_b.local_addrs().transparent_v4.unwrap();
-    for i in 0..3 {
-        let msg = format!("CFW_429_TEST_{i:02}!");
-        let echo = obfs2_intermediate_roundtrip(addr_b, 2, None, msg.as_bytes()).await;
-        assert_eq!(echo, msg.as_bytes());
-    }
-    for _ in 0..20 {
-        if w2_recs.lock().unwrap().len() >= 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(w1_recs.lock().unwrap().len(), 1);
-    assert_eq!(w2_recs.lock().unwrap().len(), 3);
-    assert!(w2_recs
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|r| r.path.starts_with("/apiws?dst=") && r.path.contains("&dc=2")));
-    assert_eq!(metrics_b.snapshot().cf_worker, 3);
-    h_b.shutdown();
-    h_b.join().await;
-    w1_cancel.cancel();
-    w2_cancel.cancel();
-
-    // --- 9c: Real TLS ALPN H2 Media Pool + 404 MTProto error + 500 fallback ---
+    // --- 9b: Real TLS ALPN H2 Media Pool + 404 MTProto error + 500 fallback ---
     let (h2_ok_addr, h2_bodies, h2_ok_cancel) = spawn_mock_h2_server(h2_acc.clone(), None).await;
     let metrics_c = Arc::new(TgProxyMetrics::new(64));
     let cancel_c = CancellationToken::new();
@@ -1518,6 +1443,10 @@ async fn test_f09_real_tls_fronting_cf_worker_429_h2_media_cf_ws_and_tcp_fallbac
     h2_fb_tcp_cancel.cancel();
 
     // --- 9d: CF WS Balancer + Full Cascade to TCP Fallback ---
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
     let (cf_ws_addr, cf_ws_recs, cf_ws_cancel) = spawn_mock_ws_server(MockWssOptions {
         tls_acceptor: Some(ws_acc),
         force_status: None,
@@ -1684,7 +1613,7 @@ async fn test_f10_all_transports_exhausted_metrics_and_ring_buffer_redaction() {
     assert!(json.get("intercepted").is_some());
     assert!(json.get("passthrough").is_some());
     assert!(json.get("ws_connections").is_some());
-    assert!(json.get("cf_worker").is_some());
+    assert!(json.get("cf_worker").is_none());
     assert!(json.get("cf_h2").is_some());
     assert!(json.get("cf_ws").is_some());
     assert!(json.get("tcp_fallback").is_some());
@@ -1973,7 +1902,7 @@ async fn test_f09_h2_replay_history_recovers_after_empty_200_ok_and_single_domai
 }
 
 #[tokio::test]
-async fn test_mobile_plain_mtproto_and_cf_worker_coalesced_orig_dst() {
+async fn test_mobile_plain_mtproto_workerless_cascade_and_blackhole_ip_cooldown() {
     let (ws_addr, ws_records, ws_cancel) = spawn_mock_ws_server(MockWssOptions {
         tls_acceptor: None,
         force_status: None,
@@ -1984,22 +1913,79 @@ async fn test_mobile_plain_mtproto_and_cf_worker_coalesced_orig_dst() {
     })
     .await;
 
+    // Hanging TCP blackhole simulating TSPU dropping SYN/ClientHello to 149.154.167.220:443
+    let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_listener.local_addr().unwrap();
+    let blackhole_hits = Arc::new(AtomicUsize::new(0));
+    let bh_hits_bg = blackhole_hits.clone();
+    let bh_cancel = CancellationToken::new();
+    let bh_cancel_bg = bh_cancel.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            tokio::select! {
+                _ = bh_cancel_bg.cancelled() => break,
+                res = blackhole_listener.accept() => {
+                    if let Ok((sock, _)) = res {
+                        bh_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        held.push(sock);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    struct BlackholeWsRedirectConnector {
+        blackhole: SocketAddr,
+    }
+    impl shum_tg_proxy::OutboundConnector for BlackholeWsRedirectConnector {
+        fn connect<'a>(
+            &'a self,
+            addr: SocketAddr,
+            _bypass_mark: u32,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<TcpStream>> + Send + 'a>>
+        {
+            let target = if addr.ip().to_string() == "149.154.167.220" {
+                self.blackhole
+            } else {
+                addr
+            };
+            Box::pin(TcpStream::connect(target))
+        }
+        fn connect_host<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+            bypass_mark: u32,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<TcpStream>> + Send + 'a>>
+        {
+            let blackhole = self.blackhole;
+            Box::pin(async move {
+                if host == "149.154.167.220" {
+                    return TcpStream::connect(blackhole).await;
+                }
+                let addr: SocketAddr = format!("{host}:{port}").parse().unwrap();
+                let _ = bypass_mark;
+                TcpStream::connect(addr).await
+            })
+        }
+    }
+
     let resolver = Arc::new(DynamicOrigDstResolver::new(Some(
         "149.154.167.92:443".parse().unwrap(), // Specific DC4 IP
     )));
-    let connector = Arc::new(RecordingConnector::default());
     let metrics = Arc::new(TgProxyMetrics::new(128));
     let cancel = CancellationToken::new();
 
-    // Configure with empty dc_redirects so Tier 2 CfWorkerPool handles the connection
     let cfg = TgProxyConfig {
         transparent_enabled: true,
         transparent_listen_v4: "127.0.0.1:0".to_string(),
         transparent_listen_v6: String::new(),
         explicit_enabled: false,
-        dc_redirects: Vec::new(),
-        cf_worker_domains: vec!["worker.example.workers.dev".to_string()],
-        fallback_cfproxy: false,
+        cf_proxy_domain: "cf-ws.example.com".to_string(),
+        fallback_cfproxy: true,
         tcp_fallback: false,
         bypass_mark: 0x0800_0000,
         ..TgProxyConfig::default()
@@ -2007,8 +1993,11 @@ async fn test_mobile_plain_mtproto_and_cf_worker_coalesced_orig_dst() {
 
     let overrides = TgProxyRuntimeOverrides {
         orig_dst_resolver: Some(resolver.clone()),
-        outbound_connector: Some(connector.clone()),
-        cf_worker_endpoints: vec![format!("ws://{ws_addr}")],
+        outbound_connector: Some(Arc::new(BlackholeWsRedirectConnector {
+            blackhole: blackhole_addr,
+        })),
+        cf_ws_endpoint: Some(format!("ws://{ws_addr}")),
+        connect_timeout_override: Some(Duration::from_millis(250)),
         ..TgProxyRuntimeOverrides::default()
     };
 
@@ -2017,7 +2006,8 @@ async fn test_mobile_plain_mtproto_and_cf_worker_coalesced_orig_dst() {
         .unwrap();
     let listen_addr = handle.local_addrs().transparent_v4.unwrap();
 
-    // 1) Mobile plain Abridged MTProto (0xEF + 10 words = 40B req_pq_multi) -> instant bridge without 5s wait!
+    // 1) Mobile plain Abridged MTProto to DC4:
+    // WsPool tries 149.154.167.220 ONCE, marks IP blackholed on timeout, and falls through to CfWs!
     let start_ts = tokio::time::Instant::now();
     let mut payload_abr = vec![0u8; 40];
     payload_abr[8..16].copy_from_slice(&0x6600_0000_0000_0004u64.to_le_bytes());
@@ -2030,7 +2020,6 @@ async fn test_mobile_plain_mtproto_and_cf_worker_coalesced_orig_dst() {
     s1.write_all(&plain_abr).await.unwrap();
     s1.flush().await.unwrap();
 
-    // Server echoes framed packet back without 0xEF session byte
     let mut hdr1 = [0u8; 1];
     s1.read_exact(&mut hdr1).await.unwrap();
     assert_eq!(hdr1[0] & 0x7F, 10);
@@ -2039,13 +2028,20 @@ async fn test_mobile_plain_mtproto_and_cf_worker_coalesced_orig_dst() {
     assert_eq!(body1, payload_abr);
     assert!(
         start_ts.elapsed() < Duration::from_secs(2),
-        "plain MTProto must not stall on 5s PEEK_TIMEOUT"
+        "workerless mobile plain MTProto must recover fast without sequential blackhole hangs"
     );
     drop(s1);
+    assert_eq!(
+        blackhole_hits.load(Ordering::SeqCst),
+        1,
+        "blackholed WsPool IP must only be attempted once before IP cooldown"
+    );
 
-    // 2) Mobile plain Intermediate MTProto (0xEEEEEEEE + 4B len + 56B encrypted MTProto packet) to 91.108.8.10 (DC3)
+    // 2) Mobile plain Intermediate MTProto to DIFFERENT DC (DC3: 91.108.8.10):
+    // Shared IP cooldown skips 149.154.167.220 in 0ms without hitting blackhole a second time!
     resolver.set(Some("91.108.8.10:443".parse().unwrap()));
-    let mut payload_int = vec![0xAAu8; 56]; // 8B auth_key_id + 16B msg_key + 32B AES-IGE (56 % 16 == 8)
+    let start_dc3 = tokio::time::Instant::now();
+    let mut payload_int = vec![0xAAu8; 56];
     payload_int[0..8].copy_from_slice(b"AUTHKEY!");
     let mut plain_int = vec![0xEE, 0xEE, 0xEE, 0xEE];
     plain_int.extend_from_slice(&encode_intermediate(&payload_int, false));
@@ -2061,68 +2057,30 @@ async fn test_mobile_plain_mtproto_and_cf_worker_coalesced_orig_dst() {
     let mut body2 = vec![0u8; rlen];
     s2.read_exact(&mut body2).await.unwrap();
     assert_eq!(body2, payload_int);
+    assert!(
+        start_dc3.elapsed() < Duration::from_millis(200),
+        "subsequent DCs sharing blackholed redirect IP must skip WsPool immediately"
+    );
+    assert_eq!(blackhole_hits.load(Ordering::SeqCst), 1);
     drop(s2);
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Verify CF Worker query paths carried exact transparent orig_dst IPs and coalesced frames
+    tokio::time::sleep(Duration::from_millis(50)).await;
     {
         let recs = ws_records.lock().unwrap();
         assert_eq!(recs.len(), 2);
         assert!(
             recs.iter()
-                .any(|r| r.path == "/apiws?dst=149.154.167.92&dc=4" && r.dc_idx == Some(4))
+                .any(|r| r.host_header == "kws4.cf-ws.example.com" && r.dc_idx == Some(4))
         );
         assert!(
             recs.iter()
-                .any(|r| r.path == "/apiws?dst=91.108.8.10&dc=3" && r.dc_idx == Some(3))
+                .any(|r| r.host_header == "kws3.cf-ws.example.com" && r.dc_idx == Some(3))
         );
     }
+    assert_eq!(metrics.snapshot().cf_ws, 2);
 
-    // 3) CF Worker host=ip:port syntax (custom endpoint without cf_worker_endpoints override)
     handle.shutdown();
     handle.join().await;
-
-    let metrics_eq = Arc::new(TgProxyMetrics::new(32));
-    let cancel_eq = CancellationToken::new();
-    let cfg_eq = TgProxyConfig {
-        transparent_enabled: true,
-        transparent_listen_v4: "127.0.0.1:0".to_string(),
-        transparent_listen_v6: String::new(),
-        explicit_enabled: false,
-        dc_redirects: Vec::new(),
-        cf_worker_domains: vec![format!("custom-worker.example.workers.dev=ws://{ws_addr}")],
-        fallback_cfproxy: false,
-        tcp_fallback: false,
-        bypass_mark: 0x0800_0000,
-        ..TgProxyConfig::default()
-    };
-    let ov_eq = TgProxyRuntimeOverrides {
-        orig_dst_resolver: Some(Arc::new(DynamicOrigDstResolver::new(Some(
-            "149.154.167.91:443".parse().unwrap(),
-        )))),
-        outbound_connector: Some(Arc::new(RecordingConnector::default())),
-        ..TgProxyRuntimeOverrides::default()
-    };
-    let h_eq = start_with_overrides(cfg_eq, metrics_eq.clone(), cancel_eq, ov_eq)
-        .await
-        .unwrap();
-    let r_eq = obfs2_intermediate_roundtrip(
-        h_eq.local_addrs().transparent_v4.unwrap(),
-        4,
-        None,
-        b"HOST_EQUALS_ENDPOINT_OK!",
-    )
-    .await;
-    assert_eq!(r_eq, b"HOST_EQUALS_ENDPOINT_OK!");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    {
-        let recs = ws_records.lock().unwrap();
-        assert!(recs.iter().any(|r| {
-            r.host_header == "custom-worker.example.workers.dev"
-                && r.path == "/apiws?dst=149.154.167.91&dc=4"
-        }));
-    }
-    h_eq.shutdown();
-    h_eq.join().await;
+    bh_cancel.cancel();
     ws_cancel.cancel();
 }

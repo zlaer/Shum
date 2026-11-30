@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use h2::client::SendRequest;
@@ -20,10 +20,14 @@ use crate::platform::{OutboundConnector, ParsedEndpoint, TgProxyRuntimeOverrides
 use crate::ws_client::{RawWebSocket, TlsContexts, WsConnectParams, parse_server_name};
 
 const CF_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
-const CF_CONNECT_TIMEOUTS_SECS: &[u64] = &[3, 3, 5, 5, 10];
-const CF_WORKER_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+const CF_CONNECT_TIMEOUTS_SECS: &[u64] = &[2, 2, 3];
+const WS_DIRECT_TIMEOUT: Duration = Duration::from_millis(2500);
+const WS_FRONTED_TIMEOUT: Duration = Duration::from_millis(2500);
+const WS_TARGET_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(30);
+const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
 
-pub const H2_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+pub const H2_SETUP_TIMEOUT: Duration = Duration::from_secs(4);
+pub const H2_MAX_DIAL_TIMEOUTS: usize = 2;
 pub const H2_REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 pub const H2_DOMAIN_COOLDOWN: Duration = Duration::from_secs(30);
 pub const H2_MAX_CHANNEL_REQUESTS: usize = 8;
@@ -143,14 +147,6 @@ struct WsPoolEntry {
     refilling: bool,
 }
 
-struct CfWorkerState {
-    host: String,
-    target_host: String,
-    target_port: u16,
-    secure: bool,
-    exhausted_until: Option<Instant>,
-}
-
 #[derive(Clone)]
 pub struct H2Lane {
     pub host: String,
@@ -184,15 +180,12 @@ pub struct TransportManager {
     tls: TlsContexts,
     metrics: Arc<TgProxyMetrics>,
 
-    // Tier 1: WsPool + fronting state
+    // Tier 1: WsPool + fronting state + shared redirect-IP blackhole cooldown
     ws_pool: Mutex<HashMap<PoolKey, WsPoolEntry>>,
+    ws_ip_cooldowns: StdMutex<HashMap<IpAddr, Instant>>,
     try_fronting_first: AtomicBool,
 
-    // Tier 2: CfWorkerPool
-    cf_workers: Mutex<Vec<CfWorkerState>>,
-    cf_worker_rr: AtomicUsize,
-
-    // Tier 3 & 4: CfH2 + CfWs balancer & cooldowns
+    // Tier 2 & 3: CfH2 + CfWs balancer & cooldowns
     cf_domains: Vec<String>,
     cf_sticky_dc: Mutex<HashMap<u16, String>>,
     cf_ws_cooldowns: Mutex<HashMap<(String, bool), Instant>>,
@@ -201,7 +194,7 @@ pub struct TransportManager {
     h2_lanes: Mutex<HashMap<String, H2Lane>>,
     h2_cooldowns: Mutex<HashMap<String, Instant>>,
 
-    // Tier 5: TcpFallback single-flight + exponential backoff (std::sync::Mutex, never held across .await)
+    // Tier 4: TcpFallback single-flight + exponential backoff (std::sync::Mutex, never held across .await)
     tcp_state: StdMutex<HashMap<SocketAddr, TcpBackoffState>>,
 }
 
@@ -236,56 +229,6 @@ impl TransportManager {
         tls: TlsContexts,
         metrics: Arc<TgProxyMetrics>,
     ) -> Arc<Self> {
-        let mut workers = Vec::new();
-        if !overrides.cf_worker_endpoints.is_empty() {
-            for (idx, ep_str) in overrides.cf_worker_endpoints.iter().enumerate() {
-                if let Ok(ep) = ParsedEndpoint::parse(ep_str, 443, true) {
-                    let host = cfg
-                        .cf_worker_domains
-                        .get(idx)
-                        .filter(|s| !s.trim().is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| ep.host.clone());
-                    workers.push(CfWorkerState {
-                        host,
-                        target_host: ep.host,
-                        target_port: ep.port,
-                        secure: ep.secure,
-                        exhausted_until: None,
-                    });
-                }
-            }
-        } else {
-            for dom in &cfg.cf_worker_domains {
-                let clean = dom.trim();
-                if clean.is_empty() {
-                    continue;
-                }
-                if let Some((host_part, target_part)) = clean.split_once('=') {
-                    let host = host_part.trim().to_string();
-                    if !host.is_empty() {
-                        if let Ok(ep) = ParsedEndpoint::parse(target_part, 443, true) {
-                            workers.push(CfWorkerState {
-                                host,
-                                target_host: ep.host,
-                                target_port: ep.port,
-                                secure: ep.secure,
-                                exhausted_until: None,
-                            });
-                        }
-                    }
-                } else if let Ok(ep) = ParsedEndpoint::parse(clean, 443, true) {
-                    workers.push(CfWorkerState {
-                        host: ep.host.clone(),
-                        target_host: ep.host,
-                        target_port: ep.port,
-                        secure: ep.secure,
-                        exhausted_until: None,
-                    });
-                }
-            }
-        }
-
         let user_cf = coerce_domain_list(&cfg.cf_proxy_domain);
         let cf_domains = if !user_cf.is_empty() {
             user_cf
@@ -308,9 +251,8 @@ impl TransportManager {
             tls,
             metrics,
             ws_pool: Mutex::new(HashMap::new()),
+            ws_ip_cooldowns: StdMutex::new(HashMap::new()),
             try_fronting_first: AtomicBool::new(false),
-            cf_workers: Mutex::new(workers),
-            cf_worker_rr: AtomicUsize::new(0),
             cf_domains,
             cf_sticky_dc: Mutex::new(sticky),
             cf_ws_cooldowns: Mutex::new(HashMap::new()),
@@ -558,6 +500,9 @@ impl TransportManager {
         let target_ip = self
             .redirect_ip_for_dc(key.dc)
             .ok_or(TgProxyError::TransportsExhausted { dc: key.dc })?;
+        if self.is_ws_ip_in_cooldown(target_ip) {
+            return Err(TgProxyError::Timeout);
+        }
         let target_host = target_ip.to_string();
 
         let first_fronted = self.try_fronting_first.load(Ordering::Relaxed);
@@ -568,7 +513,7 @@ impl TransportManager {
         };
 
         let mut last_err = TgProxyError::TransportsExhausted { dc: key.dc };
-        for domain in &domains {
+        'domains: for domain in &domains {
             for &fronted in &order {
                 let sni = if fronted {
                     "sprinthost.ru"
@@ -577,9 +522,9 @@ impl TransportManager {
                 };
                 let timeout = self.overrides.connect_timeout_override.unwrap_or_else(|| {
                     if fronted {
-                        Duration::from_secs(7)
+                        WS_FRONTED_TIMEOUT
                     } else {
-                        Duration::from_secs(8)
+                        WS_DIRECT_TIMEOUT
                     }
                 });
                 match RawWebSocket::connect(
@@ -600,11 +545,20 @@ impl TransportManager {
                 .await
                 {
                     Ok(ws) => {
+                        self.clear_ws_ip_cooldown(target_ip);
                         self.try_fronting_first.store(fronted, Ordering::Relaxed);
                         return Ok((ws, fronted));
                     }
                     Err(e) => {
+                        let timed_out = e.is_timeout();
                         last_err = e;
+                        if timed_out {
+                            // TCP/TLS to target_ip:443 timed out (e.g. TSPU IP blackhole);
+                            // avoid burning extra sequential timeouts on the same IP across
+                            // alternate SNIs or other DCs, and fall through to CfWs/CfH2/TCP immediately.
+                            self.mark_ws_ip_cooldown(target_ip);
+                            break 'domains;
+                        }
                     }
                 }
             }
@@ -613,114 +567,32 @@ impl TransportManager {
         Err(last_err)
     }
 
-    // -----------------------------------------------------------------------
-    // Tier 2: Cloudflare Worker Pool
-    // -----------------------------------------------------------------------
-    pub async fn connect_cf_worker(
-        &self,
-        dc: u16,
-        relay_dc_idx: i16,
-        is_test_dc: bool,
-        orig_dst: Option<SocketAddr>,
-    ) -> Option<(RawWebSocket, String)> {
-        let fallback_dst = self.fallback_dst_for_dc(dc, is_test_dc, orig_dst)?;
-        let count = {
-            let guard = self.cf_workers.lock().await;
-            guard.len()
-        };
-        if count == 0 {
-            return None;
-        }
+    fn is_ws_ip_in_cooldown(&self, ip: IpAddr) -> bool {
+        let guard = self
+            .ws_ip_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(&ip).is_some_and(|&until| Instant::now() < until)
+    }
 
-        let start = self.cf_worker_rr.fetch_add(1, Ordering::Relaxed);
-        let path = format!("/apiws?dst={}&dc={}", fallback_dst.ip(), relay_dc_idx);
-        let timeout = self
-            .overrides
-            .connect_timeout_override
-            .unwrap_or(Duration::from_secs(10));
+    fn mark_ws_ip_cooldown(&self, ip: IpAddr) {
+        let mut guard = self
+            .ws_ip_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.insert(ip, Instant::now() + WS_TARGET_BLACKHOLE_COOLDOWN);
+    }
 
-        for offset in 0..count {
-            let idx = (start + offset) % count;
-            let candidate = {
-                let guard = self.cf_workers.lock().await;
-                let w = &guard[idx];
-                if let Some(until) = w.exhausted_until {
-                    if Instant::now() < until {
-                        continue;
-                    }
-                }
-                (
-                    w.host.clone(),
-                    w.target_host.clone(),
-                    w.target_port,
-                    w.secure,
-                )
-            };
-
-            let (host, target_host, target_port, secure) = candidate;
-            let check_hostname =
-                self.overrides.cf_worker_endpoints.is_empty() && host == target_host;
-            match RawWebSocket::connect(
-                self.connector.as_ref(),
-                &self.tls,
-                WsConnectParams {
-                    target_host: &target_host,
-                    target_port,
-                    host_header: &host,
-                    path: &path,
-                    sni: Some(&host),
-                    secure,
-                    check_hostname,
-                    bypass_mark: self.cfg.bypass_mark,
-                    timeout,
-                },
-            )
-            .await
-            {
-                Ok(ws) => return Some((ws, host)),
-                Err(e) => {
-                    let cooldown = match &e {
-                        TgProxyError::WsHandshake {
-                            status: 429,
-                            retry_after_secs,
-                            ..
-                        } => {
-                            let unix_now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            let utc_midnight = 86400 - (unix_now % 86400);
-                            let secs = utc_midnight.max(retry_after_secs.unwrap_or(0)).max(60);
-                            Some(Duration::from_secs(secs))
-                        }
-                        TgProxyError::WsHandshake { status, .. } if *status >= 500 => {
-                            Some(CF_WORKER_FAILURE_COOLDOWN)
-                        }
-                        TgProxyError::Io(_) | TgProxyError::Timeout | TgProxyError::Tls(_) => {
-                            Some(CF_WORKER_FAILURE_COOLDOWN)
-                        }
-                        _ => None,
-                    };
-                    if let Some(cd) = cooldown {
-                        let mut guard = self.cf_workers.lock().await;
-                        if let Some(w) = guard.get_mut(idx) {
-                            w.exhausted_until = Some(Instant::now() + cd);
-                        }
-                    }
-                    self.metrics.log(
-                        LogLevel::Debug,
-                        "cf_worker",
-                        format!("CF worker {host} failed ({e})"),
-                    );
-                }
-            }
-        }
-
-        None
+    fn clear_ws_ip_cooldown(&self, ip: IpAddr) {
+        let mut guard = self
+            .ws_ip_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.remove(&ip);
     }
 
     // -----------------------------------------------------------------------
-    // Tier 3: Cloudflare H2 Media Pool
+    // Tier 2: Cloudflare H2 Media Pool
     // -----------------------------------------------------------------------
     pub fn should_try_cf_h2(&self, is_media: bool, is_test_dc: bool) -> bool {
         if !is_media || is_test_dc {
@@ -1049,7 +921,7 @@ impl TransportManager {
     }
 
     // -----------------------------------------------------------------------
-    // Tier 5: Direct TCP Fallback (Single-Flight + Exponential Backoff)
+    // Tier 4: Direct TCP Fallback (Single-Flight + Exponential Backoff)
     // -----------------------------------------------------------------------
     pub async fn connect_tcp_fallback(
         &self,
@@ -1084,7 +956,7 @@ impl TransportManager {
         let timeout = self
             .overrides
             .connect_timeout_override
-            .unwrap_or(Duration::from_secs(10));
+            .unwrap_or(TCP_FALLBACK_TIMEOUT);
         let res =
             tokio::time::timeout(timeout, self.connector.connect(dst, self.cfg.bypass_mark)).await;
 

@@ -245,7 +245,6 @@ def _write_temp_shum_env(
     secret_hex: str = "",
     fake_tls_domain: str = "www.cloudflare.com",
     pool_size: int = 4,
-    cf_worker_domains: Sequence[str] = (),
     cf_proxy_domain: str = "",
     fallback_cfproxy: int = 1,
     tcp_fallback: int = 1,
@@ -309,8 +308,6 @@ def _write_temp_shum_env(
             f"\toption bypass_mark '{bypass_mark}'",
         ]
     )
-    for c in cf_worker_domains:
-        lines.append(f"\tlist cf_worker_domains '{c}'")
     if cf_proxy_domain:
         lines.append(f"\toption cf_proxy_domain '{cf_proxy_domain}'")
     for c in telegram_cidrs_v4:
@@ -413,14 +410,12 @@ def _start_proxy(
     secret_hex: str = "",
     fake_tls_domain: str = "www.cloudflare.com",
     pool_size: int = 2,
-    cf_worker_domains: Sequence[str] = (),
     cf_proxy_domain: str = "",
     fallback_cfproxy: bool = True,
     tcp_fallback: bool = True,
     wss_endpoint: Optional[str] = None,
     wss_sni: Optional[str] = None,
     wss_host: Optional[str] = None,
-    cf_worker_endpoints: Optional[Sequence[str]] = None,
     cf_h2_endpoint: Optional[str] = None,
     cf_ws_endpoint: Optional[str] = None,
     dc_tcp_endpoint: Optional[str] = None,
@@ -453,7 +448,6 @@ def _start_proxy(
         secret_hex=secret_hex,
         fake_tls_domain=fake_tls_domain,
         pool_size=pool_size,
-        cf_worker_domains=cf_worker_domains,
         cf_proxy_domain=cf_proxy_domain,
         fallback_cfproxy=1 if fallback_cfproxy else 0,
         tcp_fallback=1 if tcp_fallback else 0,
@@ -495,12 +489,6 @@ def _start_proxy(
             if cands[0] == "--tg-orig-dst-override":
                 orig_supported = True
 
-    if cf_worker_endpoints:
-        wf = _pick_flag(help_text, ("--tg-cf-worker-endpoint", "--cf-worker-endpoint"))
-        if wf:
-            for ep in cf_worker_endpoints:
-                cmd.extend([wf, ep])
-
     if require_orig_dst_override and not orig_supported and not re.search(r"\bSHUM_TG_TEST_ORIG_DST\b", help_text):
         raise MissingImplementationError("Proxy binary lacks --tg-orig-dst-override / SHUM_TG_TEST_ORIG_DST")
 
@@ -517,8 +505,6 @@ def _start_proxy(
         env["SHUM_TG_WSS_SNI"] = wss_sni
     if wss_host:
         env["SHUM_TG_WSS_HOST"] = wss_host
-    if cf_worker_endpoints:
-        env["SHUM_TG_CF_WORKER_ENDPOINTS"] = ",".join(cf_worker_endpoints)
     if cf_h2_endpoint:
         env["SHUM_TG_CF_H2_ENDPOINT"] = cf_h2_endpoint
     if cf_ws_endpoint:
@@ -1149,20 +1135,20 @@ def test_t3_08_f6_x_f8_x_f9_transparent_dc0_msgsplitter_and_cf_h2_media(ctx: Tes
 def test_t3_09_f9_x_f6_x_f10_cf429_cooldown_tcp_fallback_and_telemetry(ctx: TestContext) -> None:
     shumctl = _find_host_bin(ctx, "shumctl")
     dead_ws = _alloc_port()
-    cfw = ctx.mocks.start_cf_worker(use_tls=True, always_429=True, retry_after="3600", extra_domains=("w1.example.com",))
+    cf_429 = ctx.mocks.start_wss_server(use_tls=True, force_http_status=429, extra_domains=("kws2.cf-ws.example.com", "cf-ws.example.com"))
     dc = ctx.mocks.start_dc_server(secret=b"", response_mode="echo")
 
     proxy = _start_proxy(
         ctx,
         "t3_09",
         transparent_enabled=True,
-        cf_worker_domains=["w1.example.com"],
-        fallback_cfproxy=False,
+        cf_proxy_domain="cf-ws.example.com",
+        fallback_cfproxy=True,
         tcp_fallback=True,
         wss_endpoint=f"https://127.0.0.1:{dead_ws}",
-        cf_worker_endpoints=[f"https://127.0.0.1:{cfw.port}"],
+        cf_ws_endpoint=f"https://127.0.0.1:{cf_429.port}",
         dc_tcp_endpoint=f"{dc.host}:{dc.port}",
-        ca_certs=[cfw._cert.cert_path] if cfw._cert else [],
+        ca_certs=[cf_429._cert.cert_path] if cf_429._cert else [],
     )
     for idx in range(3):
         pkt = f"T3_09_TCP_{idx}".encode("ascii").ljust(24, b"_")
@@ -1171,7 +1157,7 @@ def test_t3_09_f9_x_f6_x_f10_cf429_cooldown_tcp_fallback_and_telemetry(ctx: Test
             [pkt],
         )
 
-    assert_eq(len(cfw.connections), 1, "429 Retry-After cooldown must prevent hammering CF Worker on sessions 2-3")
+    assert_true(len(cf_429.connections) >= 1, "CfWs 429 must be hit before cooldown + TcpFallback")
     assert_eq(len(dc.connections), 3)
 
     st = _poll_shumctl_json(

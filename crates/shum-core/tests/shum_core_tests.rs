@@ -516,7 +516,6 @@ fn uci_roundtrip_and_validation() {
     cfg.zapret.custom_profiles = vec!["--new --filter-tcp=8443 --lua-desync=syndata".to_string()];
     cfg.tg_proxy.explicit_enabled = true;
     cfg.tg_proxy.secret_hex = "0123456789abcdef0123456789abcdef".to_string();
-    cfg.tg_proxy.cf_worker_domains = vec!["worker.example.workers.dev".to_string()];
     cfg.tg_proxy.telegram_cidrs_v4 = vec!["91.108.56.0/22".to_string()];
     cfg.tg_proxy.telegram_cidrs_v6 = vec!["2001:b28:f23d::/48".to_string()];
 
@@ -757,7 +756,7 @@ config tg_proxy 'tg_proxy'
 	option secret_hex 'abcdef0123456789abcdef0123456789'
 	option fake_tls_domain 'www.cloudflare.com'
 	list dc_redirects '' # explicit empty list clears the built-in DC2/DC4 redirects
-	list cf_worker_domains ''
+	list cf_worker_domains 'legacy-ignored.example.workers.dev'
 	option fallback_cfproxy '0'
 	option tcp_fallback '1'
 	option bypass_mark '0x08000000'
@@ -769,7 +768,6 @@ config tg_proxy 'tg_proxy'
     assert_eq!(cfg.global.log_level, "warn");
     assert_eq!(cfg.zapret.preset, "alt13");
     assert_eq!(cfg.tg_proxy.dc_redirects.len(), 0);
-    assert!(cfg.tg_proxy.cf_worker_domains.is_empty());
     assert!(!cfg.tg_proxy.fallback_cfproxy);
 
     let layout = PathLayout::openwrt_default();
@@ -880,6 +878,75 @@ fn list_manager_names_validation_edges_and_clean_tmp_files() {
         mgr.write_list(ListKind::ListGeneralUser, "!^bad..example.com\n"),
         Err(ShumError::InvalidListEntry { .. })
     ));
+}
+
+#[test]
+fn list_general_required_domains_appended_on_upgrade_without_overwriting() {
+    let tmp = TestDir::new("lists_upgrade_required_domains");
+    let mgr = ListManager::new(&tmp.path);
+    mgr.ensure_defaults().unwrap();
+
+    // Fresh install: embedded defaults already contain the required domains.
+    let fresh = mgr.read_list(ListKind::ListGeneral).unwrap();
+    assert!(fresh.contains("sprinthost.ru"));
+    assert!(fresh.contains("pclead.co.uk"));
+    assert!(fresh.contains("nothingthere.co.uk"));
+
+    // Simulate a pre-0.3.0 upgrade: strip required domains, keep a user edit.
+    let stripped: String = fresh
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t != "sprinthost.ru" && !t.ends_with(".co.uk")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let with_user_edit = format!("{stripped}my-custom-domain.example.com\n");
+    mgr.write_list(ListKind::ListGeneral, &with_user_edit)
+        .unwrap();
+
+    // Re-running ensure_defaults must append only the missing required
+    // domains and preserve the user edit verbatim.
+    mgr.ensure_defaults().unwrap();
+    let upgraded = mgr.read_list(ListKind::ListGeneral).unwrap();
+    assert!(
+        upgraded.contains("my-custom-domain.example.com"),
+        "user edit must survive upgrade"
+    );
+    for required in [
+        "sprinthost.ru",
+        "pclead.co.uk",
+        "offshor.co.uk",
+        "cakeisalie.co.uk",
+        "noskomnadzor.co.uk",
+        "lovetrue.co.uk",
+        "sorokdva.co.uk",
+        "pyatdesyatdva.co.uk",
+        "kartoshka.co.uk",
+        "sorokodin.co.uk",
+        "pyatdesyatodin.co.uk",
+        "notelega.co.uk",
+        "ebally.co.uk",
+        "nebally.co.uk",
+        "havegreatday.co.uk",
+        "pomogite.co.uk",
+        "fixtelega.co.uk",
+        "sadnews.co.uk",
+        "onedaychamp.co.uk",
+        "stopblocking.co.uk",
+        "nothingthere.co.uk",
+    ] {
+        assert!(
+            upgraded.lines().any(|l| l.trim() == required),
+            "missing required domain after upgrade: {required}"
+        );
+    }
+
+    // Idempotent: a second run must not duplicate entries.
+    mgr.ensure_defaults().unwrap();
+    let again = mgr.read_list(ListKind::ListGeneral).unwrap();
+    assert_eq!(again.matches("sprinthost.ru").count(), 1);
+    assert_eq!(again.matches("pclead.co.uk").count(), 1);
 }
 
 #[test]
