@@ -50,7 +50,13 @@ return view.extend({
 		tg.option(form.Flag, 'transparent_enabled', _('Transparent LAN interception'));
 		tg.option(form.Value, 'transparent_listen_v4', _('IPv4 listen address'));
 		tg.option(form.Value, 'transparent_listen_v6', _('IPv6 listen address'));
+		tg.option(form.DynamicList, 'dc_redirects', _('Direct WSS DC redirects'), _('Format: <dc>=<ip>, e.g. 2=149.154.167.220'));
+		tg.option(form.DynamicList, 'cf_worker_domains', _('Cloudflare Worker domains (optional)'), _('Optional fallback Worker host or host=ip[:port]'));
+		tg.option(form.Value, 'cf_proxy_domain', _('Custom CF proxy domain (optional)'));
+		tg.option(form.Flag, 'fallback_cfproxy', _('Cloudflare WS/H2 fallback'));
+		tg.option(form.Flag, 'tcp_fallback', _('Direct TCP fallback'));
 		tg.option(form.Flag, 'explicit_enabled', _('Explicit MTProto proxy'));
+		tg.option(form.Value, 'explicit_listen', _('Explicit listen address'));
 		tg.option(form.Value, 'secret_hex', _('MTProto secret'));
 		tg.option(form.Value, 'fake_tls_domain', _('Fake TLS domain'));
 

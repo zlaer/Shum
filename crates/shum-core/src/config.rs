@@ -283,11 +283,27 @@ impl Default for TgProxyConfig {
             fake_tls_domain: "www.cloudflare.com".to_string(),
             dc_redirects: vec![
                 DcRedirect {
+                    dc: 1,
+                    ip: default_ip,
+                },
+                DcRedirect {
                     dc: 2,
                     ip: default_ip,
                 },
                 DcRedirect {
+                    dc: 3,
+                    ip: default_ip,
+                },
+                DcRedirect {
                     dc: 4,
+                    ip: default_ip,
+                },
+                DcRedirect {
+                    dc: 5,
+                    ip: default_ip,
+                },
+                DcRedirect {
+                    dc: 203,
                     ip: default_ip,
                 },
             ],

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -40,8 +41,9 @@ pub struct ClientBridgeContext<S> {
     pub initial_plain: Vec<u8>,
     pub proto_tag: ProtoTag,
     pub dc: DecodedDc,
-    pub clt_dec: Aes256Ctr,
-    pub clt_enc: Aes256Ctr,
+    pub orig_dst: Option<SocketAddr>,
+    pub clt_dec: Option<Aes256Ctr>,
+    pub clt_enc: Option<Aes256Ctr>,
 }
 
 /// Routes an authenticated MTProto client session through the 5-tier transport hierarchy:
@@ -105,14 +107,25 @@ where
 
     // Tier 2: Cloudflare Worker Pool (splitter = None)
     if let Some((ws, worker_host)) = tm
-        .connect_cf_worker(ctx.dc.dc_id, dc_key, ctx.dc.is_test_dc)
+        .connect_cf_worker(ctx.dc.dc_id, dc_key, ctx.dc.is_test_dc, ctx.orig_dst)
         .await
     {
-        let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
-        if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
+        let (relay_init, mut tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
+        let mut first_frame = Vec::with_capacity(64 + ctx.initial_plain.len());
+        first_frame.extend_from_slice(&relay_init);
+        let extra_len = ctx.initial_plain.len() as u64;
+        if !ctx.initial_plain.is_empty() {
+            let mut enc_initial = std::mem::take(&mut ctx.initial_plain);
+            tg_enc.apply_keystream(&mut enc_initial);
+            first_frame.extend_from_slice(&enc_initial);
+        }
+        if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&first_frame))
             .await
             .is_ok_and(|r| r.is_ok())
         {
+            if extra_len > 0 {
+                metrics.add_bytes_in(Some(dc_key), extra_len);
+            }
             metrics.inc_cf_worker();
             metrics.log(
                 LogLevel::Info,
@@ -174,7 +187,7 @@ where
 
     // Tier 5: Direct TCP Fallback
     if let Some((mut tg_tcp, dst)) = tm
-        .connect_tcp_fallback(ctx.dc.dc_id, ctx.dc.is_test_dc)
+        .connect_tcp_fallback(ctx.dc.dc_id, ctx.dc.is_test_dc, ctx.orig_dst)
         .await
     {
         let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
@@ -264,7 +277,9 @@ where
             }
 
             let mut plain = buf[..n].to_vec();
-            clt_dec.apply_keystream(&mut plain);
+            if let Some(ref mut dec) = clt_dec {
+                dec.apply_keystream(&mut plain);
+            }
 
             let mut cipher = plain.clone();
             tg_enc.apply_keystream(&mut cipher);
@@ -301,7 +316,9 @@ where
                     }
                     m_down.add_bytes_out(Some(dc_key), data.len() as u64);
                     tg_dec.apply_keystream(&mut data);
-                    clt_enc.apply_keystream(&mut data);
+                    if let Some(ref mut enc) = clt_enc {
+                        enc.apply_keystream(&mut data);
+                    }
                     clt_write.write_all(&data).await?;
                     clt_write.flush().await?;
                 }
@@ -401,7 +418,9 @@ where
                 return Ok::<(), TgProxyError>(());
             }
             let chunk = &mut buf[..n];
-            clt_dec.apply_keystream(chunk);
+            if let Some(ref mut dec) = clt_dec {
+                dec.apply_keystream(chunk);
+            }
             tg_enc.apply_keystream(chunk);
             m_up.add_bytes_in(Some(dc_key), n as u64);
             tg_write.write_all(chunk).await?;
@@ -420,7 +439,9 @@ where
             }
             let chunk = &mut buf[..n];
             tg_dec.apply_keystream(chunk);
-            clt_enc.apply_keystream(chunk);
+            if let Some(ref mut enc) = clt_enc {
+                enc.apply_keystream(chunk);
+            }
             m_down.add_bytes_out(Some(dc_key), n as u64);
             clt_write.write_all(chunk).await?;
             clt_write.flush().await?;
@@ -647,7 +668,9 @@ where
                 Err(TgProxyError::MtprotoCode(code)) => {
                     let code_bytes = code.to_le_bytes();
                     if let Ok(mut framed) = encode_mtproto_reply(&code_bytes, self.ctx.proto_tag) {
-                        self.ctx.clt_enc.apply_keystream(&mut framed);
+                        if let Some(ref mut enc) = self.ctx.clt_enc {
+                            enc.apply_keystream(&mut framed);
+                        }
                         let _ = self.ctx.stream.write_all(&framed).await;
                         let _ = self.ctx.stream.flush().await;
                     }
@@ -690,7 +713,9 @@ where
                 .add_bytes_out(Some(self.dc_key), reply_bytes.len() as u64);
             let mut framed = encode_mtproto_reply(&reply_bytes, self.ctx.proto_tag)
                 .map_err(|_| CfH2Outcome::CompletedWithError)?;
-            self.ctx.clt_enc.apply_keystream(&mut framed);
+            if let Some(ref mut enc) = self.ctx.clt_enc {
+                enc.apply_keystream(&mut framed);
+            }
             if self.ctx.stream.write_all(&framed).await.is_err()
                 || self.ctx.stream.flush().await.is_err()
             {
@@ -793,7 +818,9 @@ where
                 }
                 Ok(Ok(n)) => {
                     let chunk = &mut read_buf[..n];
-                    session.ctx.clt_dec.apply_keystream(chunk);
+                    if let Some(ref mut dec) = session.ctx.clt_dec {
+                        dec.apply_keystream(chunk);
+                    }
                     if !session.sent_any_reply_to_client {
                         session.uncommitted_plain.extend_from_slice(chunk);
                     }
@@ -828,7 +855,9 @@ where
             };
 
             let chunk = &mut read_buf[..n];
-            session.ctx.clt_dec.apply_keystream(chunk);
+            if let Some(ref mut dec) = session.ctx.clt_dec {
+                dec.apply_keystream(chunk);
+            }
             if !session.sent_any_reply_to_client {
                 session.uncommitted_plain.extend_from_slice(chunk);
             }

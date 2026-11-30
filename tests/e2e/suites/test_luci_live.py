@@ -56,10 +56,13 @@ RPCD_METHODS: tuple[str, ...] = (
     "save_list",
     "action",
     "logs",
+    "version",
+    "check_update",
+    "update",
 )
 
-RPCD_READ_METHODS: tuple[str, ...] = ("status", "presets", "get_list", "logs")
-RPCD_WRITE_METHODS: tuple[str, ...] = ("save_list", "action")
+RPCD_READ_METHODS: tuple[str, ...] = ("status", "presets", "get_list", "logs", "version", "check_update")
+RPCD_WRITE_METHODS: tuple[str, ...] = ("save_list", "action", "update")
 RPCD_ACTION_OPS: tuple[str, ...] = ("start", "stop", "restart", "reload", "apply")
 
 VALID_LIST_NAMES: tuple[str, ...] = (
@@ -350,6 +353,7 @@ def _default_rpc_state() -> dict[str, Any]:
         "http_500": False,
         "inject_error": None,
         "status": {
+            "version": "0.2.0",
             "running": True,
             "nfqws2_running": True,
             "nfqws2_pid": 4321,
@@ -503,6 +507,31 @@ def _handle_ubus_call(rpc_state: dict[str, Any], payload: Any) -> dict[str, Any]
             lim = int(args.get("limit", 100) or 100)
             lines = list(rpc_state["logs"])[: max(0, lim)]
             return {"jsonrpc": "2.0", "id": req_id, "result": [0, {"lines": lines}]}
+        if fn == "version":
+            ver = rpc_state["status"].get("version", "0.2.0")
+            return {"jsonrpc": "2.0", "id": req_id, "result": [0, {"version": ver, "repository": "https://github.com/zlaer/Shum"}]}
+        if fn == "check_update":
+            cur = rpc_state["status"].get("version", "0.2.0")
+            latest = rpc_state.get("latest_version", "0.3.0")
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": [0, {
+                    "ok": True,
+                    "current_version": cur,
+                    "latest_version": latest,
+                    "tag": f"v{latest}",
+                    "update_available": latest != cur,
+                }],
+            }
+        if fn == "update":
+            target = str(args.get("version", "") or rpc_state.get("latest_version", "0.3.0")).lstrip("v")
+            rpc_state["status"]["version"] = target
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": [0, {"ok": True, "updated": True, "current_version": target, "tag": f"v{target}"}],
+            }
 
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method {obj}.{fn} not found"}}
 
@@ -1518,6 +1547,139 @@ def test_t2_f16_06_menu_to_view_and_luci_package_asset_consistency(ctx: TestCont
             assert_true(apk_info.contains_text(fn), f"luci-app-shum .apk missing {fn}")
 
 
+def test_t1_f16_07_overview_version_check_button_and_shum_update_script(ctx: TestContext) -> None:
+    import sys
+
+    # 1. Verify project VERSION manifest sync
+    bump = ctx.require_file("scripts/bump-version.py", "scripts/bump-version.py")
+    sync_res = assert_cmd_ok(ctx.run_cmd([sys.executable, str(bump), "--check"]))
+    proj_ver = sync_res.stdout.strip()
+    assert_matches(r"^\d+\.\d+\.\d+", proj_ver)
+
+    shumctl = _find_host_bin(ctx, "shumctl")
+    ver_res = assert_cmd_ok(ctx.run_cmd([shumctl, "version", "--json"]))
+    ver_json = ctx.artifacts.check_json_syntax(ver_res.stdout)
+    assert_eq(ver_json.get("version"), proj_ver)
+
+    # 2. Verify overview.js renders current version and triggers check_update + update on button clicks
+    views = {fn: _find_luci_js_view(ctx, fn) for fn in LUCI_VIEWS}
+    rpc_state = _default_rpc_state()
+    rpc_state["status"]["version"] = proj_ver
+    rpc_state["latest_version"] = "9.9.9"
+    base_url = _start_luci_mock_http_server(ctx, views, rpc_state)
+
+    click_hook = r"""
+      function findButtons(n, out = []) {
+        if (!n || typeof n !== 'object') return out;
+        if (n.tagName === 'BUTTON') out.push(n);
+        for (const c of (n.children || [])) findButtons(c, out);
+        return out;
+      }
+      const renderedRoot = await viewObj.render(await viewObj.load());
+      const buttons = findButtons(renderedRoot);
+      const checkBtn = buttons.find(b => b.toText().includes('Check for updates'));
+      const updateBtn = buttons.find(b => b.toText().includes('Update now'));
+      if (!checkBtn || !updateBtn) throw new Error('Version buttons missing in overview.js');
+      checkBtn.click();
+      await new Promise(r => setTimeout(r, 50));
+      if (updateBtn.style.display === 'none') throw new Error('Update now button did not become visible');
+      updateBtn.click();
+      await new Promise(r => setTimeout(r, 50));
+      domText = renderedRoot.toText();
+    """
+    res = _run_js_in_node_luci_harness(ctx, views["overview.js"], base_url, action_hook=click_hook)
+    assert_true(res["ok"], f"overview.js version/update flow failed: {res}")
+    assert_in("9.9.9", res["domText"])
+    called_methods = [(c["object"], c["method"]) for c in rpc_state["calls"]]
+    assert_in(("luci.shum", "check_update"), called_methods)
+    assert_in(("luci.shum", "update"), called_methods)
+
+    # 3. Verify openwrt/shum/files/shum-update --check and --yes against a local mock release server
+    updater = ctx.require_file("openwrt/shum/files/shum-update", "shum-update router script")
+    assert_not_in(b"\r\n", updater.read_bytes(), "shum-update must use LF line endings")
+
+    sh_bin = shutil.which("sh")
+    if sh_bin:
+        mock_dir = ctx.tmp_dir / "updater_mock"
+        mock_bin = mock_dir / "bin"
+        mock_etc = mock_dir / "etc"
+        (mock_etc / "config").mkdir(parents=True, exist_ok=True)
+        (mock_etc / "config" / "shum").write_text("config main 'global'\n\toption enabled '0'\n", encoding="utf-8")
+        mock_bin.mkdir(parents=True, exist_ok=True)
+
+        state_ver_file = mock_dir / "installed_ver"
+        state_ver_file.write_text("0.1.0", encoding="utf-8")
+
+        fake_shumd = mock_bin / "shumd"
+        fake_shumd.write_text(f"#!/bin/sh\necho \"shumd $(cat {shlex.quote(str(state_ver_file))})\"\n", encoding="utf-8")
+        fake_shumd.chmod(0o755)
+
+        fake_apk = mock_bin / "apk"
+        fake_apk.write_text(
+            f"#!/bin/sh\n"
+            f"if [ \"$1\" = \"info\" ]; then exit 1; fi\n"
+            f"if [ \"$1\" = \"add\" ]; then printf '0.2.0' > {shlex.quote(str(state_ver_file))}; exit 0; fi\n"
+            f"exit 0\n",
+            encoding="utf-8",
+        )
+        fake_apk.chmod(0o755)
+
+        pkg_bytes = b"MOCK_APK_CONTENT_V020"
+        pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
+        pkg_name = "shum-0.2.0-aarch64_cortex-a53.apk"
+        sums_text = f"{pkg_hash}  aarch64/{pkg_name}\n".encode("utf-8")
+        rel_payload = json.dumps({
+            "tag_name": "v0.2.0",
+            "html_url": "https://example.invalid/releases/tag/v0.2.0",
+            "published_at": "2026-11-30T00:00:00Z",
+        }).encode("utf-8")
+
+        class _RelHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/repos/latest":
+                    body = rel_payload
+                elif self.path == "/dl/v0.2.0/SHA256SUMS":
+                    body = sums_text
+                elif self.path == f"/dl/v0.2.0/{pkg_name}":
+                    body = pkg_bytes
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        rel_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RelHandler)
+        rel_thread = threading.Thread(target=rel_srv.serve_forever, daemon=True)
+        rel_thread.start()
+        ctx.add_cleanup(lambda: (rel_srv.shutdown(), rel_srv.server_close()))
+        rhost, rport = rel_srv.server_address
+
+        u_env = {
+            "PATH": f"{mock_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "SHUM_UPDATE_API_BASE": f"http://{rhost}:{rport}/repos",
+            "SHUM_UPDATE_DL_BASE": f"http://{rhost}:{rport}/dl",
+            "SHUM_UPDATE_ARCH": "aarch64_cortex-a53",
+        }
+        chk = assert_cmd_ok(ctx.run_cmd([sh_bin, str(updater), "--check", "--json"], env=u_env))
+        chk_j = ctx.artifacts.check_json_syntax(chk.stdout)
+        assert_eq(chk_j["ok"], True)
+        assert_eq(chk_j["current_version"], "0.1.0")
+        assert_eq(chk_j["latest_version"], "0.2.0")
+        assert_eq(chk_j["update_available"], True)
+
+        upd = assert_cmd_ok(ctx.run_cmd([sh_bin, str(updater), "--yes", "--json"], env=u_env))
+        upd_j = ctx.artifacts.check_json_syntax(upd.stdout)
+        assert_eq(upd_j["ok"], True)
+        assert_eq(upd_j["updated"], True)
+        assert_eq(upd_j["current_version"], "0.2.0")
+
+
 # ===========================================================================
 # Feature F17: Live Cudy WR3000S (192.168.1.1) Deployment & Verification [live]
 # ===========================================================================
@@ -1869,6 +2031,7 @@ def get_tests() -> list[TestCase]:
         TestCase("T2-F16-04", 2, "F16", "offline", "Boundary: empty tg_stats, zero logs & 1000-line list render", test_t2_f16_04_boundary_empty_stats_zero_logs_and_1000_line_list),
         TestCase("T2-F16-05", 2, "F16", "offline", "Negative: invalid domain/CIDR & save_list failure handling", test_t2_f16_05_negative_invalid_domain_cidr_and_save_list_error),
         TestCase("T2-F16-06", 2, "F16", "offline", "Menu-to-view & luci-app-shum package static asset consistency", test_t2_f16_06_menu_to_view_and_luci_package_asset_consistency),
+        TestCase("T1-F16-07", 1, "F16", "offline", "Overview current version, check_update button & shum-update script", test_t1_f16_07_overview_version_check_button_and_shum_update_script),
 
         # F17 (6 Tier 1 + 6 Tier 2, live)
         TestCase("T1-F17-01", 1, "F17", "live", "Live router preflight, atomic snapshot & rollback health check", test_t1_f17_01_live_router_preflight_snapshot_and_rollback),

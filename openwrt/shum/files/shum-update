@@ -1,0 +1,333 @@
+#!/bin/sh
+# Router version checker and GitHub Release updater for Shum (OpenWrt apk / opkg).
+set -eu
+
+REPO="${SHUM_UPDATE_REPO:-zlaer/Shum}"
+ARCH="${SHUM_UPDATE_ARCH:-aarch64_cortex-a53}"
+API_BASE="${SHUM_UPDATE_API_BASE:-https://api.github.com/repos/$REPO/releases}"
+DL_BASE="${SHUM_UPDATE_DL_BASE:-https://github.com/$REPO/releases/download}"
+
+MODE="update"
+ASSUME_YES=0
+AS_JSON=0
+FORCE=0
+TARGET_TAG=""
+
+usage() {
+	cat <<'EOF'
+Usage: shum-update [OPTIONS]
+
+Check for new Shum releases on GitHub and update OpenWrt packages safely.
+
+Options:
+  --check             Only check installed vs latest version (no changes)
+  --update            Download, verify SHA-256, and install latest/target release (default)
+  --version <ver>     Pin to a specific release version or tag (e.g. 0.2.0 or v0.2.0)
+  -y, --yes           Non-interactive update without confirmation prompt
+  --force             Reinstall even if already on the target version
+  --json              Emit machine-readable JSON output
+  -h, --help          Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--check)
+			MODE="check"
+			;;
+		--update)
+			MODE="update"
+			;;
+		--version)
+			[ "$#" -ge 2 ] || { echo "missing value for --version" >&2; exit 2; }
+			TARGET_TAG="$2"
+			shift
+			;;
+		-y|--yes)
+			ASSUME_YES=1
+			;;
+		--force)
+			FORCE=1
+			;;
+		--json)
+			AS_JSON=1
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			echo "unknown option: $1" >&2
+			usage >&2
+			exit 2
+			;;
+	esac
+	shift
+done
+
+json_escape() {
+	printf '%s' "${1-}" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+json_error() {
+	msg=$(json_escape "${1-update failed}")
+	cur=$(json_escape "${CURRENT_VERSION:-unknown}")
+	if [ "$AS_JSON" -eq 1 ]; then
+		printf '{"ok":false,"current_version":"%s","error":"%s"}\n' "$cur" "$msg"
+	else
+		printf 'shum-update: error: %s\n' "${1-update failed}" >&2
+	fi
+	exit 1
+}
+
+normalize_ver() {
+	printf '%s' "${1-}" | sed 's/^[vV]//; s/-r[0-9][0-9]*$//'
+}
+
+detect_current_version() {
+	ver=""
+	if command -v shumd >/dev/null 2>&1; then
+		ver=$(shumd --version 2>/dev/null | awk 'NR==1 {print $NF}')
+	fi
+	if [ -z "$ver" ] && command -v shumctl >/dev/null 2>&1; then
+		ver=$(shumctl --version 2>/dev/null | awk 'NR==1 {print $NF}')
+	fi
+	if [ -z "$ver" ] && [ -f /usr/share/shum/VERSION ]; then
+		ver=$(sed -n '1p' /usr/share/shum/VERSION | tr -d ' \t\r\n')
+	fi
+	normalize_ver "${ver:-0.0.0}"
+}
+
+version_lt() {
+	# Returns 0 (true) if $1 < $2 using numeric dot-separated components.
+	v1=$(normalize_ver "$1" | cut -d- -f1)
+	v2=$(normalize_ver "$2" | cut -d- -f1)
+	[ "$v1" = "$v2" ] && return 1
+	awk -v a="$v1" -v b="$v2" 'BEGIN {
+		na = split(a, pa, ".");
+		nb = split(b, pb, ".");
+		n = (na > nb) ? na : nb;
+		for (i = 1; i <= n; i++) {
+			va = (i <= na && pa[i] ~ /^[0-9]+$/) ? pa[i] + 0 : 0;
+			vb = (i <= nb && pb[i] ~ /^[0-9]+$/) ? pb[i] + 0 : 0;
+			if (va < vb) exit 0;
+			if (va > vb) exit 1;
+		}
+		exit 1;
+	}'
+}
+
+http_fetch() {
+	url="$1"
+	dest="$2"
+	if command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -T 15 -O "$dest" "$url" 2>/dev/null
+	elif command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 10 --max-time 30 -H "User-Agent: shum-update" -o "$dest" "$url" 2>/dev/null
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -T 15 -O "$dest" "$url" 2>/dev/null
+	else
+		return 127
+	fi
+}
+
+CURRENT_VERSION=$(detect_current_version)
+
+TMP_DIR=$(mktemp -d /tmp/shum-update.XXXXXX) || json_error "cannot create temporary directory"
+cleanup() {
+	rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT HUP INT TERM
+
+if [ -n "$TARGET_TAG" ]; then
+	case "$TARGET_TAG" in
+		*[!A-Za-z0-9._-]*)
+			json_error "invalid target version format"
+			;;
+	esac
+	case "$TARGET_TAG" in
+		v*) API_URL="$API_BASE/tags/$TARGET_TAG" ;;
+		*)  API_URL="$API_BASE/tags/v$TARGET_TAG" ;;
+	esac
+else
+	API_URL="$API_BASE/latest"
+fi
+
+REL_JSON="$TMP_DIR/release.json"
+if ! http_fetch "$API_URL" "$REL_JSON" || [ ! -s "$REL_JSON" ]; then
+	json_error "cannot reach GitHub Releases API ($API_URL)"
+fi
+
+TAG_NAME=""
+HTML_URL=""
+PUBLISHED_AT=""
+if command -v jsonfilter >/dev/null 2>&1; then
+	TAG_NAME=$(jsonfilter -i "$REL_JSON" -e '@.tag_name' 2>/dev/null || true)
+	HTML_URL=$(jsonfilter -i "$REL_JSON" -e '@.html_url' 2>/dev/null || true)
+	PUBLISHED_AT=$(jsonfilter -i "$REL_JSON" -e '@.published_at' 2>/dev/null || true)
+fi
+if [ -z "$TAG_NAME" ]; then
+	TAG_NAME=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REL_JSON" | sed -n '1p')
+fi
+if [ -z "$HTML_URL" ]; then
+	HTML_URL=$(sed -n 's/.*"html_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REL_JSON" | sed -n '1p')
+fi
+if [ -z "$PUBLISHED_AT" ]; then
+	PUBLISHED_AT=$(sed -n 's/.*"published_at"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REL_JSON" | sed -n '1p')
+fi
+
+[ -n "$TAG_NAME" ] || json_error "could not parse tag_name from GitHub release metadata"
+LATEST_VERSION=$(normalize_ver "$TAG_NAME")
+[ -n "$HTML_URL" ] || HTML_URL="https://github.com/$REPO/releases/tag/$TAG_NAME"
+
+UPDATE_AVAILABLE="false"
+if [ -n "$TARGET_TAG" ] && [ "$LATEST_VERSION" != "$CURRENT_VERSION" ]; then
+	UPDATE_AVAILABLE="true"
+elif version_lt "$CURRENT_VERSION" "$LATEST_VERSION"; then
+	UPDATE_AVAILABLE="true"
+fi
+
+if [ "$MODE" = "check" ]; then
+	if [ "$AS_JSON" -eq 1 ]; then
+		printf '{"ok":true,"current_version":"%s","latest_version":"%s","tag":"%s","update_available":%s,"release_url":"%s","published_at":"%s"}\n' \
+			"$(json_escape "$CURRENT_VERSION")" \
+			"$(json_escape "$LATEST_VERSION")" \
+			"$(json_escape "$TAG_NAME")" \
+			"$UPDATE_AVAILABLE" \
+			"$(json_escape "$HTML_URL")" \
+			"$(json_escape "$PUBLISHED_AT")"
+	else
+		printf 'Installed version: %s\n' "$CURRENT_VERSION"
+		printf 'Latest version:    %s (%s)\n' "$LATEST_VERSION" "$TAG_NAME"
+		if [ "$UPDATE_AVAILABLE" = "true" ]; then
+			printf 'Update available! Run: shum-update --yes\n'
+		else
+			printf 'Shum is up to date.\n'
+		fi
+	fi
+	exit 0
+fi
+
+if [ "$UPDATE_AVAILABLE" != "true" ] && [ "$FORCE" -ne 1 ]; then
+	if [ "$AS_JSON" -eq 1 ]; then
+		printf '{"ok":true,"updated":false,"current_version":"%s","latest_version":"%s","tag":"%s","update_available":false,"message":"already up to date"}\n' \
+			"$(json_escape "$CURRENT_VERSION")" \
+			"$(json_escape "$LATEST_VERSION")" \
+			"$(json_escape "$TAG_NAME")"
+	else
+		printf 'Shum %s is already up to date.\n' "$CURRENT_VERSION"
+	fi
+	exit 0
+fi
+
+if [ "$ASSUME_YES" -ne 1 ] && [ "$AS_JSON" -ne 1 ]; then
+	printf 'Update Shum %s -> %s (%s)? [y/N] ' "$CURRENT_VERSION" "$LATEST_VERSION" "$TAG_NAME"
+	read -r answer || answer="n"
+	case "$answer" in
+		y|Y|yes|YES) ;;
+		*)
+			printf 'Cancelled.\n'
+			exit 0
+			;;
+	esac
+fi
+
+PKG_MGR=""
+if command -v apk >/dev/null 2>&1; then
+	PKG_MGR="apk"
+	SHUM_PKG="shum-${LATEST_VERSION}-${ARCH}.apk"
+	LUCI_PKG="luci-app-shum-${LATEST_VERSION}-all.apk"
+elif command -v opkg >/dev/null 2>&1; then
+	PKG_MGR="opkg"
+	SHUM_PKG="shum-${LATEST_VERSION}-${ARCH}.ipk"
+	LUCI_PKG="luci-app-shum-${LATEST_VERSION}-${ARCH}.ipk"
+else
+	json_error "neither apk nor opkg package manager found on system"
+fi
+
+LUCI_INSTALLED=0
+if [ "$PKG_MGR" = "apk" ]; then
+	apk info -e luci-app-shum >/dev/null 2>&1 && LUCI_INSTALLED=1 || true
+else
+	opkg status luci-app-shum 2>/dev/null | grep -q "Status:.*installed" && LUCI_INSTALLED=1 || true
+fi
+[ -f /usr/libexec/rpcd/luci.shum ] && LUCI_INSTALLED=1
+
+SUMS_FILE="$TMP_DIR/SHA256SUMS"
+if ! http_fetch "$DL_BASE/$TAG_NAME/SHA256SUMS" "$SUMS_FILE" || [ ! -s "$SUMS_FILE" ]; then
+	json_error "failed to download SHA256SUMS for $TAG_NAME"
+fi
+
+verify_asset() {
+	fname="$1"
+	fpath="$2"
+	expected=$(awk -v f="$fname" '
+		$2 == f || $2 == ("*" f) || $2 == ("aarch64/" f) || $2 == ("*aarch64/" f) {
+			print tolower($1); exit
+		}
+	' "$SUMS_FILE")
+	[ -n "$expected" ] || json_error "checksum for $fname not found in SHA256SUMS"
+	actual=$(sha256sum "$fpath" | awk '{print tolower($1)}')
+	[ "$actual" = "$expected" ] || json_error "SHA-256 mismatch for $fname (expected $expected, got $actual)"
+}
+
+SHUM_PATH="$TMP_DIR/$SHUM_PKG"
+[ "$AS_JSON" -eq 1 ] || printf 'Downloading %s...\n' "$SHUM_PKG"
+http_fetch "$DL_BASE/$TAG_NAME/$SHUM_PKG" "$SHUM_PATH" || json_error "failed to download $SHUM_PKG"
+verify_asset "$SHUM_PKG" "$SHUM_PATH"
+
+INSTALL_FILES="$SHUM_PATH"
+if [ "$LUCI_INSTALLED" -eq 1 ]; then
+	LUCI_PATH="$TMP_DIR/$LUCI_PKG"
+	[ "$AS_JSON" -eq 1 ] || printf 'Downloading %s...\n' "$LUCI_PKG"
+	http_fetch "$DL_BASE/$TAG_NAME/$LUCI_PKG" "$LUCI_PATH" || json_error "failed to download $LUCI_PKG"
+	verify_asset "$LUCI_PKG" "$LUCI_PATH"
+	INSTALL_FILES="$INSTALL_FILES $LUCI_PATH"
+fi
+
+# Preserve existing user configuration across package upgrades
+BACKUP_DIR="$TMP_DIR/backup"
+mkdir -p "$BACKUP_DIR"
+[ -f /etc/config/shum ] && cp -p /etc/config/shum "$BACKUP_DIR/shum.uci"
+if [ -d /etc/shum/lists ]; then
+	mkdir -p "$BACKUP_DIR/lists"
+	for f in list-general-user.txt list-exclude-user.txt ipset-exclude-user.txt tg-cidrs.txt; do
+		[ -f "/etc/shum/lists/$f" ] && cp -p "/etc/shum/lists/$f" "$BACKUP_DIR/lists/$f"
+	done
+fi
+
+[ "$AS_JSON" -eq 1 ] || printf 'Installing packages via %s...\n' "$PKG_MGR"
+# shellcheck disable=SC2086
+if [ "$PKG_MGR" = "apk" ]; then
+	apk add --allow-untrusted $INSTALL_FILES >/dev/null 2>&1 || json_error "apk add failed"
+else
+	opkg install --force-overwrite $INSTALL_FILES >/dev/null 2>&1 || json_error "opkg install failed"
+fi
+
+# Restore user config if package manager replaced it
+if [ -f "$BACKUP_DIR/shum.uci" ]; then
+	cp -p "$BACKUP_DIR/shum.uci" /etc/config/shum
+fi
+if [ -d "$BACKUP_DIR/lists" ]; then
+	mkdir -p /etc/shum/lists
+	for f in "$BACKUP_DIR/lists/"*; do
+		[ -f "$f" ] && cp -p "$f" "/etc/shum/lists/$(basename "$f")"
+	done
+fi
+
+if [ -x /etc/init.d/shum ] && [ "$(uci -q get shum.global.enabled 2>/dev/null || echo 0)" = "1" ]; then
+	/etc/init.d/shum restart >/dev/null 2>&1 || true
+fi
+if [ -x /etc/init.d/rpcd ] && [ "$LUCI_INSTALLED" -eq 1 ]; then
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+fi
+
+NEW_VERSION=$(detect_current_version)
+if [ "$AS_JSON" -eq 1 ]; then
+	printf '{"ok":true,"updated":true,"previous_version":"%s","current_version":"%s","tag":"%s"}\n' \
+		"$(json_escape "$CURRENT_VERSION")" \
+		"$(json_escape "$NEW_VERSION")" \
+		"$(json_escape "$TAG_NAME")"
+else
+	printf 'Updated Shum %s -> %s.\n' "$CURRENT_VERSION" "$NEW_VERSION"
+fi

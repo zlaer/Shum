@@ -336,23 +336,47 @@ fn apply_nft(path: &std::path::Path) -> Result<()> {
         .arg(path)
         .status()
         .context("applying generated nftables rules")?;
-    if !status.success() {
-        anyhow::bail!("nft -f {} exited with {status}", path.display());
+    if status.success() {
+        return Ok(());
     }
-    Ok(())
+
+    // If OpenWrt fw4 has not yet created `table inet fw4` (or `dstnat`),
+    // apply the standalone `shum_zapret` + `shum_tg` tables without `add rule inet fw4 dstnat`
+    // so transparent interception and DPI bypass still come up cleanly.
+    if let Ok(content) = std::fs::read_to_string(path) {
+        let filtered: String = content
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("add rule inet fw4 dstnat "))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        if filtered != content {
+            let fallback_path = path.with_extension("nofw4.nft");
+            if shumd::atomic_write(&fallback_path, filtered.as_bytes()).is_ok() {
+                let fb_status = StdCommand::new("nft").arg("-f").arg(&fallback_path).status();
+                let _ = std::fs::remove_file(&fallback_path);
+                if let Ok(st) = fb_status {
+                    if st.success() {
+                        warn!(
+                            "inet fw4 dstnat unavailable; applied standalone shum_tg + shum_zapret tables"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    anyhow::bail!("nft -f {} exited with {status}", path.display());
 }
 
 fn remove_managed_nft() {
-    let _ = StdCommand::new("nft")
-        .args(["delete", "table", "inet", "shum_zapret"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = StdCommand::new("nft")
-        .args(["delete", "table", "inet", "shum_disabled"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    for table in ["shum_zapret", "shum_tg", "shum_disabled"] {
+        let _ = StdCommand::new("nft")
+            .args(["delete", "table", "inet", table])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     if let Ok(existing) = StdCommand::new("nft")
         .args(["-a", "list", "chain", "inet", "fw4", "dstnat"])
         .output()

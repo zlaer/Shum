@@ -15,6 +15,7 @@ return view.extend({
 		const root = E('div', { 'class': 'cbi-map' });
 		const update = function(value) {
 			const fields = [
+				[ 'Version', value.version || 'unknown' ],
 				[ 'Service', value.running ? 'Running' : 'Stopped' ],
 				[ 'nfqws2', value.nfqws2_running ? ('Running (PID ' + (value.nfqws2_pid || '?') + ')') : 'Stopped' ],
 				[ 'tg_proxy', value.tg_proxy_running ? 'Running' : 'Stopped' ],
