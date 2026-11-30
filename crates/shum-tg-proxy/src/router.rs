@@ -335,6 +335,16 @@ pub async fn handle_transparent_conn(
     .await;
 }
 
+/// Closes a client socket with an RST. A redirected Telegram connection that we
+/// cannot serve must fail fast: a polite FIN makes the app wait for its own
+/// timeout, which the user perceives as the tunnel "hanging".
+fn reset_client(client: tokio::net::TcpStream) {
+    // SO_LINGER=0 turns close() into an RST, so the client retries immediately.
+    let sock = socket2::SockRef::from(&client);
+    let _ = sock.set_linger(Some(std::time::Duration::ZERO));
+    drop(client);
+}
+
 async fn passthrough_stream(
     mut client: TcpStream,
     peeked: Vec<u8>,
@@ -362,17 +372,28 @@ async fn passthrough_stream(
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             metrics.inc_errors();
-            metrics.log(
-                LogLevel::Debug,
-                "passthrough",
-                format!("passthrough connect to {orig_dst} failed: {e}"),
-            );
-            let _ = client.shutdown().await;
+            metrics.inc_passthrough_error();
+            if metrics.log_throttled("passthrough_connect", Duration::from_secs(5)) {
+                metrics.log(
+                    LogLevel::Info,
+                    "passthrough",
+                    format!("passthrough connect to {orig_dst} failed: {e}"),
+                );
+            }
+            reset_client(client);
             return;
         }
         Err(_) => {
             metrics.inc_errors();
-            let _ = client.shutdown().await;
+            metrics.inc_passthrough_error();
+            if metrics.log_throttled("passthrough_connect", Duration::from_secs(5)) {
+                metrics.log(
+                    LogLevel::Info,
+                    "passthrough",
+                    format!("passthrough connect to {orig_dst} timed out"),
+                );
+            }
+            reset_client(client);
             return;
         }
     };
@@ -382,6 +403,7 @@ async fn passthrough_stream(
         metrics.add_bytes_in(None, peeked.len() as u64);
         if upstream.write_all(&peeked).await.is_err() || upstream.flush().await.is_err() {
             metrics.inc_errors();
+            metrics.inc_passthrough_error();
             return;
         }
     }

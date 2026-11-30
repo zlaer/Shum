@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,18 @@ const WS_FRONTED_TIMEOUT: Duration = Duration::from_millis(2500);
 const WS_TARGET_FIRST_COOLDOWN: Duration = Duration::from_secs(5);
 /// A pooled socket is only reused if it is still readable/idle this quickly.
 const WS_POOL_PROBE_TIMEOUT: Duration = Duration::from_millis(30);
+/// Sessions that die this soon never served the client: the dial path itself is
+/// being reset by the DPI, not the app.
+const WS_EARLY_DEATH: Duration = Duration::from_secs(2);
+/// A session that lives this long proves the current dial variant works.
+const WS_HEALTHY_SESSION: Duration = Duration::from_secs(30);
+/// After an early death the client's next connection must not land on the same
+/// dying path, so tier-1 steps aside. The window doubles per consecutive strike.
+const WS_TIER_SKIP: Duration = Duration::from_secs(60);
+/// How long the cascade skips tier-1 after repeated early deaths (doubles on
+/// every repeat, up to the cap below).
+const WS_TIER_COOLDOWN: Duration = Duration::from_secs(60);
+const WS_TIER_COOLDOWN_MAX: Duration = Duration::from_secs(1800);
 /// Repeated timeouts on the same target IP mean a real blackhole.
 const WS_TARGET_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(30);
 const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
@@ -196,6 +208,9 @@ pub struct TransportManager {
     ws_pool: Mutex<HashMap<PoolKey, WsPoolEntry>>,
     ws_ip_cooldowns: StdMutex<HashMap<IpAddr, WsIpCooldown>>,
     try_fronting_first: AtomicBool,
+    ws_early_death_direct: AtomicU32,
+    ws_early_death_fronted: AtomicU32,
+    ws_tier_until: StdMutex<Option<Instant>>,
 
     // Tier 2 & 3: CfH2 + CfWs balancer & cooldowns
     cf_domains: Vec<String>,
@@ -265,6 +280,9 @@ impl TransportManager {
             ws_pool: Mutex::new(HashMap::new()),
             ws_ip_cooldowns: StdMutex::new(HashMap::new()),
             try_fronting_first: AtomicBool::new(false),
+            ws_early_death_direct: AtomicU32::new(0),
+            ws_early_death_fronted: AtomicU32::new(0),
+            ws_tier_until: StdMutex::new(None),
             cf_domains,
             cf_sticky_dc: Mutex::new(sticky),
             cf_ws_cooldowns: Mutex::new(HashMap::new()),
@@ -322,6 +340,12 @@ impl TransportManager {
     // Tier 1: Direct WsPool + Domain Fronting
     // -----------------------------------------------------------------------
     pub async fn acquire_ws(self: &Arc<Self>, key: PoolKey) -> Option<(RawWebSocket, bool)> {
+        // After repeated early session deaths direct WS is taken out of rotation
+        // so the Cloudflare tiers, which survive this DPI, carry the session.
+        if self.ws_tier_in_cooldown() {
+            self.metrics.inc_pool_miss();
+            return None;
+        }
         let max_age = Duration::from_secs(self.cfg.max_age_secs.max(10));
         let now = Instant::now();
 
@@ -445,7 +469,7 @@ impl TransportManager {
     }
 
     fn schedule_ws_refill(self: &Arc<Self>, key: PoolKey) {
-        if self.cfg.pool_size == 0 {
+        if self.cfg.pool_size == 0 || self.ws_tier_in_cooldown() {
             return;
         }
         let this = Arc::clone(self);
@@ -653,6 +677,106 @@ impl TransportManager {
                 strikes,
             },
         );
+    }
+
+    fn ws_tier_in_cooldown(&self) -> bool {
+        let guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
+        guard.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Feeds a finished tier-1 session back into transport selection.
+    ///
+    /// A session that dies right after the handshake means the dial variant
+    /// (direct or fronted SNI) is being reset upstream — something a dial-time
+    /// failure never reveals, so without this feedback the proxy keeps handing
+    /// sessions to a path that the DPI kills 200 ms later.
+    ///
+    /// `upstream_end` is true when the *upstream* half ended the session. A DPI
+    /// kill arrives as a plain EOF with no TLS close_notify, which is reported
+    /// as a clean `UpstreamClosed` rather than an error, so both count as
+    /// evidence; only client-initiated hangs-up are ignored.
+    pub async fn note_ws_session_end(
+        self: &Arc<Self>,
+        fronted: bool,
+        alive: Duration,
+        upstream_end: bool,
+        metrics: &TgProxyMetrics,
+    ) {
+        if alive >= WS_HEALTHY_SESSION {
+            // A session that survived proves the current path; forget the past.
+            self.ws_early_death_direct.store(0, Ordering::Relaxed);
+            self.ws_early_death_fronted.store(0, Ordering::Relaxed);
+            let mut guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = None;
+            return;
+        }
+        if !upstream_end || alive >= WS_EARLY_DEATH {
+            return;
+        }
+
+        let counter = if fronted {
+            &self.ws_early_death_fronted
+        } else {
+            &self.ws_early_death_direct
+        };
+        let strikes = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+
+        // Bench tier-1 for a window that doubles per consecutive strike, so the
+        // user sees at most one drop per window instead of a reconnecting storm.
+        let factor = 1u64 << (strikes.saturating_sub(1)).min(5);
+        let window = (WS_TIER_SKIP.saturating_mul(factor as u32)).min(WS_TIER_COOLDOWN_MAX);
+        {
+            let mut guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
+            let until = Instant::now() + window;
+            if guard.is_none_or(|current| current < until) {
+                *guard = Some(until);
+            }
+        }
+
+        // Second strike on the plain variant: hide the blocked name behind a
+        // fronting SNI before giving up on tier-1 entirely.
+        if !fronted && strikes == 2 && !self.try_fronting_first.load(Ordering::Relaxed) {
+            self.try_fronting_first.store(true, Ordering::Relaxed);
+            self.drop_idle_ws_pool().await;
+            metrics.log(
+                LogLevel::Info,
+                "ws_pool",
+                format!(
+                    "direct WS sessions die after {:.0} ms; switching to domain fronting",
+                    alive.as_millis()
+                ),
+            );
+        }
+
+        self.drop_idle_ws_pool().await;
+        metrics.log(
+            LogLevel::Info,
+            "ws_pool",
+            format!(
+                "tier-1 WS session died after {:.0} ms ({}); routing to Cloudflare tiers for {} s",
+                alive.as_millis(),
+                if fronted { "fronted" } else { "direct" },
+                window.as_secs()
+            ),
+        );
+    }
+
+    /// Closes idle pooled sockets after a dial-variant switch, so refills use
+    /// the new variant instead of handing out sockets from the old one.
+    async fn drop_idle_ws_pool(&self) {
+        let drained: Vec<RawWebSocket> = {
+            let mut guard = self.ws_pool.lock().await;
+            let mut out = Vec::new();
+            for entry in guard.values_mut() {
+                while let Some((ws, _, _)) = entry.idle.pop_front() {
+                    out.push(ws);
+                }
+            }
+            out
+        };
+        for ws in drained {
+            tokio::spawn(async move { ws.close().await });
+        }
     }
 
     fn clear_ws_ip_cooldown(&self, ip: IpAddr) {
