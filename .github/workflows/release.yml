@@ -67,6 +67,7 @@ jobs:
             case "$a" in
               --target=*) continue ;;
               --target) skip=1; continue ;;
+              -Wl,--fix-cortex-a53-843419|--fix-cortex-a53-843419) continue ;;
             esac
             args+=("$a")
           done
