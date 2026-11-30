@@ -56,10 +56,29 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/zigbin
-          printf '#!/bin/sh\nexec zig cc -target aarch64-linux-musl "$@"\n' > /tmp/zigbin/aarch64-linux-musl-gcc
+          # zig does not know Rust's "-unknown-linux-musl" triples, so drop the
+          # explicit --target that cc-rs passes and pin the musl one ourselves.
+          cat > /tmp/zigbin/zigcc <<'WRAP'
+          #!/bin/bash
+          args=()
+          skip=0
+          for a in "$@"; do
+            if [ "$skip" = "1" ]; then skip=0; continue; fi
+            case "$a" in
+              --target=*) continue ;;
+              --target) skip=1; continue ;;
+            esac
+            args+=("$a")
+          done
+          exec zig cc -target aarch64-linux-musl "${args[@]}"
+          WRAP
+          sed -i 's/^          //' /tmp/zigbin/zigcc
+          chmod +x /tmp/zigbin/zigcc
           printf '#!/bin/sh\nexec zig ar "$@"\n' > /tmp/zigbin/aarch64-linux-musl-ar
-          cp /tmp/zigbin/aarch64-linux-musl-gcc /tmp/zigbin/aarch64-unknown-linux-musl-gcc
-          chmod +x /tmp/zigbin/*
+          chmod +x /tmp/zigbin/aarch64-linux-musl-ar
+          ln -sf /tmp/zigbin/zigcc /tmp/zigbin/aarch64-linux-musl-gcc
+          ln -sf /tmp/zigbin/zigcc /tmp/zigbin/aarch64-unknown-linux-musl-gcc
+          /tmp/zigbin/aarch64-linux-musl-gcc --version
 
       - name: Build aarch64 packages
         env:
