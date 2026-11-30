@@ -9,7 +9,59 @@ permissions:
   contents: write
 
 jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-e2e-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build host binaries
+        run: |
+          set -o pipefail
+          cargo fetch --locked
+          cargo build --locked 2>&1 | tee -a /tmp/e2e.log
+
+      - name: Python deps
+        run: pip install --break-system-packages cryptography
+
+      - name: Offline E2E suite
+        run: |
+          set -o pipefail
+          python3 tests/e2e/run_e2e.py --mode offline 2>&1 | tee -a /tmp/e2e.log
+
+      - name: Report failure log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -s /tmp/e2e.log || echo "no captured output" > /tmp/e2e.log
+          mkdir -p /tmp/report-e2e
+          cp /tmp/e2e.log /tmp/report-e2e/e2e-failure.log
+          cd /tmp/report-e2e
+          git init -q .
+          git -c user.email=ci@shum -c user.name=ci add e2e-failure.log
+          git -c user.email=ci@shum -c user.name=ci commit -q -m "[skip ci] e2e failure log"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:refs/heads/ci-e2e-log
+
   build:
+    needs: e2e
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
