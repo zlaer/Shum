@@ -1815,10 +1815,14 @@ def test_t2_f06_02_reserved_obfs2_prefixes_not_parsed_as_mtproto(ctx: TestContex
             time.sleep(0.01)
         assert_false(
             any(c.valid for c in dc.connections[before:]),
-            f"probe #{idx} {p[:8].hex()} produced a valid MTProto DC session: "
+            f"probe #{idx} sent {p.hex()} and produced a valid MTProto DC session: "
             f"{dc.connections[before:]}",
         )
-    assert_false(any(c.valid for c in dc.connections), "Reserved probes must not produce valid MTProto DC sessions")
+    time.sleep(1.0)
+    assert_false(
+        any(c.valid for c in dc.connections),
+        f"Reserved probes must not produce valid MTProto DC sessions: {dc.connections}",
+    )
 
 
 def test_t2_f06_03_corrupted_tag_and_dd_secret_rejected_in_raw_mode(ctx: TestContext) -> None:
