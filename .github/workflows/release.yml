@@ -115,6 +115,21 @@ jobs:
           git -c user.email=ci@shum -c user.name=ci commit -q -m "[skip ci] failure log"
           git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:refs/heads/ci-failure-log
 
+      - name: Commit dist back
+        if: success()
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          git config user.email ci@shum
+          git config user.name ci
+          git add -f dist
+          if git diff --cached --quiet; then
+            echo "dist already up to date"
+            exit 0
+          fi
+          git commit -q -m "[skip ci] dist ${VERSION}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
