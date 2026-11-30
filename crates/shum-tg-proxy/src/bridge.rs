@@ -46,6 +46,24 @@ pub struct ClientBridgeContext<S> {
     pub clt_enc: Option<Aes256Ctr>,
 }
 
+/// Idle keepalive for an established upstream WebSocket. Mobile clients keep
+/// one long-lived session; if the tunnel reaps an idle upgrade the client has to
+/// reconnect, which shows up as Telegram blinking "connecting".
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Keepalive period, overridable through `SHUM_TG_WS_KEEPALIVE_SECS` (E2E).
+fn ws_keepalive_interval() -> Duration {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<Duration> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("SHUM_TG_WS_KEEPALIVE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .map_or(WS_KEEPALIVE_INTERVAL, Duration::from_secs)
+    })
+}
+
 /// Routes an authenticated MTProto client session through the workerless 4-tier transport hierarchy:
 /// 1) Direct `WsPool` (+ Domain Fronting)
 /// 2) `CfH2Pool` (for `is_media` + `!is_test_dc` when eligible)
@@ -69,12 +87,21 @@ where
     };
 
     // Tier 1: Direct WsPool + Domain Fronting
-    if let Some((ws, fronted)) = tm.acquire_ws(key).await {
+    //
+    // A pooled socket can already be dead (Cloudflare/ISP drop idle WS), in
+    // which case the first frame write fails. Retry once with a freshly dialled
+    // connection so the session stays on the fastest tier instead of dropping
+    // to a slower or blocked one, which the client renders as a reconnect blip.
+    let mut ws_attempt = tm.acquire_ws(key).await.map(|(ws, fronted)| (ws, fronted, false));
+    loop {
+        let Some((ws, fronted, is_retry)) = ws_attempt.take() else {
+            break;
+        };
         let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
-        if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
+        let sent = tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
             .await
-            .is_ok_and(|r| r.is_ok())
-        {
+            .is_ok_and(|r| r.is_ok());
+        if sent {
             metrics.inc_ws();
             if fronted {
                 metrics.inc_front();
@@ -83,10 +110,11 @@ where
                 LogLevel::Info,
                 "bridge",
                 format!(
-                    "DC{}{} bridged via WSS (fronted={})",
+                    "DC{}{} bridged via WSS (fronted={}){}",
                     ctx.dc.dc_id,
                     if ctx.dc.is_media { " media" } else { "" },
-                    fronted
+                    fronted,
+                    if is_retry { " after fresh redial" } else { "" }
                 ),
             );
             let proto_tag = ctx.proto_tag;
@@ -102,6 +130,22 @@ where
             .await;
         }
         ws.close().await;
+        if is_retry {
+            break;
+        }
+        metrics.log(
+            LogLevel::Debug,
+            "ws_pool",
+            format!(
+                "DC{}{} pooled WS connection was dead; redialling",
+                ctx.dc.dc_id,
+                if ctx.dc.is_media { " media" } else { "" }
+            ),
+        );
+        ws_attempt = tm.connect_ws_fresh(key).await.ok().map(|(ws, fronted)| (ws, fronted, true));
+        if ws_attempt.is_none() {
+            break;
+        }
     }
 
     // Tier 2: Cloudflare H2 Media Pool
@@ -175,6 +219,7 @@ where
 
     metrics.record_dc_error(dc_key);
     metrics.inc_errors();
+    metrics.inc_setup_errors();
     // Without this the counters show "errors" with no way to tell which DC or
     // handshake was involved, which makes field reports undiagnosable.
     metrics.log(
@@ -287,6 +332,27 @@ where
         }
     });
 
+    let m_ka = metrics.clone();
+    let ws_w_ka = ws_write.clone();
+    let keepalive_interval = ws_keepalive_interval();
+    let keepalive_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(keepalive_interval).await;
+            let mut w = ws_w_ka.lock().await;
+            if w.is_closed() {
+                return;
+            }
+            if w.send_ping(b"shum").await.is_err() {
+                m_ka.log(
+                    LogLevel::Debug,
+                    "bridge",
+                    "upstream WS keepalive failed; closing session",
+                );
+                return;
+            }
+        }
+    });
+
     let m_down = metrics.clone();
     let down_task = tokio::spawn(async move {
         loop {
@@ -346,11 +412,14 @@ where
         }
     };
 
+    keepalive_task.abort();
+
     if let Err(ref e) = res {
         metrics.record_dc_error(dc_key);
         metrics.inc_errors();
+        metrics.inc_session_errors();
         metrics.log(
-            LogLevel::Debug,
+            LogLevel::Info,
             "bridge",
             format!("DC{} WS bridge ended with error: {e}", dc_key),
         );
@@ -433,11 +502,13 @@ where
     if let Ok(Err(e)) = r1 {
         metrics.record_dc_error(dc_key);
         metrics.inc_errors();
+        metrics.inc_session_errors();
         return Err(e);
     }
     if let Ok(Err(e)) = r2 {
         metrics.record_dc_error(dc_key);
         metrics.inc_errors();
+        metrics.inc_session_errors();
         return Err(e);
     }
     Ok(())
