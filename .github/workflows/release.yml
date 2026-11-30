@@ -194,27 +194,10 @@ jobs:
           set -euo pipefail
           VERSION=$(tr -d '[:space:]' < VERSION)
           TAG="v${VERSION}"
-          NOTES="Mobile Telegram stability, second pass.
-
-          The field logs show tier-1 sessions dying 100-600 ms after the handshake with
-          \"peer closed connection without sending TLS close_notify\": the dial succeeds, the
-          DPI then resets the TLS session, and every client reconnect was sent back into that
-          same dying path (65 TLS resets, 0 Cloudflare fallbacks in the same window).
-
-          - one early upstream death now benches direct WS for 60 s (doubling to 30 min per
-            consecutive strike), so the retry lands on the Cloudflare WS tier that survives
-          - a session that lives 30 s restores the fast path
-          - a second strike switches the dial variant to domain fronting
-          - client hang-ups no longer count against tier-1
-          - session outcomes are counted separately: session_close_client / session_close_upstream /
-            session_close_upstream_error / session_close_client_error, plus passthrough_errors
-          - new E2E T2-F06-10 (early death -> bench -> retry via Cloudflare)
-
-          Packages: shum-${VERSION}-aarch64_cortex-a53.ipk/.apk, luci-app-shum-${VERSION}-*.{ipk,apk}."
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "Shum ${VERSION}" --notes "$NOTES"
+            gh release edit "$TAG" --title "Shum ${VERSION}" --notes-file RELEASE_NOTES.md
             gh release upload "$TAG" dist/aarch64/SHA256SUMS dist/aarch64/*.ipk dist/aarch64/*.apk --clobber
           else
-            gh release create "$TAG" --title "Shum ${VERSION}" --notes "$NOTES" \
+            gh release create "$TAG" --title "Shum ${VERSION}" --notes-file RELEASE_NOTES.md \
               dist/aarch64/SHA256SUMS dist/aarch64/*.ipk dist/aarch64/*.apk
           fi
