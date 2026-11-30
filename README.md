@@ -90,16 +90,16 @@ packages and verify `SHA256SUMS` before installing.
 Copy the packages to the router and install them:
 
 ```sh
-scp dist/aarch64/shum-0.3.3-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
-scp dist/aarch64/luci-app-shum-0.3.3-all.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/shum-0.3.4-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/luci-app-shum-0.3.4-all.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
-apk add --allow-untrusted /tmp/shum-0.3.3-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.3.3-all.apk
+apk add --allow-untrusted /tmp/shum-0.3.4-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.3.4-all.apk
 ```
 
 For `opkg`-based images use the `.ipk` files instead:
 
 ```sh
-opkg install shum-0.3.3-aarch64_cortex-a53.ipk luci-app-shum-0.3.3-aarch64_cortex-a53.ipk
+opkg install shum-0.3.4-aarch64_cortex-a53.ipk luci-app-shum-0.3.4-aarch64_cortex-a53.ipk
 ```
 
 ## Updating on the router

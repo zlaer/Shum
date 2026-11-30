@@ -310,8 +310,15 @@ fetch_release_asset_progress() {
 	( fetch_release_asset "$prog_asset" "$prog_dest" ) &
 	prog_pid=$!
 	while kill -0 "$prog_pid" 2>/dev/null; do
-		prog_bytes=$(wc -c < "$prog_dest" 2>/dev/null | tr -d ' \t' || true)
-		case "$prog_bytes" in ''|*[!0-9]*) prog_bytes=0 ;; esac
+		# uclient-fetch only creates the output file once the response
+		# headers arrive, so the first seconds have nothing to measure.
+		# Redirections are handled by the shell and would print
+		# "can't open ...: no such file" on every tick regardless of 2>/dev/null.
+		prog_bytes=0
+		if [ -f "$prog_dest" ]; then
+			prog_bytes=$(wc -c < "$prog_dest" 2>/dev/null | tr -d ' \t' || true)
+			case "$prog_bytes" in ''|*[!0-9]*) prog_bytes=0 ;; esac
+		fi
 		state_write "{\"state\":\"downloading\",\"asset\":\"$(json_escape "$prog_asset")\",\"bytes\":$prog_bytes,\"completed\":$prog_done}"
 		sleep 1
 	done
@@ -329,6 +336,8 @@ fi
 verify_asset() {
 	fname="$1"
 	fpath="$2"
+	[ -f "$SUMS_FILE" ] || json_error "SHA256SUMS for $TAG_NAME is missing"
+	[ -f "$fpath" ] || json_error "$fname was not downloaded"
 	expected=$(awk -v f="$fname" '
 		$2 == f || $2 == ("*" f) || $2 == ("aarch64/" f) || $2 == ("*aarch64/" f) {
 			print tolower($1); exit
