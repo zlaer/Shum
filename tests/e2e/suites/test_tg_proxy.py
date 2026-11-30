@@ -657,6 +657,15 @@ def _obfs2_roundtrip_tcp(
                 return decoded[0]
 
 
+def _proxy_log_tail(proxy: "_ProxyInstance", lines: int = 60) -> str:
+    """Last log lines of the daemon, for failure diagnostics."""
+    path = proxy.stdout_path
+    if path is None or not path.is_file():
+        return "<no log>"
+    text = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(text[-lines:])
+
+
 def _ee_handshake_and_roundtrip(
     host: str,
     port: int,
@@ -1627,13 +1636,21 @@ def test_t2_f06_10_early_tier1_death_benches_direct_ws(ctx: TestContext) -> None
 
     # Give the proxy a moment to classify the death and bench tier-1.
     time.sleep(0.6)
-    echo = _obfs2_roundtrip_tcp(
-        *proxy.transparent_v4,
-        proto_tag=mtproto.PROTO_TAG_INTERMEDIATE,
-        dc_idx=2,
-        payload=payload,
-        timeout=5.0,
-    )
+    try:
+        echo = _obfs2_roundtrip_tcp(
+            *proxy.transparent_v4,
+            proto_tag=mtproto.PROTO_TAG_INTERMEDIATE,
+            dc_idx=2,
+            payload=payload,
+            timeout=5.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - surface daemon logs on failure
+        dying_conns = [(rec.status_returned, rec.host_header) for rec in dying.connections]
+        cf_conns = [(rec.status_returned, rec.host_header) for rec in cf.connections]
+        raise AssertionError(
+            f"{exc}; dying={dying_conns}; cf={cf_conns}\n"
+            f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
+        ) from exc
     assert_eq(echo, payload, "session after an early tier-1 death was not bridged")
     assert_true(
         any(rec.status_returned == 101 and rec.host_header == "kws2.cf-ws.example.com" for rec in cf.connections),

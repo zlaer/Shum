@@ -467,8 +467,14 @@ where
     // Only upstream failures say anything about the dial path; a client that
     // hangs up (or a malformed frame) must not steer transport selection.
     let upstream_failure = matches!(end, SessionEnd::UpstreamError | SessionEnd::UpstreamSendError);
+    // A DPI kill shows up as a plain upstream EOF, not an error, so both the
+    // clean close and the hard error are reported as upstream-side endings.
+    let upstream_end = matches!(
+        end,
+        SessionEnd::UpstreamClosed | SessionEnd::UpstreamError | SessionEnd::UpstreamSendError
+    );
     if let Some((tm, fronted)) = health {
-        tm.note_ws_session_end(fronted, elapsed, !upstream_failure, &metrics)
+        tm.note_ws_session_end(fronted, elapsed, upstream_end, &metrics)
             .await;
     }
     if matches!(
