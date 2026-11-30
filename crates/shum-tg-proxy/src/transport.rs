@@ -257,13 +257,29 @@ impl TransportManager {
             }
         } else {
             for dom in &cfg.cf_worker_domains {
-                let clean = dom.trim().to_string();
-                if !clean.is_empty() {
+                let clean = dom.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                if let Some((host_part, target_part)) = clean.split_once('=') {
+                    let host = host_part.trim().to_string();
+                    if !host.is_empty() {
+                        if let Ok(ep) = ParsedEndpoint::parse(target_part, 443, true) {
+                            workers.push(CfWorkerState {
+                                host,
+                                target_host: ep.host,
+                                target_port: ep.port,
+                                secure: ep.secure,
+                                exhausted_until: None,
+                            });
+                        }
+                    }
+                } else if let Ok(ep) = ParsedEndpoint::parse(clean, 443, true) {
                     workers.push(CfWorkerState {
-                        host: clean.clone(),
-                        target_host: clean,
-                        target_port: 443,
-                        secure: true,
+                        host: ep.host.clone(),
+                        target_host: ep.host,
+                        target_port: ep.port,
+                        secure: ep.secure,
                         exhausted_until: None,
                     });
                 }
@@ -326,9 +342,24 @@ impl TransportManager {
             .map(|r| r.ip)
     }
 
-    pub fn fallback_dst_for_dc(&self, dc: u16, is_test_dc: bool) -> Option<SocketAddr> {
+    pub fn fallback_dst_for_dc(
+        &self,
+        dc: u16,
+        is_test_dc: bool,
+        orig_dst: Option<SocketAddr>,
+    ) -> Option<SocketAddr> {
         if let Some(ep) = self.overrides.dc_tcp_endpoint {
             return Some(ep);
+        }
+        if let Some(orig) = orig_dst {
+            // Prefer exact IPv4 destination IP from transparent mode when it belongs to this DC
+            if let IpAddr::V4(v4) = orig.ip() {
+                if crate::mtproto::ip_to_dc(IpAddr::V4(v4))
+                    .is_some_and(|(mapped_dc, _)| mapped_dc == dc)
+                {
+                    return Some(SocketAddr::new(IpAddr::V4(v4), 443));
+                }
+            }
         }
         dc_default_ip(dc, is_test_dc).map(|ip| SocketAddr::new(IpAddr::V4(ip), 443))
     }
@@ -590,8 +621,9 @@ impl TransportManager {
         dc: u16,
         relay_dc_idx: i16,
         is_test_dc: bool,
+        orig_dst: Option<SocketAddr>,
     ) -> Option<(RawWebSocket, String)> {
-        let fallback_dst = self.fallback_dst_for_dc(dc, is_test_dc)?;
+        let fallback_dst = self.fallback_dst_for_dc(dc, is_test_dc, orig_dst)?;
         let count = {
             let guard = self.cf_workers.lock().await;
             guard.len()
@@ -606,7 +638,6 @@ impl TransportManager {
             .overrides
             .connect_timeout_override
             .unwrap_or(Duration::from_secs(10));
-        let check_hostname = self.overrides.cf_worker_endpoints.is_empty();
 
         for offset in 0..count {
             let idx = (start + offset) % count;
@@ -627,6 +658,8 @@ impl TransportManager {
             };
 
             let (host, target_host, target_port, secure) = candidate;
+            let check_hostname =
+                self.overrides.cf_worker_endpoints.is_empty() && host == target_host;
             match RawWebSocket::connect(
                 self.connector.as_ref(),
                 &self.tls,
@@ -1022,11 +1055,12 @@ impl TransportManager {
         &self,
         dc: u16,
         is_test_dc: bool,
+        orig_dst: Option<SocketAddr>,
     ) -> Option<(TcpStream, SocketAddr)> {
         if !self.cfg.tcp_fallback {
             return None;
         }
-        let dst = self.fallback_dst_for_dc(dc, is_test_dc)?;
+        let dst = self.fallback_dst_for_dc(dc, is_test_dc, orig_dst)?;
 
         {
             let mut guard = self.tcp_state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1202,13 +1236,15 @@ mod tests {
         let tm = TransportManager::new(cfg, ov, connector.clone(), tls, metrics);
 
         // Cancel call #1 mid-connect
-        let cancelled =
-            tokio::time::timeout(Duration::from_millis(30), tm.connect_tcp_fallback(2, false))
-                .await;
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(30),
+            tm.connect_tcp_fallback(2, false, None),
+        )
+        .await;
         assert!(cancelled.is_err(), "expected timeout cancellation");
 
         // Call #2 must NOT be locked out by st.connecting or 30s backoff
-        let res = tm.connect_tcp_fallback(2, false).await;
+        let res = tm.connect_tcp_fallback(2, false, None).await;
         assert!(res.is_some(), "expected recovery after mid-connect cancel");
         assert_eq!(connector.calls.load(Ordering::SeqCst), 2);
     }

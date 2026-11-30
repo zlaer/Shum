@@ -55,6 +55,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    Version {
+        #[arg(long)]
+        json: bool,
+    },
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -96,17 +110,21 @@ fn main() -> Result<()> {
         Command::Status { json: as_json } => {
             let cfg = shumd::load_config(&cli.config)?;
             let path = cfg.global.run_dir.join("status.json");
-            let value = if path.is_file() {
+            let mut value = if path.is_file() {
                 match fs::read_to_string(&path)
                     .ok()
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 {
                     Some(v) => v,
-                    None => json!({"running": false, "error": "status.json is malformed"}),
+                    None => json!({"version": shumd::VERSION, "running": false, "error": "status.json is malformed"}),
                 }
             } else {
                 serde_json::to_value(shumd::DaemonStatus::stopped(&cfg))?
             };
+            if let Some(obj) = value.as_object_mut() {
+                obj.entry("version")
+                    .or_insert_with(|| json!(shumd::VERSION));
+            }
             if as_json {
                 println!("{}", serde_json::to_string(&value)?);
             } else {
@@ -252,6 +270,59 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Version { json: as_json } => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "version": shumd::VERSION,
+                        "repository": env!("CARGO_PKG_REPOSITORY"),
+                    }))?
+                );
+            } else {
+                println!("{}", shumd::VERSION);
+            }
+        }
+        Command::Update {
+            check,
+            yes,
+            version,
+            json: as_json,
+        } => {
+            run_updater(check, yes, version.as_deref(), as_json)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_updater(
+    check: bool,
+    yes: bool,
+    target_version: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
+    use anyhow::Context;
+
+    let script = std::env::var_os("SHUM_UPDATE_SCRIPT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/shum-update"));
+    let mut cmd = StdCommand::new(&script);
+    if check {
+        cmd.arg("--check");
+    } else if yes {
+        cmd.arg("--yes");
+    }
+    if let Some(ver) = target_version {
+        cmd.arg("--version").arg(ver);
+    }
+    if as_json {
+        cmd.arg("--json");
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("calling {}", script.display()))?;
+    if !status.success() {
+        anyhow::bail!("{} exited with {status}", script.display());
     }
     Ok(())
 }

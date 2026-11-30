@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=shum
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
@@ -16,7 +16,7 @@ define Package/shum
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Shum DPI and Telegram network service
-  DEPENDS:=+nftables +kmod-nft-queue
+  DEPENDS:=+nftables +kmod-nft-queue +kmod-nft-nat
 endef
 
 define Package/shum/description
@@ -25,7 +25,7 @@ endef
 
 define Build/Prepare
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)
-	$(CP) $(PROJECT_ROOT)/Cargo.toml $(PROJECT_ROOT)/Cargo.lock $(PKG_BUILD_DIR)/
+	$(CP) $(PROJECT_ROOT)/VERSION $(PROJECT_ROOT)/Cargo.toml $(PROJECT_ROOT)/Cargo.lock $(PKG_BUILD_DIR)/
 	$(CP) $(PROJECT_ROOT)/crates $(PROJECT_ROOT)/vendor $(PROJECT_ROOT)/dist $(PROJECT_ROOT)/lua $(PKG_BUILD_DIR)/
 endef
 
@@ -38,6 +38,8 @@ define Package/shum/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/shumd $(1)/usr/bin/shumd
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/shumctl $(1)/usr/bin/shumctl
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dist/$(RUST_ARCH)/nfqws2 $(1)/usr/bin/nfqws2
+	$(INSTALL_BIN) ./files/shum-update $(1)/usr/bin/shum-update
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/VERSION $(1)/usr/share/shum/VERSION
 	$(INSTALL_CONF) ./files/shum.config $(1)/etc/config/shum
 	$(INSTALL_BIN) ./files/shum.init $(1)/etc/init.d/shum
 	$(INSTALL_BIN) ./files/90-shum $(1)/etc/hotplug.d/firewall/90-shum
