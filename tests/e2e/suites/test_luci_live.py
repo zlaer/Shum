@@ -59,9 +59,10 @@ RPCD_METHODS: tuple[str, ...] = (
     "version",
     "check_update",
     "update",
+    "update_status",
 )
 
-RPCD_READ_METHODS: tuple[str, ...] = ("status", "presets", "get_list", "logs", "version", "check_update")
+RPCD_READ_METHODS: tuple[str, ...] = ("status", "presets", "get_list", "logs", "version", "check_update", "update_status")
 RPCD_WRITE_METHODS: tuple[str, ...] = ("save_list", "action", "update")
 RPCD_ACTION_OPS: tuple[str, ...] = ("start", "stop", "restart", "reload", "apply")
 
@@ -524,13 +525,48 @@ def _handle_ubus_call(rpc_state: dict[str, Any], payload: Any) -> dict[str, Any]
                 }],
             }
         if fn == "update":
+            # Mirrors luci.shum: the RPC only starts a detached job; the view
+            # polls update_status until the job reports a terminal state.
             target = str(args.get("version", "") or rpc_state.get("latest_version", "0.3.0")).lstrip("v")
-            rpc_state["status"]["version"] = target
+            rpc_state["update_job"] = {"target": target, "polls": 0}
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": [0, {"ok": True, "updated": True, "current_version": target, "tag": f"v{target}"}],
+                "result": [0, {"ok": True, "started": True, "state": "starting", "tag": f"v{target}"}],
             }
+        if fn == "update_status":
+            job = rpc_state.get("update_job")
+            if not job:
+                state = rpc_state.get("update_state")
+                if state:
+                    return {"jsonrpc": "2.0", "id": req_id, "result": [0, dict(state, running=False)]}
+                return {"jsonrpc": "2.0", "id": req_id, "result": [0, {"ok": True, "state": "idle", "running": False}]}
+            job["polls"] += 1
+            if job["polls"] < 2:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": [0, {
+                        "ok": True,
+                        "state": "downloading",
+                        "running": True,
+                        "asset": f"shum-{job['target']}-aarch64_cortex-a53.apk",
+                        "bytes": 1048576,
+                    }],
+                }
+            rpc_state["status"]["version"] = job["target"]
+            done = {
+                "ok": True,
+                "state": "done",
+                "running": False,
+                "updated": True,
+                "previous_version": "0.2.0",
+                "current_version": job["target"],
+                "tag": f"v{job['target']}",
+            }
+            rpc_state["update_state"] = done
+            rpc_state.pop("update_job", None)
+            return {"jsonrpc": "2.0", "id": req_id, "result": [0, done]}
 
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method {obj}.{fn} not found"}}
 
@@ -986,6 +1022,9 @@ def _run_rpcd_script(
     *,
     input_text: Optional[str] = None,
     fake_shumctl_script: Optional[str] = None,
+    extra_bins: Optional[dict[str, str]] = None,
+    extra_env: Optional[dict[str, str]] = None,
+    timeout: float = 10.0,
 ) -> Optional[Any]:
     """Run luci.shum via sh or ucode if available on host PATH; returns None if host lacks sh/ucode."""
     first_line = rpcd_path.read_text(encoding="utf-8", errors="replace").splitlines()[0]
@@ -1003,8 +1042,13 @@ def _run_rpcd_script(
         sc = bin_dir / "shumctl"
         sc.write_text(fake_shumctl_script, encoding="utf-8")
         sc.chmod(0o755)
+    for name, script in (extra_bins or {}).items():
+        b = bin_dir / name
+        b.write_text(script, encoding="utf-8")
+        b.chmod(0o755)
     env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
-    return ctx.run_cmd([interp, str(rpcd_path), *args], env=env, input_text=input_text, timeout=10.0)
+    env.update(extra_env or {})
+    return ctx.run_cmd([interp, str(rpcd_path), *args], env=env, input_text=input_text, timeout=timeout)
 
 
 # ===========================================================================
@@ -1583,7 +1627,8 @@ def test_t1_f16_07_overview_version_check_button_and_shum_update_script(ctx: Tes
       await new Promise(r => setTimeout(r, 50));
       if (updateBtn.style.display === 'none') throw new Error('Update now button did not become visible');
       updateBtn.click();
-      await new Promise(r => setTimeout(r, 50));
+      // The update RPC starts a background job, so the view polls update_status.
+      await new Promise(r => setTimeout(r, 2600));
       domText = renderedRoot.toText();
     """
     res = _run_js_in_node_luci_harness(ctx, views["overview.js"], base_url, action_hook=click_hook)
@@ -1592,6 +1637,8 @@ def test_t1_f16_07_overview_version_check_button_and_shum_update_script(ctx: Tes
     called_methods = [(c["object"], c["method"]) for c in rpc_state["calls"]]
     assert_in(("luci.shum", "check_update"), called_methods)
     assert_in(("luci.shum", "update"), called_methods)
+    assert_in(("luci.shum", "update_status"), called_methods)
+    assert_in("Updated to 9.9.9", res["domText"], "update polling never reported completion")
 
     # 3. Verify openwrt/shum/files/shum-update --check and --yes against a local mock release server
     updater = ctx.require_file("openwrt/shum/files/shum-update", "shum-update router script")
@@ -1659,11 +1706,13 @@ def test_t1_f16_07_overview_version_check_button_and_shum_update_script(ctx: Tes
         ctx.add_cleanup(lambda: (rel_srv.shutdown(), rel_srv.server_close()))
         rhost, rport = rel_srv.server_address
 
+        state_file = mock_dir / "state" / "state.json"
         u_env = {
             "PATH": f"{mock_bin}{os.pathsep}{os.environ.get('PATH', '')}",
             "SHUM_UPDATE_API_BASE": f"http://{rhost}:{rport}/repos",
             "SHUM_UPDATE_DL_BASE": f"http://{rhost}:{rport}/dl",
             "SHUM_UPDATE_ARCH": "aarch64_cortex-a53",
+            "SHUM_UPDATE_STATE": str(state_file),
         }
         chk = assert_cmd_ok(ctx.run_cmd([sh_bin, str(updater), "--check", "--json"], env=u_env))
         chk_j = ctx.artifacts.check_json_syntax(chk.stdout)
@@ -1671,12 +1720,172 @@ def test_t1_f16_07_overview_version_check_button_and_shum_update_script(ctx: Tes
         assert_eq(chk_j["current_version"], "0.1.0")
         assert_eq(chk_j["latest_version"], "0.2.0")
         assert_eq(chk_j["update_available"], True)
+        assert_true(not state_file.exists(), "a --check run must not publish update job state")
 
         upd = assert_cmd_ok(ctx.run_cmd([sh_bin, str(updater), "--yes", "--json"], env=u_env))
         upd_j = ctx.artifacts.check_json_syntax(upd.stdout)
         assert_eq(upd_j["ok"], True)
         assert_eq(upd_j["updated"], True)
         assert_eq(upd_j["current_version"], "0.2.0")
+
+        # The LuCI updater job polls this file while the install runs.
+        assert_true(state_file.exists(), "shum-update did not publish SHUM_UPDATE_STATE")
+        state_j = ctx.artifacts.check_json_syntax(state_file.read_text(encoding="utf-8"))
+        assert_eq(state_j["state"], "done", f"unexpected terminal state: {state_j}")
+        assert_eq(state_j["ok"], True)
+        assert_eq(state_j["current_version"], "0.2.0")
+        assert_eq(state_j["previous_version"], "0.1.0")
+
+        # A failed run must publish a terminal failure state, not a stale one.
+        state_file.unlink()
+        bad_env = dict(u_env)
+        bad_env["SHUM_UPDATE_API_BASE"] = "http://127.0.0.1:9/repos"
+        bad = ctx.run_cmd([sh_bin, str(updater), "--yes", "--json"], env=bad_env)
+        assert_true(bad.returncode != 0, "unreachable release API must fail the update")
+        fail_j = ctx.artifacts.check_json_syntax(state_file.read_text(encoding="utf-8"))
+        assert_eq(fail_j["state"], "failed", f"unexpected failure state: {fail_j}")
+        assert_eq(fail_j["ok"], False)
+        assert_true(bool(fail_j.get("error")), "failure state must carry an error message")
+
+
+def _fake_shum_update_script(run_dir: Path, *, check_delay: int = 0, update_delay: int = 1) -> str:
+    """Stand-in for /usr/bin/shum-update that honours SHUM_UPDATE_STATE."""
+    rd = shlex.quote(str(run_dir))
+    return f"""#!/bin/sh
+MODE=check
+for a in "$@"; do
+  case "$a" in
+    --check) MODE=check ;;
+    --update|--yes|-y) MODE=update ;;
+  esac
+done
+STATE="${{SHUM_UPDATE_STATE:-}}"
+write_state() {{
+  [ -n "$STATE" ] || return 0
+  mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
+  printf '%s\n' "$1" > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+}}
+if [ "$MODE" = "check" ]; then
+  echo "check-call" >> {rd}/check.calls
+  sleep {check_delay}
+  printf '{{"ok":true,"current_version":"0.2.0","latest_version":"0.3.0","tag":"v0.3.0","update_available":true}}\n'
+  exit 0
+fi
+echo "update-call" >> {rd}/update.calls
+write_state '{{"state":"downloading","asset":"shum-0.3.0-aarch64_cortex-a53.apk","bytes":1048576}}'
+sleep {update_delay}
+write_state '{{"state":"installing","tag":"v0.3.0"}}'
+sleep 1
+write_state '{{"state":"done","ok":true,"updated":true,"previous_version":"0.2.0","current_version":"0.3.0","tag":"v0.3.0"}}'
+printf '{{"ok":true,"updated":true,"previous_version":"0.2.0","current_version":"0.3.0","tag":"v0.3.0"}}\n'
+exit 0
+"""
+
+
+def _rpcd_update_env(ctx: TestContext, tag: str, script: str) -> tuple[Path, dict[str, str]]:
+    run_dir = ctx.tmp_dir / f"shum_update_run_{tag}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir, {
+        "SHUM_UPDATE_RUN_DIR": str(run_dir),
+        "SHUM_UPDATE_CHECK_TIMEOUT": "4",
+        "SHUM_UPDATE_CHECK_TTL": "120",
+    }
+
+
+def test_t1_f16_08_async_update_job_and_progress_polling(ctx: TestContext) -> None:
+    """The updater must never block an /ubus call: LuCI starts a job and polls."""
+    rpcd = _find_luci_rpcd(ctx)
+    run_dir, env = _rpcd_update_env(ctx, "async", "")
+    fake = _fake_shum_update_script(run_dir, update_delay=1)
+
+    started = _run_rpcd_script(
+        ctx, rpcd, ["call", "update"],
+        input_text='{"version":"0.3.0"}',
+        extra_bins={"shum-update": fake},
+        extra_env=env,
+    )
+    if started is None:
+        return
+    assert_cmd_ok(started, "luci.shum update failed to start the job")
+    started_json = ctx.artifacts.check_json_syntax(started.stdout)
+    assert_eq(started_json.get("ok"), True)
+    assert_eq(started_json.get("started"), True)
+    # The call must return promptly instead of waiting for the download.
+    assert_true(started.duration_ms < 5000, f"update RPC blocked for {started.duration_ms:.0f}ms")
+
+    state = None
+    for _ in range(40):
+        res = _run_rpcd_script(ctx, rpcd, ["call", "update_status"], input_text="{}",
+                               extra_bins={"shum-update": fake}, extra_env=env)
+        assert_cmd_ok(res, "luci.shum update_status failed")
+        state = ctx.artifacts.check_json_syntax(res.stdout)
+        assert_true("running" in state, f"update_status missing running flag: {state}")
+        if state.get("state") in ("done", "failed"):
+            break
+        time.sleep(0.5)
+
+    assert_true(state is not None, "update_status never returned a payload")
+    assert_eq(state.get("state"), "done", f"update job did not finish cleanly: {state}")
+    assert_eq(state.get("current_version"), "0.3.0")
+    assert_eq(state.get("running"), False)
+    assert_true((run_dir / "update.calls").exists(), "update job never executed shum-update")
+
+    # Installed version changed, so the cached release check must be dropped.
+    first = _run_rpcd_script(ctx, rpcd, ["call", "check_update"], input_text="{}",
+                             extra_bins={"shum-update": fake}, extra_env=env)
+    assert_cmd_ok(first, "luci.shum check_update failed after update")
+    first_json = ctx.artifacts.check_json_syntax(first.stdout)
+    assert_eq(first_json.get("ok"), True)
+    assert_true(first_json.get("cached") is not True, "check_update should not be cached after an update")
+
+    second = _run_rpcd_script(ctx, rpcd, ["call", "check_update"], input_text="{}",
+                              extra_bins={"shum-update": fake}, extra_env=env)
+    assert_cmd_ok(second, "luci.shum cached check_update failed")
+    second_json = ctx.artifacts.check_json_syntax(second.stdout)
+    assert_eq(second_json.get("cached"), True, "second check_update within TTL must hit the cache")
+
+
+def test_t2_f16_07_negative_update_single_flight_and_check_timeout(ctx: TestContext) -> None:
+    """A stuck GitHub API or a second click must not wedge rpcd or LuCI."""
+    rpcd = _find_luci_rpcd(ctx)
+    run_dir, env = _rpcd_update_env(ctx, "negative", "")
+
+    # 1. check_update must give up on its own instead of hitting the XHR timeout.
+    slow = _fake_shum_update_script(run_dir, check_delay=30)
+    env_slow = dict(env)
+    env_slow["SHUM_UPDATE_CHECK_TIMEOUT"] = "2"
+    t0 = time.time()
+    timed = _run_rpcd_script(ctx, rpcd, ["call", "check_update"], input_text="{}",
+                             extra_bins={"shum-update": slow}, extra_env=env_slow)
+    elapsed = time.time() - t0
+    assert_cmd_ok(timed, "luci.shum check_update crashed on a hanging release API")
+    timed_json = ctx.artifacts.check_json_syntax(timed.stdout)
+    assert_eq(timed_json.get("ok"), False)
+    assert_in("timed out", timed_json.get("error", ""), f"unexpected check error: {timed_json}")
+    assert_true(elapsed < 20.0, f"check_update returned no timeout error (took {elapsed:.1f}s)")
+
+    # 2. A second update click while a job runs must be rejected, not stacked.
+    run_dir2, env2 = _rpcd_update_env(ctx, "singleflight", "")
+    slow_update = _fake_shum_update_script(run_dir2, update_delay=6)
+    first = _run_rpcd_script(ctx, rpcd, ["call", "update"], input_text='{"version":"0.3.0"}',
+                             extra_bins={"shum-update": slow_update}, extra_env=env2)
+    assert_cmd_ok(first, "first update call failed")
+    assert_eq(ctx.artifacts.check_json_syntax(first.stdout).get("started"), True)
+
+    second = _run_rpcd_script(ctx, rpcd, ["call", "update"], input_text='{"version":"0.3.0"}',
+                              extra_bins={"shum-update": slow_update}, extra_env=env2)
+    assert_cmd_ok(second, "second update call crashed")
+    second_json = ctx.artifacts.check_json_syntax(second.stdout)
+    assert_eq(second_json.get("ok"), False, f"concurrent update must be rejected: {second_json}")
+    assert_in("in progress", second_json.get("error", ""))
+
+    # 3. An invalid version must be rejected before anything is spawned.
+    bad = _run_rpcd_script(ctx, rpcd, ["call", "update"], input_text='{"version":"../etc/passwd"}',
+                           extra_bins={"shum-update": slow_update}, extra_env=env2)
+    assert_cmd_ok(bad, "invalid version call crashed")
+    bad_json = ctx.artifacts.check_json_syntax(bad.stdout)
+    assert_eq(bad_json.get("ok"), False)
+    assert_in("invalid version", bad_json.get("error", ""))
 
 
 # ===========================================================================
@@ -2031,6 +2240,8 @@ def get_tests() -> list[TestCase]:
         TestCase("T2-F16-05", 2, "F16", "offline", "Negative: invalid domain/CIDR & save_list failure handling", test_t2_f16_05_negative_invalid_domain_cidr_and_save_list_error),
         TestCase("T2-F16-06", 2, "F16", "offline", "Menu-to-view & luci-app-shum package static asset consistency", test_t2_f16_06_menu_to_view_and_luci_package_asset_consistency),
         TestCase("T1-F16-07", 1, "F16", "offline", "Overview current version, check_update button & shum-update script", test_t1_f16_07_overview_version_check_button_and_shum_update_script),
+        TestCase("T1-F16-08", 1, "F16", "offline", "Async updater job: non-blocking update RPC, progress polling & check cache", test_t1_f16_08_async_update_job_and_progress_polling),
+        TestCase("T2-F16-07", 2, "F16", "offline", "Negative: update single-flight, invalid version & bounded check timeout", test_t2_f16_07_negative_update_single_flight_and_check_timeout),
 
         # F17 (6 Tier 1 + 6 Tier 2, live)
         TestCase("T1-F17-01", 1, "F17", "live", "Live router preflight, atomic snapshot & rollback health check", test_t1_f17_01_live_router_preflight_snapshot_and_rollback),
