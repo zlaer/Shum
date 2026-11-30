@@ -63,6 +63,16 @@ pub struct TgProxyStats {
     pub setup_errors: u64,
     /// Bridged sessions torn down by an IO/protocol error mid-flight.
     pub session_errors: u64,
+    /// Passthrough connections that could not be dialled directly (TSPU/ISP).
+    pub passthrough_errors: u64,
+    /// Session ended because the upstream closed the tunnel cleanly.
+    pub session_close_upstream: u64,
+    /// Session ended because the client went away (app closed / network change).
+    pub session_close_client: u64,
+    /// Session ended on an upstream IO/protocol error.
+    pub session_close_upstream_error: u64,
+    /// Session ended because the client socket failed mid-write.
+    pub session_close_client_error: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub pool_hits: u64,
@@ -96,6 +106,12 @@ pub struct TgProxyMetrics {
     pool_stale: AtomicU64,
     setup_errors: AtomicU64,
     session_errors: AtomicU64,
+    passthrough_errors: AtomicU64,
+    session_close_upstream: AtomicU64,
+    session_close_client: AtomicU64,
+    session_close_upstream_error: AtomicU64,
+    session_close_client_error: AtomicU64,
+    log_throttle: Mutex<BTreeMap<&'static str, std::time::Instant>>,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     pool_hits: AtomicU64,
@@ -132,6 +148,12 @@ impl TgProxyMetrics {
             pool_stale: AtomicU64::new(0),
             setup_errors: AtomicU64::new(0),
             session_errors: AtomicU64::new(0),
+            passthrough_errors: AtomicU64::new(0),
+            session_close_upstream: AtomicU64::new(0),
+            session_close_client: AtomicU64::new(0),
+            session_close_upstream_error: AtomicU64::new(0),
+            session_close_client_error: AtomicU64::new(0),
+            log_throttle: Mutex::new(BTreeMap::new()),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             pool_hits: AtomicU64::new(0),
@@ -212,6 +234,36 @@ impl TgProxyMetrics {
 
     pub fn inc_session_errors(&self) {
         self.session_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_passthrough_error(&self) {
+        self.passthrough_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records how a bridged session ended, so field reports can tell a dead
+    /// tunnel apart from the mobile client simply closing the session.
+    pub fn inc_session_close(&self, kind: &str) {
+        let counter = match kind {
+            "upstream" => &self.session_close_upstream,
+            "client" => &self.session_close_client,
+            "upstream_error" => &self.session_close_upstream_error,
+            _ => &self.session_close_client_error,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// True at most once per `every` for `key`; keeps the 1024-entry ring from
+    /// being flooded by a single repeated failure.
+    pub fn log_throttled(&self, key: &'static str, every: std::time::Duration) -> bool {
+        let mut guard = self.log_throttle.lock().unwrap_or_else(|p| p.into_inner());
+        let now = std::time::Instant::now();
+        match guard.get(key) {
+            Some(&last) if now.duration_since(last) < every => false,
+            _ => {
+                guard.insert(key, now);
+                true
+            }
+        }
     }
 
     pub fn inc_errors(&self) {
@@ -305,6 +357,13 @@ impl TgProxyMetrics {
             pool_stale: self.pool_stale.load(Ordering::Relaxed),
             setup_errors: self.setup_errors.load(Ordering::Relaxed),
             session_errors: self.session_errors.load(Ordering::Relaxed),
+            passthrough_errors: self.passthrough_errors.load(Ordering::Relaxed),
+            session_close_upstream: self.session_close_upstream.load(Ordering::Relaxed),
+            session_close_client: self.session_close_client.load(Ordering::Relaxed),
+            session_close_upstream_error: self
+                .session_close_upstream_error
+                .load(Ordering::Relaxed),
+            session_close_client_error: self.session_close_client_error.load(Ordering::Relaxed),
             bytes_in: self.bytes_in.load(Ordering::Relaxed),
             bytes_out: self.bytes_out.load(Ordering::Relaxed),
             pool_hits: self.pool_hits.load(Ordering::Relaxed),

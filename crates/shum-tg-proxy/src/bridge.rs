@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use aes::cipher::StreamCipher;
@@ -126,6 +126,7 @@ where
                 Some(MsgSplitter::new(proto_tag)),
                 dc_key,
                 metrics,
+                Some((tm.clone(), fronted)),
             )
             .await;
         }
@@ -189,6 +190,7 @@ where
                     Some(MsgSplitter::new(proto_tag)),
                     dc_key,
                     metrics,
+                    None,
                 )
                 .await;
             }
@@ -238,6 +240,44 @@ where
     Err(TgProxyError::TransportsExhausted { dc: ctx.dc.dc_id })
 }
 
+/// How a bridged session ended. Distinguishes the mobile client going away
+/// (normal) from the tunnel dying under it (the "blink" the user sees).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    ClientEof,
+    ClientReadError,
+    ClientWriteError,
+    UpstreamClosed,
+    UpstreamError,
+    UpstreamSendError,
+}
+
+impl SessionEnd {
+    fn counter_key(self) -> &'static str {
+        match self {
+            SessionEnd::ClientEof | SessionEnd::ClientReadError => "client",
+            SessionEnd::ClientWriteError => "client_error",
+            SessionEnd::UpstreamClosed => "upstream",
+            SessionEnd::UpstreamError | SessionEnd::UpstreamSendError => "upstream_error",
+        }
+    }
+
+    fn is_clean(self) -> bool {
+        matches!(self, SessionEnd::ClientEof | SessionEnd::UpstreamClosed)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            SessionEnd::ClientEof => "client_eof",
+            SessionEnd::ClientReadError => "client_read_error",
+            SessionEnd::ClientWriteError => "client_write_error",
+            SessionEnd::UpstreamClosed => "upstream_closed",
+            SessionEnd::UpstreamError => "upstream_error",
+            SessionEnd::UpstreamSendError => "upstream_send_error",
+        }
+    }
+}
+
 async fn bridge_ws_session<S>(
     ctx: ClientBridgeContext<S>,
     ws: RawWebSocket,
@@ -246,6 +286,9 @@ async fn bridge_ws_session<S>(
     mut splitter: Option<MsgSplitter>,
     dc_key: i16,
     metrics: Arc<TgProxyMetrics>,
+    /// Tier-1 feedback: (transport manager, fronted) so early deaths can steer
+    /// the next dial variant. `None` for tiers that do not share this path.
+    health: Option<(Arc<TransportManager>, bool)>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -285,21 +328,31 @@ where
 
     let m_up = metrics.clone();
     let ws_w_up = ws_write.clone();
+    let sess_in = Arc::new(AtomicU64::new(0));
+    let sess_out = Arc::new(AtomicU64::new(0));
+    let started = Instant::now();
+    let in_up = sess_in.clone();
     let up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
         loop {
-            let n = clt_read.read(&mut buf).await?;
+            let n = match clt_read.read(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => return SessionEnd::ClientReadError,
+            };
             if n == 0 {
                 if let Some(ref mut sp) = splitter {
                     if let Some(tail) = sp.flush() {
                         m_up.add_bytes_in(Some(dc_key), tail.len() as u64);
+                        in_up.fetch_add(tail.len() as u64, Ordering::Relaxed);
                         let mut w = ws_w_up.lock().await;
-                        w.send_binary(&tail).await?;
+                        if w.send_binary(&tail).await.is_err() {
+                            return SessionEnd::UpstreamSendError;
+                        }
                     }
                 }
                 let mut w = ws_w_up.lock().await;
                 w.close(1000).await;
-                return Ok::<(), TgProxyError>(());
+                return SessionEnd::ClientEof;
             }
 
             let mut plain = buf[..n].to_vec();
@@ -313,10 +366,11 @@ where
             let frames = match splitter {
                 Some(ref mut sp) => match sp.feed(&cipher, &plain) {
                     Ok(frames) => frames,
-                    Err(e) => {
+                    Err(_) => {
+                        // Malformed MTProto framing from the client.
                         let mut w = ws_w_up.lock().await;
                         w.close(1002).await;
-                        return Err(e);
+                        return SessionEnd::ClientReadError;
                     }
                 },
                 None => vec![cipher],
@@ -326,7 +380,10 @@ where
                 let mut w = ws_w_up.lock().await;
                 for frame in frames {
                     m_up.add_bytes_in(Some(dc_key), frame.len() as u64);
-                    w.send_binary(&frame).await?;
+                    in_up.fetch_add(frame.len() as u64, Ordering::Relaxed);
+                    if w.send_binary(&frame).await.is_err() {
+                        return SessionEnd::UpstreamSendError;
+                    }
                 }
             }
         }
@@ -354,24 +411,34 @@ where
     });
 
     let m_down = metrics.clone();
+    let out_down = sess_out.clone();
     let down_task = tokio::spawn(async move {
         loop {
-            match ws_read.recv_message().await? {
+            let msg = match ws_read.recv_message().await {
+                Ok(msg) => msg,
+                Err(_) => return SessionEnd::UpstreamError,
+            };
+            match msg {
                 Some(mut data) => {
                     if data.is_empty() {
                         continue;
                     }
                     m_down.add_bytes_out(Some(dc_key), data.len() as u64);
+                    out_down.fetch_add(data.len() as u64, Ordering::Relaxed);
                     tg_dec.apply_keystream(&mut data);
                     if let Some(ref mut enc) = clt_enc {
                         enc.apply_keystream(&mut data);
                     }
-                    clt_write.write_all(&data).await?;
-                    clt_write.flush().await?;
+                    if clt_write.write_all(&data).await.is_err() {
+                        return SessionEnd::ClientWriteError;
+                    }
+                    if clt_write.flush().await.is_err() {
+                        return SessionEnd::ClientWriteError;
+                    }
                 }
                 None => {
                     let _ = clt_write.shutdown().await;
-                    return Ok::<(), TgProxyError>(());
+                    return SessionEnd::UpstreamClosed;
                 }
             }
         }
@@ -380,52 +447,69 @@ where
     tokio::pin!(up_task);
     tokio::pin!(down_task);
 
-    let res = tokio::select! {
+    let end = tokio::select! {
         r = &mut up_task => {
-            match r {
-                Ok(Ok(())) => {
-                    // Client closed cleanly (half-close); allow downlink to drain briefly
-                    match tokio::time::timeout(Duration::from_secs(5), &mut down_task).await {
-                        Ok(Ok(res)) => res,
-                        _ => {
-                            down_task.abort();
-                            Ok(())
-                        }
-                    }
-                }
-                Ok(Err(e)) => {
-                    down_task.abort();
-                    Err(e)
-                }
-                Err(_) => {
-                    down_task.abort();
-                    Ok(())
-                }
-            }
+            let up_end = r.unwrap_or(SessionEnd::ClientReadError);
+            // Client finished (usually a clean half-close); let the downlink
+            // drain briefly, but report the client's own reason.
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut down_task).await;
+            down_task.abort();
+            up_end
         }
         r = &mut down_task => {
             up_task.abort();
-            match r {
-                Ok(inner) => inner,
-                Err(_) => Ok(()),
-            }
+            r.unwrap_or(SessionEnd::UpstreamError)
         }
     };
 
     keepalive_task.abort();
+    metrics.inc_session_close(end.counter_key());
 
-    if let Err(ref e) = res {
+    let elapsed = started.elapsed();
+    let bin = sess_in.load(Ordering::Relaxed);
+    let bout = sess_out.load(Ordering::Relaxed);
+    if let Some((tm, fronted)) = health {
+        tm.note_ws_session_end(fronted, elapsed, end.is_clean(), &metrics)
+            .await;
+    }
+    if matches!(
+        end,
+        SessionEnd::UpstreamError | SessionEnd::UpstreamSendError
+    ) {
         metrics.record_dc_error(dc_key);
         metrics.inc_errors();
         metrics.inc_session_errors();
         metrics.log(
             LogLevel::Info,
             "bridge",
-            format!("DC{} WS bridge ended with error: {e}", dc_key),
+            format!(
+                "DC{} WS tunnel died ({}) after {:.1}s, in={}B out={}B",
+                dc_key,
+                end.as_str(),
+                elapsed.as_secs_f64(),
+                bin,
+                bout
+            ),
         );
+        return Err(TgProxyError::WsProtocol(format!(
+            "upstream session ended: {}",
+            end.as_str()
+        )));
     }
 
-    res
+    metrics.log(
+        LogLevel::Debug,
+        "bridge",
+        format!(
+            "DC{} WS session ended ({}): {:.1}s, in={}B out={}B",
+            dc_key,
+            end.as_str(),
+            elapsed.as_secs_f64(),
+            bin,
+            bout
+        ),
+    );
+    Ok(())
 }
 
 async fn bridge_tcp_reencrypt<S>(
