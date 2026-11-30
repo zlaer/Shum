@@ -41,6 +41,11 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     cargo_args=(build --release --offline --target "$TARGET" -p shumd --bins)
     if [[ -n "${LINKER:-}" ]]; then
         export "CARGO_TARGET_${TARGET_ENV}_LINKER=$LINKER"
+        # A foreign linker already provides musl crt objects and libc; letting
+        # rustc add its self-contained copies duplicates crt1.o/_start_c.
+        if [[ -z "${RUSTFLAGS:-}" && "$TARGET" == *musl* ]]; then
+            export RUSTFLAGS="-C link-self-contained=no"
+        fi
     fi
     if [[ -n "${CC:-}" ]]; then
         export "CC_$(echo "$TARGET" | tr '-' '_')=$CC"
@@ -53,6 +58,10 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     fi
     ( cd "$REPO_ROOT" && cargo "${cargo_args[@]}" )
 fi
+
+# The C cross toolchain must not leak into host tooling (Go's APK packager
+# builds host binaries and would otherwise be handed the aarch64 compiler).
+unset CC AR CFLAGS CXX 2>/dev/null || true
 
 for bin in shumd shumctl; do
     if [[ ! -f "$BUILD_DIR/$bin" ]]; then

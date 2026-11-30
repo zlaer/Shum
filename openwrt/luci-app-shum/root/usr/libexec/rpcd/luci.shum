@@ -1,7 +1,7 @@
 #!/bin/sh
 # rpcd plugin for LuCI. Inputs are JSON and all external calls use fixed argv.
 
-methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"},"version":{},"check_update":{},"update":{"version":"String"}}'
+methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"},"version":{},"check_update":{},"update":{"version":"String"},"update_status":{}}'
 
 case "$1" in
 	list)
@@ -35,6 +35,56 @@ else
 	json_get() { printf '%s' "$payload" | jsonfilter -e "@.$1" 2>/dev/null; }
 	json_content_to_file() { printf '%s' "$payload" | jsonfilter -e '@.content' 2>/dev/null | sed '$d' >"$1"; }
 fi
+
+# ---------------------------------------------------------------------------
+# Update job plumbing
+#
+# Downloading two packages and installing them on a router takes minutes, which
+# is far longer than LuCI's 20s XHR timeout. The install therefore runs as a
+# detached background job that publishes progress to state.json, and the LuCI
+# view polls update_status instead of waiting on a blocking call.
+# ---------------------------------------------------------------------------
+UPDATE_DIR="${SHUM_UPDATE_RUN_DIR:-/var/run/shum-update}"
+CHECK_TTL="${SHUM_UPDATE_CHECK_TTL:-120}"
+CHECK_TIMEOUT="${SHUM_UPDATE_CHECK_TIMEOUT:-12}"
+
+json_escape() {
+	printf '%s' "${1-}" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+ensure_update_dir() {
+	mkdir -p "$UPDATE_DIR" 2>/dev/null && [ -w "$UPDATE_DIR" ] && return 0
+	UPDATE_DIR="/tmp/shum-update"
+	mkdir -p "$UPDATE_DIR" 2>/dev/null || true
+}
+
+job_running() {
+	[ -f "$UPDATE_DIR/update.pid" ] || return 1
+	job_pid=$(tr -dc '0-9' < "$UPDATE_DIR/update.pid" 2>/dev/null)
+	[ -n "$job_pid" ] || return 1
+	kill -0 "$job_pid" 2>/dev/null
+}
+
+read_state() {
+	[ -s "$UPDATE_DIR/state.json" ] || return 0
+	tr -d '\n' < "$UPDATE_DIR/state.json"
+}
+
+with_running_flag() {
+	# $1 = json object body, $2 = running flag (true/false), $3 = optional log tail
+	flag_body="$1"
+	run_flag="$2"
+	tail_text="${3-}"
+	case "$flag_body" in
+		*\}) flag_body=${flag_body%\}} ;;
+		*) flag_body='{"state":"unknown"' ;;
+	esac
+	if [ -n "$tail_text" ]; then
+		printf '%s,"running":%s,"log_tail":"%s"}\n' "$flag_body" "$run_flag" "$(json_escape "$tail_text")"
+	else
+		printf '%s,"running":%s}\n' "$flag_body" "$run_flag"
+	fi
+}
 
 case "$method" in
 	status)
@@ -98,31 +148,131 @@ case "$method" in
 		exec shumctl version --json
 		;;
 	check_update)
-		if command -v shum-update >/dev/null 2>&1; then
-			exec shum-update --check --json
-		else
+		if ! command -v shum-update >/dev/null 2>&1; then
 			printf '{"ok":false,"error":"shum-update is not installed"}\n'
-			exit 1
+			exit 0
 		fi
+		ensure_update_dir
+		now=$(date +%s)
+		if [ -s "$UPDATE_DIR/check.json" ] && [ -s "$UPDATE_DIR/check.ts" ]; then
+			stamp=$(tr -dc '0-9' < "$UPDATE_DIR/check.ts")
+			if [ -n "$stamp" ] && [ "$((now - stamp))" -ge 0 ] && [ "$((now - stamp))" -le "$CHECK_TTL" ]; then
+				cached_body=$(tr -d '\n' < "$UPDATE_DIR/check.json")
+				case "$cached_body" in
+					*\}) cached_body=${cached_body%\}} ;;
+					*) cached_body='{"ok":true' ;;
+				esac
+				printf '%s,"cached":true,"running":false}\n' "$cached_body"
+				exit 0
+			fi
+		fi
+		out="$UPDATE_DIR/check.out.$$"
+		: > "$out"
+		shum-update --check --json >"$out" 2>/dev/null &
+		check_pid=$!
+		waited=0
+		while kill -0 "$check_pid" 2>/dev/null && [ "$waited" -lt "$CHECK_TIMEOUT" ]; do
+			sleep 1
+			waited=$((waited + 1))
+			done
+		if kill -0 "$check_pid" 2>/dev/null; then
+			kill "$check_pid" 2>/dev/null || true
+			rm -f "$out"
+			printf '{"ok":false,"error":"version check timed out after %ss: GitHub API is unreachable from this router"}\n' "$CHECK_TIMEOUT"
+			exit 0
+		fi
+		if [ -s "$out" ] && grep -q '"ok":true' "$out"; then
+			cp -f "$out" "$UPDATE_DIR/check.json" 2>/dev/null || true
+			date +%s > "$UPDATE_DIR/check.ts" 2>/dev/null || true
+			with_running_flag "$(tr -d '\n' < "$out")" false
+			rm -f "$out"
+			exit 0
+		fi
+		err=$(sed -n 's/.*"error":"\([^"]*\)".*/\1/p' "$out" 2>/dev/null | sed -n '1p')
+		[ -n "$err" ] || err="version check failed"
+		rm -f "$out"
+		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$err")"
+		exit 0
 		;;
 	update)
 		target=$(json_get version)
-		if ! command -v shum-update >/dev/null 2>&1; then
-			printf '{"ok":false,"error":"shum-update is not installed"}\n'
-			exit 1
-		fi
 		case "$target" in
-			'')
-				exec shum-update --yes --json
-				;;
 			*[!A-Za-z0-9._-]*)
 				printf '{"ok":false,"error":"invalid version format"}\n'
-				exit 1
-				;;
-			*)
-				exec shum-update --yes --version "$target" --json
+				exit 0
 				;;
 		esac
+		updater=$(command -v shum-update 2>/dev/null || true)
+		if [ -z "$updater" ]; then
+			printf '{"ok":false,"error":"shum-update is not installed"}\n'
+			exit 0
+		fi
+		ensure_update_dir
+		if job_running; then
+			printf '{"ok":false,"state":"running","error":"update already in progress"}\n'
+			exit 0
+		fi
+		# Run a private copy: the package manager replaces /usr/bin/shum-update
+		# while this very upgrade is executing.
+		runner="$UPDATE_DIR/shum-update.sh"
+		rm -f "$runner"
+		if ! cp -f "$updater" "$runner" 2>/dev/null; then
+			printf '{"ok":false,"error":"cannot stage updater script"}\n'
+			exit 0
+		fi
+		chmod 0755 "$runner" 2>/dev/null || true
+		rm -f "$UPDATE_DIR/state.json" "$UPDATE_DIR/check.json" "$UPDATE_DIR/check.ts" "$UPDATE_DIR/update.pid"
+		: > "$UPDATE_DIR/update.log" 2>/dev/null || true
+		printf '{"state":"starting"}\n' > "$UPDATE_DIR/state.json.tmp" 2>/dev/null &&
+			mv -f "$UPDATE_DIR/state.json.tmp" "$UPDATE_DIR/state.json" 2>/dev/null || true
+		update_args="--yes --json"
+		[ -n "$target" ] && update_args="$update_args --version $target"
+		SHUM_UPDATE_STATE="$UPDATE_DIR/state.json"
+		export SHUM_UPDATE_STATE
+		if command -v start-stop-daemon >/dev/null 2>&1; then
+			start-stop-daemon -S -b -m -p "$UPDATE_DIR/update.pid" -x /bin/sh -- \
+				-c "exec '$runner' $update_args >>'$UPDATE_DIR/update.log' 2>&1" || true
+		else
+			( exec "$runner" $update_args >>"$UPDATE_DIR/update.log" 2>&1 ) &
+			echo "$!" > "$UPDATE_DIR/update.pid"
+		fi
+		if ! job_running; then
+			printf '{"ok":false,"error":"could not start the update job"}\n'
+			exit 0
+		fi
+		printf '{"ok":true,"started":true,"state":"starting","tag":"%s"}\n' "$(json_escape "$target")"
+		exit 0
+		;;
+	update_status)
+		ensure_update_dir
+		if job_running; then
+			run_flag=true
+		else
+			run_flag=false
+		fi
+		body=$(read_state)
+		if [ -z "$body" ]; then
+			if [ "$run_flag" = true ]; then
+				printf '{"ok":true,"state":"starting","running":true}\n'
+			else
+				printf '{"ok":true,"state":"idle","running":false}\n'
+			fi
+			exit 0
+		fi
+		state_name=$(printf '%s' "$body" | sed -n 's/.*"state":"\([^"]*\)".*/\1/p' | sed -n '1p')
+		log_tail=""
+		case "$state_name" in
+			done|failed|idle)
+				;;
+			*)
+				if [ "$run_flag" = false ]; then
+					log_tail=$(tail -n 1 "$UPDATE_DIR/update.log" 2>/dev/null || true)
+					body='{"ok":false,"state":"failed","error":"updater exited before reporting a result"'
+				fi
+				;;
+		esac
+		with_running_flag "$body" "$run_flag" "$log_tail"
+		exit 0
 		;;
 	*)
 		printf '{"ok":false,"error":"unknown method"}\n'

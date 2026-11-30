@@ -4,7 +4,7 @@
     "read": {
       "uci": ["shum"],
       "ubus": {
-        "luci.shum": ["list", "status", "presets", "get_list", "logs", "version", "check_update"]
+        "luci.shum": ["list", "status", "presets", "get_list", "logs", "version", "check_update", "update_status"]
       }
     },
     "write": {

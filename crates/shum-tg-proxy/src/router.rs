@@ -18,7 +18,8 @@ use crate::fake_tls::{
 };
 use crate::metrics::{LogLevel, TgProxyMetrics};
 use crate::mtproto::{
-    DecodedDc, ParsedSecret, decode_dc_idx, ip_to_dc, parse_client_obfs2, probe_plain_mtproto,
+    DecodedDc, ParsedSecret, decode_client_dc_idx, ip_to_dc, parse_client_obfs2,
+    probe_plain_mtproto,
 };
 use crate::platform::{OriginalDstResolver, OutboundConnector, TgProxyRuntimeOverrides};
 use crate::transport::TransportManager;
@@ -251,8 +252,18 @@ pub async fn handle_transparent_conn(
     {
         let hs: [u8; 64] = peek_buf[..64].try_into().expect("64B slice");
         if let Some(mut parsed) = parse_client_obfs2(&hs, None) {
-            let mut dc = decode_dc_idx(parsed.dc_idx, overrides.force_test_dc);
+            let mut dc = decode_client_dc_idx(parsed.dc_idx, overrides.force_test_dc);
             if dc.dc_id == 0 {
+                if parsed.dc_idx != 0 {
+                    metrics.log(
+                        LogLevel::Warn,
+                        "router",
+                        format!(
+                            "client sent non-DC dc_idx={} from {orig_dst}; resolving the DC from the destination IP instead",
+                            parsed.dc_idx
+                        ),
+                    );
+                }
                 if let Some((mapped_dc, mapped_test)) = mapped_dst_dc {
                     dc.dc_id = mapped_dc;
                     dc.is_test_dc = dc.is_test_dc || mapped_test;
@@ -482,8 +493,16 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
                         drain_and_close(tls_stream).await;
                         return;
                     };
-                    let dc = decode_dc_idx(parsed.dc_idx, state.overrides.force_test_dc);
+                    let dc = decode_client_dc_idx(parsed.dc_idx, state.overrides.force_test_dc);
                     if dc.dc_id == 0 {
+                        state.metrics.log(
+                            LogLevel::Warn,
+                            "fake_tls",
+                            format!(
+                                "rejecting Fake-TLS session with non-DC dc_idx={}",
+                                parsed.dc_idx
+                            ),
+                        );
                         drain_and_close(tls_stream).await;
                         return;
                     }
@@ -567,8 +586,13 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
 
     let hs: [u8; 64] = buf[..64].try_into().expect("64B slice");
     if let Some(mut parsed) = parse_client_obfs2(&hs, secret_bytes.as_ref()) {
-        let dc = decode_dc_idx(parsed.dc_idx, state.overrides.force_test_dc);
+        let dc = decode_client_dc_idx(parsed.dc_idx, state.overrides.force_test_dc);
         if dc.dc_id == 0 {
+            state.metrics.log(
+                LogLevel::Warn,
+                "explicit",
+                format!("rejecting session with non-DC dc_idx={}", parsed.dc_idx),
+            );
             drain_and_close(stream).await;
             return;
         }
