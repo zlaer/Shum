@@ -262,10 +262,6 @@ impl SessionEnd {
         }
     }
 
-    fn is_clean(self) -> bool {
-        matches!(self, SessionEnd::ClientEof | SessionEnd::UpstreamClosed)
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             SessionEnd::ClientEof => "client_eof",
@@ -468,8 +464,11 @@ where
     let elapsed = started.elapsed();
     let bin = sess_in.load(Ordering::Relaxed);
     let bout = sess_out.load(Ordering::Relaxed);
+    // Only upstream failures say anything about the dial path; a client that
+    // hangs up (or a malformed frame) must not steer transport selection.
+    let upstream_failure = matches!(end, SessionEnd::UpstreamError | SessionEnd::UpstreamSendError);
     if let Some((tm, fronted)) = health {
-        tm.note_ws_session_end(fronted, elapsed, end.is_clean(), &metrics)
+        tm.note_ws_session_end(fronted, elapsed, !upstream_failure, &metrics)
             .await;
     }
     if matches!(

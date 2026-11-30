@@ -33,8 +33,9 @@ const WS_POOL_PROBE_TIMEOUT: Duration = Duration::from_millis(30);
 const WS_EARLY_DEATH: Duration = Duration::from_secs(2);
 /// A session that lives this long proves the current dial variant works.
 const WS_HEALTHY_SESSION: Duration = Duration::from_secs(30);
-/// Early deaths before tier-1 is taken out of rotation entirely.
-const WS_EARLY_DEATH_LIMIT: u32 = 4;
+/// After an early death the client's next connection must not land on the same
+/// dying path, so tier-1 steps aside. The window doubles per consecutive strike.
+const WS_TIER_SKIP: Duration = Duration::from_secs(60);
 /// How long the cascade skips tier-1 after repeated early deaths (doubles on
 /// every repeat, up to the cap below).
 const WS_TIER_COOLDOWN: Duration = Duration::from_secs(60);
@@ -210,7 +211,6 @@ pub struct TransportManager {
     ws_early_death_direct: AtomicU32,
     ws_early_death_fronted: AtomicU32,
     ws_tier_until: StdMutex<Option<Instant>>,
-    ws_tier_strikes: AtomicU32,
 
     // Tier 2 & 3: CfH2 + CfWs balancer & cooldowns
     cf_domains: Vec<String>,
@@ -283,7 +283,6 @@ impl TransportManager {
             ws_early_death_direct: AtomicU32::new(0),
             ws_early_death_fronted: AtomicU32::new(0),
             ws_tier_until: StdMutex::new(None),
-            ws_tier_strikes: AtomicU32::new(0),
             cf_domains,
             cf_sticky_dc: Mutex::new(sticky),
             cf_ws_cooldowns: Mutex::new(HashMap::new()),
@@ -688,9 +687,9 @@ impl TransportManager {
     /// Feeds a finished tier-1 session back into transport selection.
     ///
     /// A session that dies right after the handshake means the dial variant
-    /// (direct SNI or fronted SNI) is being reset upstream, which a dial-time
-    /// failure never reveals. Two such deaths switch on domain fronting; four
-    /// take tier-1 out of rotation for a minute so the CF tiers take over.
+    /// (direct or fronted SNI) is being reset upstream — something a dial-time
+    /// failure never reveals, so without this feedback the proxy keeps handing
+    /// sessions to a path that the DPI kills 200 ms later.
     pub async fn note_ws_session_end(
         self: &Arc<Self>,
         fronted: bool,
@@ -702,7 +701,6 @@ impl TransportManager {
             // A session that survived proves the current path; forget the past.
             self.ws_early_death_direct.store(0, Ordering::Relaxed);
             self.ws_early_death_fronted.store(0, Ordering::Relaxed);
-            self.ws_tier_strikes.store(0, Ordering::Relaxed);
             let mut guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
             *guard = None;
             return;
@@ -718,7 +716,21 @@ impl TransportManager {
         };
         let strikes = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
 
-        if !fronted && strikes >= 2 && !self.try_fronting_first.load(Ordering::Relaxed) {
+        // Bench tier-1 for a window that doubles per consecutive strike, so the
+        // user sees at most one drop per window instead of a reconnecting storm.
+        let factor = 1u64 << (strikes.saturating_sub(1)).min(5);
+        let window = (WS_TIER_SKIP.saturating_mul(factor as u32)).min(WS_TIER_COOLDOWN_MAX);
+        {
+            let mut guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
+            let until = Instant::now() + window;
+            if guard.is_none_or(|current| current < until) {
+                *guard = Some(until);
+            }
+        }
+
+        // Second strike on the plain variant: hide the blocked name behind a
+        // fronting SNI before giving up on tier-1 entirely.
+        if !fronted && strikes == 2 && !self.try_fronting_first.load(Ordering::Relaxed) {
             self.try_fronting_first.store(true, Ordering::Relaxed);
             self.drop_idle_ws_pool().await;
             metrics.log(
@@ -731,29 +743,17 @@ impl TransportManager {
             );
         }
 
-        if strikes >= WS_EARLY_DEATH_LIMIT {
-            // Escalate: a path that keeps failing this way gets benched for
-            // longer each time, so the user stops seeing the drop in waves.
-            let trip = self.ws_tier_strikes.fetch_add(1, Ordering::Relaxed);
-            let factor = 1u64 << trip.min(5);
-            let window = WS_TIER_COOLDOWN.saturating_mul(factor as u32);
-            let window = window.min(WS_TIER_COOLDOWN_MAX);
-            {
-                let mut guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
-                *guard = Some(Instant::now() + window);
-            }
-            counter.store(0, Ordering::Relaxed);
-            self.drop_idle_ws_pool().await;
-            metrics.log(
-                LogLevel::Warn,
-                "ws_pool",
-                format!(
-                    "tier-1 WS sessions keep dying within {:.0} ms; using Cloudflare tiers for {} s",
-                    alive.as_millis(),
-                    window.as_secs()
-                ),
-            );
-        }
+        self.drop_idle_ws_pool().await;
+        metrics.log(
+            LogLevel::Info,
+            "ws_pool",
+            format!(
+                "tier-1 WS session died after {:.0} ms ({}); routing to Cloudflare tiers for {} s",
+                alive.as_millis(),
+                if fronted { "fronted" } else { "direct" },
+                window.as_secs()
+            ),
+        );
     }
 
     /// Closes idle pooled sockets after a dial-variant switch, so refills use
