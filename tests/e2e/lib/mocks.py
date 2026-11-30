@@ -206,6 +206,29 @@ class _AsyncMockServer:
             raise self._start_error
         return self
 
+    def drop_connections(self, *, hard: bool = True) -> int:
+        """Abort every upgraded WebSocket connection (simulates a reaped tunnel).
+
+        Used to prove the proxy survives stale pooled sockets. With ``hard`` the
+        sockets are reset (RST) instead of closed politely, which is what a
+        middlebox or an expired CF edge connection does.
+        """
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return 0
+        dropped = 0
+        for writer in list(getattr(self, "_live_writers", [])):
+            try:
+                sock = writer.get_extra_info("socket")
+                if hard and sock is not None:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                loop.call_soon_threadsafe(writer.close)
+                dropped += 1
+            except Exception:
+                continue
+        self._live_writers.clear()
+        return dropped
+
     def stop(self) -> None:
         loop = self._loop
         thread = self._thread
@@ -409,6 +432,8 @@ class MockWssServer(_AsyncMockServer):
         self.extra_domains = extra_domains
         self._sni_map: dict[int, Optional[str]] = {}
         self.connections: list[WssConnectionRecord] = []
+        # Live upgraded writers, so a test can kill pooled/idle sockets.
+        self._live_writers: list[asyncio.StreamWriter] = []
 
     def _create_ssl_context(self) -> Optional[ssl.SSLContext]:
         if not self.use_tls:
@@ -496,6 +521,7 @@ class MockWssServer(_AsyncMockServer):
         rec.status_returned = 101
         writer.write(("\r\n".join(resp_lines) + "\r\n\r\n").encode("ascii"))
         await writer.drain()
+        self._live_writers.append(writer)
 
         obfs_state: Optional[mtproto.Obfs2InitResult] = None
         mt_buf = bytearray()

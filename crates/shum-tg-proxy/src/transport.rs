@@ -23,6 +23,12 @@ const CF_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
 const CF_CONNECT_TIMEOUTS_SECS: &[u64] = &[2, 2, 3];
 const WS_DIRECT_TIMEOUT: Duration = Duration::from_millis(2500);
 const WS_FRONTED_TIMEOUT: Duration = Duration::from_millis(2500);
+/// First dial timeout only skips the tier briefly: one slow handshake on a
+/// loaded mobile uplink must not blackhole direct WS for half a minute.
+const WS_TARGET_FIRST_COOLDOWN: Duration = Duration::from_secs(5);
+/// A pooled socket is only reused if it is still readable/idle this quickly.
+const WS_POOL_PROBE_TIMEOUT: Duration = Duration::from_millis(30);
+/// Repeated timeouts on the same target IP mean a real blackhole.
 const WS_TARGET_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(30);
 const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -139,6 +145,12 @@ pub struct PoolKey {
     pub is_test_dc: bool,
 }
 
+struct WsIpCooldown {
+    until: Instant,
+    /// Consecutive dial timeouts; drives the escalating cooldown length.
+    strikes: u8,
+}
+
 #[derive(Default)]
 struct WsPoolEntry {
     idle: VecDeque<(RawWebSocket, Instant, bool)>,
@@ -182,7 +194,7 @@ pub struct TransportManager {
 
     // Tier 1: WsPool + fronting state + shared redirect-IP blackhole cooldown
     ws_pool: Mutex<HashMap<PoolKey, WsPoolEntry>>,
-    ws_ip_cooldowns: StdMutex<HashMap<IpAddr, Instant>>,
+    ws_ip_cooldowns: StdMutex<HashMap<IpAddr, WsIpCooldown>>,
     try_fronting_first: AtomicBool,
 
     // Tier 2 & 3: CfH2 + CfWs balancer & cooldowns
@@ -313,26 +325,57 @@ impl TransportManager {
         let max_age = Duration::from_secs(self.cfg.max_age_secs.max(10));
         let now = Instant::now();
 
-        let (popped, in_backoff) = {
+        // Drop entries that outlived max_age before handing anything out.
+        let in_backoff = {
             let mut guard = self.ws_pool.lock().await;
             let entry = guard.entry(key).or_default();
             while let Some((_, ts, _)) = entry.idle.front() {
-                if now.duration_since(*ts) >= max_age {
-                    if let Some((old, _, _)) = entry.idle.pop_front() {
-                        tokio::spawn(async move {
-                            old.close().await;
-                        });
-                    }
-                } else {
+                if now.duration_since(*ts) < max_age {
                     break;
                 }
+                if let Some((old, _, _)) = entry.idle.pop_front() {
+                    tokio::spawn(async move {
+                        old.close().await;
+                    });
+                }
             }
-            let popped = entry.idle.pop_front().map(|(ws, _, fronted)| (ws, fronted));
-            let in_backoff = entry.backoff_until.map(|t| now < t).unwrap_or(false);
-            (popped, in_backoff)
+            entry.backoff_until.map(|t| now < t).unwrap_or(false)
         };
 
-        if let Some((ws, fronted)) = popped {
+        // A pooled socket may have been reaped while idle (ISP/CF edge, mobile
+        // NAT rebind). Handing it to a session costs the client ~1 s of
+        // "connecting", so verify it before use and fall back to a redial.
+        let mut verified: Option<(RawWebSocket, bool)> = None;
+        let mut stale = 0u64;
+        while verified.is_none() {
+            let next = {
+                let mut guard = self.ws_pool.lock().await;
+                guard
+                    .get_mut(&key)
+                    .and_then(|entry| entry.idle.pop_front())
+                    .map(|(ws, _, fronted)| (ws, fronted))
+            };
+            let Some((mut ws, fronted)) = next else {
+                break;
+            };
+            if ws.probe_alive(WS_POOL_PROBE_TIMEOUT).await {
+                verified = Some((ws, fronted));
+            } else {
+                stale += 1;
+                tokio::spawn(async move { ws.close().await });
+            }
+        }
+
+        if stale > 0 {
+            self.metrics.inc_pool_stale_by(stale);
+            self.metrics.log(
+                LogLevel::Debug,
+                "ws_pool",
+                format!("DC{} discarded {stale} dead pooled WS connection(s)", key.dc),
+            );
+        }
+
+        if let Some((ws, fronted)) = verified {
             self.metrics.inc_pool_hit();
             self.schedule_ws_refill(key);
             return Some((ws, fronted));
@@ -388,6 +431,17 @@ impl TransportManager {
                 None
             }
         }
+    }
+
+    /// Dials a brand-new direct WS connection, bypassing the idle pool.
+    ///
+    /// A pooled socket may already be dead (Cloudflare or the ISP drops idle
+    /// connections), and the first frame written to it fails. Dialling a fresh
+    /// one keeps the session on the fastest tier instead of falling through to
+    /// a slower/blocked transport, which is what the user sees as a short
+    /// "connection lost" flash in Telegram.
+    pub async fn connect_ws_fresh(&self, key: PoolKey) -> Result<(RawWebSocket, bool)> {
+        self.connect_ws_one(key).await
     }
 
     fn schedule_ws_refill(self: &Arc<Self>, key: PoolKey) {
@@ -572,15 +626,33 @@ impl TransportManager {
             .ws_ip_cooldowns
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.get(&ip).is_some_and(|&until| Instant::now() < until)
+        guard
+            .get(&ip)
+            .is_some_and(|entry| Instant::now() < entry.until)
     }
 
+    /// Records a dial timeout for `ip`; the second consecutive timeout on the
+    /// same target is treated as a blackhole instead of "just slow".
     fn mark_ws_ip_cooldown(&self, ip: IpAddr) {
         let mut guard = self
             .ws_ip_cooldowns
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.insert(ip, Instant::now() + WS_TARGET_BLACKHOLE_COOLDOWN);
+        let strikes = guard
+            .get(&ip)
+            .map_or(1, |entry| entry.strikes.saturating_add(1));
+        let window = if strikes >= 2 {
+            WS_TARGET_BLACKHOLE_COOLDOWN
+        } else {
+            WS_TARGET_FIRST_COOLDOWN
+        };
+        guard.insert(
+            ip,
+            WsIpCooldown {
+                until: Instant::now() + window,
+                strikes,
+            },
+        );
     }
 
     fn clear_ws_ip_cooldown(&self, ip: IpAddr) {
