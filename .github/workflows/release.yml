@@ -34,10 +34,14 @@ jobs:
           key: cargo-${{ hashFiles('Cargo.lock') }}
 
       - name: Fetch crates
-        run: cargo fetch --locked
+        run: |
+          set -o pipefail
+          cargo fetch --locked 2>&1 | tee -a /tmp/ci.log
 
       - name: Unit tests
-        run: cargo test --workspace --locked
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee -a /tmp/ci.log
 
       - name: Install zig
         run: |
@@ -66,8 +70,9 @@ jobs:
           AR: /tmp/zigbin/aarch64-linux-musl-ar
           CFLAGS: -O2
         run: |
+          set -o pipefail
           rm -f dist/aarch64/*.ipk dist/aarch64/*.apk
-          ./scripts/build-all.sh
+          ./scripts/build-all.sh 2>&1 | tee -a /tmp/ci.log
 
       - uses: actions/upload-artifact@v4
         with:
@@ -75,11 +80,20 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-      - name: Collect log on failure
+      - name: Report failure log
         if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "build failed; see the workflow run" > /tmp/fail.txt
-          ls -la dist/aarch64 2>/dev/null >> /tmp/fail.txt || true
+          set -euo pipefail
+          test -s /tmp/ci.log || echo "no captured output" > /tmp/ci.log
+          mkdir -p /tmp/report
+          cp /tmp/ci.log /tmp/report/ci-failure.log
+          cd /tmp/report
+          git init -q .
+          git -c user.email=ci@shum -c user.name=ci add ci-failure.log
+          git -c user.email=ci@shum -c user.name=ci commit -q -m "[skip ci] failure log"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:refs/heads/ci-failure-log
 
       - name: Publish release
         env:
