@@ -175,6 +175,20 @@ where
 
     metrics.record_dc_error(dc_key);
     metrics.inc_errors();
+    // Without this the counters show "errors" with no way to tell which DC or
+    // handshake was involved, which makes field reports undiagnosable.
+    metrics.log(
+        LogLevel::Warn,
+        "bridge",
+        format!(
+            "DC{}{}{} exhausted all transports (proto_tag={:?}, orig_dst={:?})",
+            ctx.dc.dc_id,
+            if ctx.dc.is_media { " media" } else { "" },
+            if ctx.dc.is_test_dc { " test" } else { "" },
+            ctx.proto_tag,
+            ctx.orig_dst
+        ),
+    );
     let _ = ctx.stream.shutdown().await;
     Err(TgProxyError::TransportsExhausted { dc: ctx.dc.dc_id })
 }

@@ -1419,6 +1419,46 @@ def test_t1_f06_03_transparent_dc_idx_zero_orig_dst_ip_fallback(ctx: TestContext
         proxy.stop()
 
 
+def test_t2_f06_07_transparent_non_dc_idx_falls_back_to_destination_ip(ctx: TestContext) -> None:
+    """Clients that put padding (not a DC) into the obfs2 dc field must still work.
+
+    Mobile clients occasionally send a dc_idx that is not a Telegram DC at all
+    (2049, -1460, -10988, ...). Resolving upstreams from that value leaves every
+    session with "transports exhausted", so the DC has to come from the
+    destination IP instead.
+    """
+    wss = _start_inspecting_wss(ctx, mtproto_mode=True)
+    cases = (
+        ("149.154.167.51:443", 2, 2049),
+        ("149.154.167.91:443", 4, -1460),
+        ("149.154.175.53:443", 1, -10988),
+    )
+    for dc_ip, expected_dc, bogus_idx in cases:
+        proxy = _start_proxy(
+            ctx,
+            transparent_enabled=True,
+            secret_hex="",
+            wss_endpoint=f"https://127.0.0.1:{wss.port}",
+            ca_certs=[wss.cert_path] if wss.cert_path else [],
+            orig_dst_override=dc_ip,
+            require_orig_dst_override=True,
+        )
+        payload = f"BOGUS_DC{expected_dc}_PAYLOAD".ljust(20, "X")[:20].encode("ascii")
+        echo = _obfs2_roundtrip_tcp(
+            *proxy.transparent_v4,
+            proto_tag=mtproto.PROTO_TAG_INTERMEDIATE,
+            dc_idx=bogus_idx,
+            payload=payload,
+        )
+        assert_eq(echo, payload, f"session with dc_idx={bogus_idx} was not bridged")
+        conn = _active_ws_record(wss)
+        assert_true(
+            conn.obfs_result is not None and conn.obfs_result.dc_id == expected_dc,
+            f"dc_idx={bogus_idx} should resolve to DC{expected_dc} from {dc_ip}, got {conn.obfs_result}",
+        )
+        proxy.stop()
+
+
 def test_t1_f06_04_transparent_tls_passthrough_preserves_sni(ctx: TestContext) -> None:
     origin = ctx.mocks.start_origin(use_tls=True, extra_domains=("api.telegram.org",))
     proxy = _start_proxy(
@@ -1560,8 +1600,9 @@ def test_t2_f06_02_reserved_obfs2_prefixes_not_parsed_as_mtproto(ctx: TestContex
         b"\xdd\xdd\xdd\xdd" + os.urandom(60),
         b"\x11\x22\x33\x44\x00\x00\x00\x00" + os.urandom(56),
     ]
-    for p in probes:
+    for idx, p in enumerate(probes):
         assert_false(mtproto.is_valid_obfs2_prefix(p))
+        before = len(dc.connections)
         with socket.create_connection(proxy.transparent_v4, timeout=2.0) as s:
             s.settimeout(2.0)
             s.sendall(p)
@@ -1570,6 +1611,14 @@ def test_t2_f06_02_reserved_obfs2_prefixes_not_parsed_as_mtproto(ctx: TestContex
                 _ = s.recv(1024)
             except (ConnectionResetError, socket.timeout):
                 pass
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and len(dc.connections) == before:
+            time.sleep(0.01)
+        assert_false(
+            any(c.valid for c in dc.connections[before:]),
+            f"probe #{idx} {p[:8].hex()} produced a valid MTProto DC session: "
+            f"{dc.connections[before:]}",
+        )
     assert_false(any(c.valid for c in dc.connections), "Reserved probes must not produce valid MTProto DC sessions")
 
 
@@ -3247,6 +3296,7 @@ def get_tests() -> list[TestCase]:
         TestCase("T1-F06-01", 1, "F6", "offline", "Transparent raw obfuscated2 (secret='', dc_idx=2) routes to upstream WS", test_t1_f06_01_transparent_raw_obfs2_dc2),
         TestCase("T1-F06-02", 1, "F6", "offline", "Transparent raw obfuscated2 preserves media (dc_idx=-4) and test DC (10002)", test_t1_f06_02_transparent_media_and_test_dc_routing),
         TestCase("T1-F06-03", 1, "F6", "offline", "Transparent dc_idx=0 resolves DC via SO_ORIGINAL_DST IP-to-DC fallback", test_t1_f06_03_transparent_dc_idx_zero_orig_dst_ip_fallback),
+        TestCase("T2-F06-07", 2, "F6", "offline", "Boundary: non-DC obfs2 dc_idx falls back to the destination IP", test_t2_f06_07_transparent_non_dc_idx_falls_back_to_destination_ip),
         TestCase("T1-F06-04", 1, "F6", "offline", "Transparent TLS ClientHello passthrough preserves SNI to origin", test_t1_f06_04_transparent_tls_passthrough_preserves_sni),
         TestCase("T1-F06-05", 1, "F6", "offline", "Transparent HTTP and unknown non-MTProto passthrough to origin", test_t1_f06_05_transparent_http_and_unknown_passthrough),
         TestCase("T1-F06-06", 1, "F6", "offline", "Dual-stack IPv6 transparent listener and SO_MARK 0x08000000 contract", test_t1_f06_06_ipv6_transparent_and_so_mark_contract),

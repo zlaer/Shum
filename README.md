@@ -88,16 +88,16 @@ packages and verify `SHA256SUMS` before installing.
 Copy the packages to the router and install them:
 
 ```sh
-scp dist/aarch64/shum-0.3.0-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
-scp dist/aarch64/luci-app-shum-0.3.0-all.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/shum-0.3.1-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/luci-app-shum-0.3.1-all.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
-apk add --allow-untrusted /tmp/shum-0.3.0-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.3.0-all.apk
+apk add --allow-untrusted /tmp/shum-0.3.1-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.3.1-all.apk
 ```
 
 For `opkg`-based images use the `.ipk` files instead:
 
 ```sh
-opkg install shum-0.3.0-aarch64_cortex-a53.ipk luci-app-shum-0.3.0-aarch64_cortex-a53.ipk
+opkg install shum-0.3.1-aarch64_cortex-a53.ipk luci-app-shum-0.3.1-aarch64_cortex-a53.ipk
 ```
 
 ## Updating on the router
@@ -112,6 +112,24 @@ shum-update --check
 # Download, verify SHA256SUMS, and upgrade packages while preserving /etc/config/shum & user lists
 shum-update --yes
 ```
+
+From SSH both commands run in the foreground and print JSON with `--json`. The LuCI
+buttons cannot wait that long — downloading two packages and installing them on a
+router easily exceeds the 20 s XHR timeout — so the web UI runs the install as a
+detached job and polls its progress:
+
+- `luci.shum update` stages `/usr/bin/shum-update` to `/var/run/shum-update/`,
+  starts it in the background, and returns `{"ok":true,"started":true}` immediately.
+- The job publishes `{"state":"metadata"|"downloading"|"installing"|"restarting"|"done"|"failed", ...}`
+  to `/var/run/shum-update/state.json` (bytes counter included while downloading).
+- `luci.shum update_status` returns that state; the Overview card shows the stage and
+  the final version, and surfaces `log_tail` when a job fails.
+- `luci.shum check_update` caches a successful GitHub lookup for `SHUM_UPDATE_CHECK_TTL`
+  seconds (120 by default) and caps the lookup at `SHUM_UPDATE_CHECK_TIMEOUT` (12 s),
+  so an unreachable GitHub API reports an error instead of hanging the browser.
+
+Override `SHUM_UPDATE_RUN_DIR`, `SHUM_UPDATE_CHECK_TTL`, `SHUM_UPDATE_CHECK_TIMEOUT`,
+`SHUM_UPDATE_STATE`, or `SHUM_UPDATE_ASSET_TIMEOUT` to change that behaviour.
 
 To bump the project version before building a release, run `python scripts/bump-version.py --set X.Y.Z`.
 

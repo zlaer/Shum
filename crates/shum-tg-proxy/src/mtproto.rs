@@ -161,6 +161,34 @@ pub fn decode_dc_idx(dc_idx: i16, force_test_dc: bool) -> DecodedDc {
     }
 }
 
+/// DC ids a Telegram client may legitimately put into an obfuscated2 header.
+///
+/// Production DCs are `1..=5` (`203` fronts the CDN), test DCs are
+/// `10001..=10005`. Anything else is random padding: some clients never fill
+/// the dc field, and a handshake whose tag still validates can carry arbitrary
+/// bytes there. Trusting such a value sends the session to a DC that has no
+/// upstream endpoint, so every transport tier fails and the client sees a dead
+/// proxy. Callers must resolve the DC from the destination IP instead.
+pub fn is_plausible_dc_idx(dc_idx: i16) -> bool {
+    matches!(dc_idx.unsigned_abs(), 1..=5 | 203 | 10001..=10005)
+}
+
+/// Decodes a client-provided `dc_idx` into an upstream DC, degrading to
+/// "unknown" (`dc_id == 0`) when the value is not a real DC. Callers then
+/// resolve the DC from the destination IP (transparent mode) and close the
+/// session when no mapping exists (explicit proxy mode).
+pub fn decode_client_dc_idx(dc_idx: i16, force_test_dc: bool) -> DecodedDc {
+    if is_plausible_dc_idx(dc_idx) {
+        return decode_dc_idx(dc_idx, force_test_dc);
+    }
+    DecodedDc {
+        dc_id: 0,
+        // The sign still distinguishes media-only sessions on most clients.
+        is_media: dc_idx < 0,
+        is_test_dc: force_test_dc,
+    }
+}
+
 pub struct ParsedClientObfs2 {
     pub proto_tag: ProtoTag,
     pub dc_idx: i16,
@@ -889,6 +917,36 @@ pub fn encode_mtproto_reply(body: &[u8], proto_tag: ProtoTag) -> Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_plausible_dc_idx_rejects_client_padding() {
+        for dc in [1i16, 2, 3, 4, 5, -1, -5, 203, 10001, 10005, -10004] {
+            assert!(is_plausible_dc_idx(dc), "dc_idx {dc} must be accepted");
+        }
+        // Values observed in the wild from mobile clients that never fill the
+        // dc field; trusting them sends sessions to DCs with no upstream.
+        for dc in [0i16, 2049, 2295, 1460, -1460, -10988, 17212, 6, -6, 9999] {
+            assert!(!is_plausible_dc_idx(dc), "dc_idx {dc} must be rejected");
+        }
+
+        // Accepted values keep their meaning.
+        let dc = decode_client_dc_idx(-4, false);
+        assert_eq!(dc.dc_id, 4);
+        assert!(dc.is_media);
+        assert!(!dc.is_test_dc);
+        assert_eq!(decode_client_dc_idx(-10004, false).dc_id, 4);
+        assert!(decode_client_dc_idx(-10004, false).is_test_dc);
+
+        // Rejected values degrade to "resolve from the destination IP", while
+        // the sign still marks media-only sessions.
+        let bogus = decode_client_dc_idx(2049, false);
+        assert_eq!(bogus.dc_id, 0);
+        assert!(!bogus.is_media);
+        assert!(!bogus.is_test_dc);
+        let bogus_media = decode_client_dc_idx(-1460, false);
+        assert_eq!(bogus_media.dc_id, 0);
+        assert!(bogus_media.is_media);
+    }
 
     #[test]
     fn test_obfs2_raw_transparent_vs_dd_secret_roundtrip() {
