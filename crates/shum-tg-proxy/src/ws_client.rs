@@ -28,6 +28,9 @@ use crate::platform::OutboundConnector;
 pub const WS_MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 pub const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Payload of the liveness ping sent to a pooled socket.
+const WS_PROBE_PING: &[u8] = b"shum-probe";
+
 const OP_CONT: u8 = 0x0;
 const OP_TEXT: u8 = 0x1;
 const OP_BINARY: u8 = 0x2;
@@ -374,9 +377,29 @@ impl RawWebSocket {
         Ok(Self { reader, writer })
     }
 
-    /// True when the connection still looks usable (used for pooled sockets).
+    /// Actively verifies that a socket taken out of the idle pool still works.
+    ///
+    /// A passive read only notices a teardown that already reached us: a worker
+    /// that reaped the upgrade, or a NAT rebind, leaves the socket looking fine
+    /// until the next write, so the leg dies immediately after the session
+    /// started and every request the app already pushed is lost. A ping/pong
+    /// round trip is the cheapest honest answer.
     pub async fn probe_alive(&mut self, timeout: Duration) -> bool {
-        self.reader.probe_alive(timeout).await
+        if self.reader.closed {
+            return false;
+        }
+        {
+            let mut w = self.writer.lock().await;
+            if w.closed || w.send_ping(WS_PROBE_PING).await.is_err() {
+                self.reader.closed = true;
+                return false;
+            }
+        }
+        let alive = self.reader.wait_pong(timeout).await;
+        if !alive {
+            self.reader.closed = true;
+        }
+        alive
     }
 
     pub fn split(self) -> (WsReader, Arc<Mutex<WsWriter>>) {
@@ -535,30 +558,34 @@ impl WsReader {
         }
     }
 
-    /// Cheap liveness probe for a socket that has been sitting in the idle
-    /// pool. Reads whatever the peer already sent into `self.buf` (so nothing is
-    /// lost for the real frame parser) and reports `false` on EOF/reset.
+    /// Blocks until the peer answers our liveness ping, answering pings of its
+    /// own on the way.
     ///
-    /// Cancel-safe: bytes are kept in `self.buf`, never discarded.
-    pub async fn probe_alive(&mut self, timeout: Duration) -> bool {
-        if self.closed {
-            return false;
-        }
-        if !self.buf.is_empty() {
-            return true;
-        }
-        match tokio::time::timeout(timeout, self.inner.read_buf(&mut self.buf)).await {
-            Ok(Ok(n)) if n > 0 => true,
-            Ok(Ok(_)) => {
-                self.closed = true;
-                false
+    /// Anything that is not control traffic means the pooled upgrade is dirty
+    /// (the peer sent data or a close while we were not looking), so it is
+    /// reported as dead and dropped instead of handed to a session.
+    pub async fn wait_pong(&mut self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.closed {
+                return false;
             }
-            Ok(Err(_)) => {
-                self.closed = true;
-                false
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
             }
-            // Nothing pending: the peer has not torn the connection down.
-            Err(_) => true,
+            let frame = tokio::time::timeout(remaining, self.read_frame()).await;
+            match frame {
+                Ok(Ok(Some((_, OP_PONG, _)))) => return true,
+                Ok(Ok(Some((_, OP_PING, payload)))) => {
+                    let mut w = self.writer.lock().await;
+                    let _ = w.send_pong(&payload).await;
+                }
+                _ => {
+                    self.closed = true;
+                    return false;
+                }
+            }
         }
     }
 
@@ -753,6 +780,98 @@ mod tests {
         let msg = ws.recv_message().await.unwrap().unwrap();
         assert_eq!(&msg, b"FRAG_MENTED");
         assert_eq!(ws.recv_message().await.unwrap(), None);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_pooled_socket_probe_detects_reaped_upgrade() {
+        // A pooled upgrade that the worker reaped while it sat idle looks
+        // perfectly fine to a passive read; the ping has to answer for it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // 1) healthy peer: answers the liveness ping
+            let (mut live, _) = listener.accept().await.unwrap();
+            let mut req = vec![0u8; 2048];
+            let mut total = 0;
+            loop {
+                let n = live.read(&mut req[total..]).await.unwrap();
+                total += n;
+                if req[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            live.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut hdr = [0u8; 2];
+            live.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x89, "probe must be a WS ping");
+            let len = (hdr[1] & 0x7F) as usize;
+            let mut mask = [0u8; 4];
+            live.read_exact(&mut mask).await.unwrap();
+            let mut payload = vec![0u8; len];
+            live.read_exact(&mut payload).await.unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            assert_eq!(&payload, WS_PROBE_PING);
+            let mut pong = vec![0x8A, len as u8];
+            pong.extend_from_slice(&payload);
+            live.write_all(&pong).await.unwrap();
+
+            // 2) reaped peer: upgrade returned, then the worker dropped it
+            let (mut dead, _) = listener.accept().await.unwrap();
+            let mut req = vec![0u8; 2048];
+            let mut total = 0;
+            loop {
+                let n = dead.read(&mut req[total..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                if req[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            dead.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            dead.shutdown().await.unwrap();
+        });
+
+        let connector = Socket2OutboundConnector::default();
+        let tls = TlsContexts::new(&[]).unwrap();
+        let params = || WsConnectParams {
+            target_host: "127.0.0.1",
+            target_port: addr.port(),
+            host_header: "kws2.web.telegram.org",
+            path: "/apiws",
+            sni: None,
+            secure: false,
+            check_hostname: false,
+            bypass_mark: 0,
+            timeout: Duration::from_secs(5),
+        };
+
+        let mut alive = RawWebSocket::connect(&connector, &tls, params())
+            .await
+            .unwrap();
+        assert!(
+            alive.probe_alive(Duration::from_secs(2)).await,
+            "a live pooled upgrade must answer the probe"
+        );
+
+        let mut reaped = RawWebSocket::connect(&connector, &tls, params()).await.unwrap();
+        assert!(
+            !reaped.probe_alive(Duration::from_secs(2)).await,
+            "a reaped pooled upgrade must be reported dead"
+        );
         srv.await.unwrap();
     }
 

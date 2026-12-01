@@ -50,11 +50,12 @@ pub struct ClientBridgeContext<S> {
 /// one long-lived session; if the tunnel reaps an idle upgrade the client has to
 /// reconnect, which shows up as Telegram blinking "connecting".
 ///
-/// 45 s: a ping every 20 s correlated with a leg dying ~0.1 s later on a shared
-/// Cloudflare worker (field logs), and legs that never reached the ping lived
-/// longer, so the cadence is kept well above the worker's own idle handling
-/// while still under the 100 s Cloudflare WebSocket idle limit.
-const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
+/// 90 s: field logs on a shared Cloudflare worker show the leg dying 0.1-2.6 s
+/// after our ping (20 s cadence produced 20.1 s legs, 45 s produced a 47.6 s
+/// leg with `idle=45.3s`), so the ping itself is what ends the upgrade there.
+/// Real clients keep the leg warm with their own MTProto pings, so ours only
+/// has to fire just before the 100 s Cloudflare WebSocket idle limit.
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
 
 /// Keepalive period, overridable through `SHUM_TG_WS_KEEPALIVE_SECS` (E2E).
 fn ws_keepalive_interval() -> Duration {
