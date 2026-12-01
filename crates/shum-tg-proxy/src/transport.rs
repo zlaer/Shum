@@ -26,8 +26,13 @@ const WS_FRONTED_TIMEOUT: Duration = Duration::from_millis(2500);
 /// First dial timeout only skips the tier briefly: one slow handshake on a
 /// loaded mobile uplink must not blackhole direct WS for half a minute.
 const WS_TARGET_FIRST_COOLDOWN: Duration = Duration::from_secs(5);
-/// A pooled socket is only reused if it is still readable/idle this quickly.
-const WS_POOL_PROBE_TIMEOUT: Duration = Duration::from_millis(30);
+/// Round-trip budget for the pooled-socket liveness ping. A dead pool entry is
+/// discarded and re-dialled, which is far cheaper than a leg that dies 0.1 s
+/// into the session with the app's first requests inside it.
+const WS_POOL_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// A socket that a session returned moments ago is handed out without a round
+/// trip: upgrades die after seconds of idleness, not milliseconds.
+const WS_POOL_FRESH_WINDOW: Duration = Duration::from_secs(1);
 /// Sessions that die this soon never served the client: the dial path itself is
 /// being reset by the DPI, not the app.
 const WS_EARLY_DEATH: Duration = Duration::from_secs(2);
@@ -381,12 +386,13 @@ impl TransportManager {
                 guard
                     .get_mut(&key)
                     .and_then(|entry| entry.idle.pop_front())
-                    .map(|(ws, _, fronted)| (ws, fronted))
+                    .map(|(ws, ts, fronted)| (ws, ts, fronted))
             };
-            let Some((mut ws, fronted)) = next else {
+            let Some((mut ws, ts, fronted)) = next else {
                 break;
             };
-            if ws.probe_alive(WS_POOL_PROBE_TIMEOUT).await {
+            let fresh = now.saturating_duration_since(ts) < WS_POOL_FRESH_WINDOW;
+            if fresh || ws.probe_alive(WS_POOL_PROBE_TIMEOUT).await {
                 verified = Some((ws, fronted));
             } else {
                 stale += 1;

@@ -1,23 +1,29 @@
-Field diagnostics for the remaining upstream churn.
+Dead pooled sockets are caught before a session starts; keepalive stops killing live legs.
 
-0.3.5 removed the client-visible drops: the router log shows `session_close_upstream 0`,
-`upstream_redials 68` and legs that die cleanly after 20-37 s while the client socket stays
-open. The desktop client is happy with that; mobile Telegram can still hang on "Updating..."
-because a request it sent into the dying leg is gone and only its own RPC timeout notices.
+Field logs from 0.3.6 on the router:
 
-This release makes that churn measurable and less frequent:
+```
+DC-2 upstream closed after 0.1s (in=370B out=10B, idle=0.9s); re-dialled in place (#1)
+DC2  upstream closed after 47.6s (in=3506B out=1451B, idle=45.3s); re-dialled in place (#1)
+```
 
-- every leg now logs its own traffic and idle time:
-  `DC2 upstream closed after 20.1s (in=812B out=4210B, idle=20.0s); re-dialled in place (#17)`
-  - `idle` close to the leg age means the tunnel/worker reaps idle upgrades
-  - `idle` far below the leg age means something kills the connection mid-traffic
-- WebSocket keepalive moved from 20 s to 45 s: on a shared Cloudflare worker the 20 s ping
-  correlated with a leg dying about 0.1 s later, while legs that never reached the ping lived
-  longer; 45 s still stays under the 100 s Cloudflare WebSocket idle limit
-- the reconnect paths keep their full diagnostics: quick-death guarding, `tier-1` benching and
-  the `#N` swap counter
+Two different diseases, both now addressed:
 
-No protocol behaviour changed in this release; the numbers from one real mobile session are
-what the next fix is based on.
+- **0.1 s legs.** A socket taken out of the idle pool was only checked passively: whatever the peer
+  had already sent was read, and silence was taken as "alive". A worker that reaped the upgrade
+  looks exactly like that, so the session started on a dead socket, the app's first requests went
+  into it and the leg died a tenth of a second later. The pool probe now sends a WebSocket ping and
+  waits for the pong (400 ms budget); anything else - close, data, silence - marks the entry stale,
+  it is dropped and the session dials a fresh leg instead. `pool_stale` in `shumctl status` now
+  shows how often this happens. A socket that a session returned less than a second ago is reused
+  without the round trip, so quick reconnects keep their latency.
+- **Keepalive that killed instead of keeping alive.** With a 20 s cadence legs died at 20.1 s; with
+  45 s, a leg with real traffic died at 47.6 s with `idle=45.3s`, i.e. right after our ping. On a
+  shared Cloudflare worker the upgrade ends on our ping, while the clients' own MTProto pings keep
+  the tunnel warm anyway. Our WS keepalive is therefore moved to 90 s - just under the 100 s
+  Cloudflare WebSocket idle limit - and no longer fires in the middle of a working session.
 
-Packages: shum-0.3.6-aarch64_cortex-a53.ipk/.apk, luci-app-shum-0.3.6-*.{ipk,apk}.
+Also new: a unit test covering both cases of the pool probe (live peer answers, reaped peer is
+rejected).
+
+Packages: shum-0.3.7-aarch64_cortex-a53.ipk/.apk, luci-app-shum-0.3.7-*.{ipk,apk}.

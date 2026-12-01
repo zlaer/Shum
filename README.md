@@ -90,7 +90,7 @@ packages and verify `SHA256SUMS` before installing.
 Copy the packages to the router and install them:
 
 ```sh
-scp dist/aarch64/shum-0.3.6-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/shum-0.3.7-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
 scp dist/aarch64/luci-app-shum-0.3.4-all.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
 apk add --allow-untrusted /tmp/shum-0.3.4-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.3.4-all.apk
