@@ -1727,11 +1727,13 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
                 f"--- status ---\n{proxy.read_status_json()}\n"
                 f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
             ) from exc
-        assert_eq(
-            echoed,
-            second,
-            f"client session did not survive the upstream re-dial (frames={frames})",
-        )
+        if echoed != second:
+            cf_seen = [(r.status_returned, r.host_header, r.frames_in) for r in cf.connections]
+            raise AssertionError(
+                f"client session did not survive the upstream re-dial (frames={frames}); "
+                f"cf={cf_seen}; status={proxy.read_status_json()}\n"
+                f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
+            )
 
     assert_true(
         len(dying.connections) >= 1, "the dying upstream never saw the session"
