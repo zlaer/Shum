@@ -1737,6 +1737,15 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
                 f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
             )
 
+    log_tail = _proxy_log_tail(proxy)
+    assert_true(
+        "re-dialling on the next client write" in log_tail,
+        f"the dead leg was re-dialled eagerly instead of lazily:\n{log_tail}",
+    )
+    assert_true(
+        "re-dialled in place (#1) on client data" in log_tail,
+        f"the deferred re-dial did not fire on the client's next frame:\n{log_tail}",
+    )
     assert_true(
         len(dying.connections) >= 1, "the dying upstream never saw the session"
     )
