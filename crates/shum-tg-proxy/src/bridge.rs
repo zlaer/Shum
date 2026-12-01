@@ -49,7 +49,12 @@ pub struct ClientBridgeContext<S> {
 /// Idle keepalive for an established upstream WebSocket. Mobile clients keep
 /// one long-lived session; if the tunnel reaps an idle upgrade the client has to
 /// reconnect, which shows up as Telegram blinking "connecting".
-const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+///
+/// 45 s: a ping every 20 s correlated with a leg dying ~0.1 s later on a shared
+/// Cloudflare worker (field logs), and legs that never reached the ping lived
+/// longer, so the cadence is kept well above the worker's own idle handling
+/// while still under the 100 s Cloudflare WebSocket idle limit.
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
 
 /// Keepalive period, overridable through `SHUM_TG_WS_KEEPALIVE_SECS` (E2E).
 fn ws_keepalive_interval() -> Duration {
@@ -358,43 +363,6 @@ impl RedialPlan {
     }
 }
 
-/// Re-sends the last frames the client pushed into the dying leg.
-///
-/// A swap keeps the client socket, so the app cannot tell that a request it
-/// already sent was lost with the old transport - it only notices when its RPC
-/// timeout expires, which is exactly the "stuck on Updating..." a mobile client
-/// reports. Replaying the same msg_ids on the fresh connection lets the DC
-/// answer from its duplicate-response cache instead.
-async fn replay_on_new_leg(
-    leg: &mut UpstreamLeg,
-    frames: &VecDeque<Vec<u8>>,
-    metrics: &TgProxyMetrics,
-    dc_key: i16,
-) {
-    if frames.is_empty() {
-        return;
-    }
-    let writer = leg.writer.clone();
-    let mut w = writer.lock().await;
-    let mut sent = 0usize;
-    for plain in frames {
-        let mut buf = plain.clone();
-        leg.enc.apply_keystream(&mut buf);
-        if w.send_binary(&buf).await.is_err() {
-            break;
-        }
-        sent += 1;
-    }
-    drop(w);
-    if sent > 0 {
-        metrics.log(
-            LogLevel::Info,
-            "bridge",
-            format!("DC{dc_key} replayed {sent} frame(s) on the new upstream leg"),
-        );
-    }
-}
-
 /// Replaces a dead upstream leg: new transport, new relay init, same client.
 async fn redial_upstream(
     plan: &RedialPlan,
@@ -492,16 +460,15 @@ where
 
     let started = Instant::now();
     let mut leg_started = Instant::now();
+    // Per-leg traffic, so a field log can tell an idle reaping from a kill.
+    let mut leg_in = 0u64;
+    let mut leg_out = 0u64;
+    let mut leg_last_rx = Instant::now();
     let mut reconnects = 0usize;
     let mut quick_deaths = 0usize;
     let mut sess_in = 0u64;
     let mut sess_out = 0u64;
     let mut cbuf = vec![0u8; BRIDGE_BUF_SIZE];
-    // Plaintext of the frames pushed into the current leg, so they can be
-    // re-encrypted and replayed when that leg dies.
-    let mut plain_tail: Vec<u8> = Vec::new();
-    let mut leg_frames: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut leg_frame_bytes = 0usize;
     let keepalive_interval = ws_keepalive_interval();
     let mut end = SessionEnd::ClientEof;
 
@@ -561,7 +528,6 @@ where
                     dec.apply_keystream(&mut plain);
                 }
 
-                plain_tail.extend_from_slice(&plain);
                 let mut cipher = plain.clone();
                 up.enc.apply_keystream(&mut cipher);
 
@@ -581,25 +547,6 @@ where
                     continue;
                 }
 
-                // Keep the tail of the client stream in frame granularity.
-                for frame in &frames {
-                    let take = frame.len().min(plain_tail.len());
-                    if take == 0 {
-                        continue;
-                    }
-                    leg_frames.push_back(plain_tail[..take].to_vec());
-                    leg_frame_bytes += take;
-                    plain_tail.drain(..take);
-                    while leg_frames.len() > REPLAY_HISTORY_PACKETS
-                        || leg_frame_bytes > REPLAY_HISTORY_BYTES
-                    {
-                        match leg_frames.pop_front() {
-                            Some(dropped) => leg_frame_bytes -= dropped.len(),
-                            None => break,
-                        }
-                    }
-                }
-
                 let mut sent_all = true;
                 {
                     let writer = up.writer.clone();
@@ -607,6 +554,7 @@ where
                     for frame in &frames {
                         metrics.add_bytes_in(Some(dc_key), frame.len() as u64);
                         sess_in += frame.len() as u64;
+                        leg_in += frame.len() as u64;
                         if w.send_binary(frame).await.is_err() {
                             sent_all = false;
                             break;
@@ -657,13 +605,11 @@ where
                         started.elapsed().as_secs_f64()
                     ),
                 );
-                let mut leg = leg;
-                replay_on_new_leg(&mut leg, &leg_frames, &metrics, dc_key).await;
-                leg_frames.clear();
-                leg_frame_bytes = 0;
-                plain_tail.clear();
                 up = leg;
                 leg_started = Instant::now();
+                leg_last_rx = Instant::now();
+                leg_in = 0;
+                leg_out = 0;
                 let writer = up.writer.clone();
                 let mut w = writer.lock().await;
                 for frame in &frames {
@@ -688,6 +634,8 @@ where
                         }
                         metrics.add_bytes_out(Some(dc_key), data.len() as u64);
                         sess_out += data.len() as u64;
+                        leg_out += data.len() as u64;
+                        leg_last_rx = Instant::now();
                         up.dec.apply_keystream(&mut data);
                         if let Some(ref mut enc) = clt_enc {
                             enc.apply_keystream(&mut data);
@@ -740,18 +688,19 @@ where
                             LogLevel::Info,
                             "bridge",
                             format!(
-                                "DC{} upstream closed after {:.1}s; re-dialled in place (#{reconnects}), client stays connected",
+                                "DC{} upstream closed after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialled in place (#{reconnects}), client stays connected",
                                 dc_key,
-                                leg_age.as_secs_f64()
+                                leg_age.as_secs_f64(),
+                                leg_in,
+                                leg_out,
+                                leg_last_rx.elapsed().as_secs_f64()
                             ),
                         );
-                        let mut leg = leg;
-                        replay_on_new_leg(&mut leg, &leg_frames, &metrics, dc_key).await;
-                        leg_frames.clear();
-                        leg_frame_bytes = 0;
-                        plain_tail.clear();
                         up = leg;
                         leg_started = Instant::now();
+                        leg_last_rx = Instant::now();
+                        leg_in = 0;
+                        leg_out = 0;
                         continue;
                     }
                     Ok(Err(_)) => {
@@ -788,18 +737,19 @@ where
                             LogLevel::Info,
                             "bridge",
                             format!(
-                                "DC{} upstream errored after {:.1}s; re-dialled in place (#{reconnects})",
+                                "DC{} upstream errored after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialled in place (#{reconnects})",
                                 dc_key,
-                                leg_age.as_secs_f64()
+                                leg_age.as_secs_f64(),
+                                leg_in,
+                                leg_out,
+                                leg_last_rx.elapsed().as_secs_f64()
                             ),
                         );
-                        let mut leg = leg;
-                        replay_on_new_leg(&mut leg, &leg_frames, &metrics, dc_key).await;
-                        leg_frames.clear();
-                        leg_frame_bytes = 0;
-                        plain_tail.clear();
                         up = leg;
                         leg_started = Instant::now();
+                        leg_last_rx = Instant::now();
+                        leg_in = 0;
+                        leg_out = 0;
                         continue;
                     }
                     Err(_elapsed) => {
@@ -829,13 +779,11 @@ where
                             break;
                         };
                         reconnects += 1;
-                        let mut leg = leg;
-                        replay_on_new_leg(&mut leg, &leg_frames, &metrics, dc_key).await;
-                        leg_frames.clear();
-                        leg_frame_bytes = 0;
-                        plain_tail.clear();
                         up = leg;
                         leg_started = Instant::now();
+                        leg_last_rx = Instant::now();
+                        leg_in = 0;
+                        leg_out = 0;
                         continue;
                     }
                 }

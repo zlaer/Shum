@@ -1742,13 +1742,6 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
         any(rec.status_returned == 101 for rec in cf.connections),
         "the re-dial did not land on the Cloudflare WS tier",
     )
-    # The frames the app pushed into the dying leg must follow it to the new one,
-    # otherwise a lost request hangs the client until its RPC timeout.
-    replayed = [pkt for rec in cf.connections for pkt in rec.frames_in]
-    assert_true(
-        any(first == pkt for pkt in replayed),
-        f"the pre-swap frame was not replayed on the new leg: {replayed}",
-    )
 
 
 def _obfs2_read_payload(
