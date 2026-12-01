@@ -1712,7 +1712,14 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
         time.sleep(1.2)
         sock.sendall(ciphers.encrypt(mtproto.encode_frame(tag, second)))
         try:
-            echoed = _obfs2_read_payload(sock, ciphers, tag)
+            pending = bytearray()
+            frames: list[bytes] = []
+            for _ in range(4):
+                pkt, pending = _obfs2_read_payload(sock, ciphers, tag, pending)
+                frames.append(pkt)
+                if pkt == second:
+                    break
+            echoed = frames[-1]
         except Exception as exc:  # noqa: BLE001 - surface daemon logs on failure
             raise AssertionError(
                 f"{exc}; dying={[(r.status_returned, r.host_header) for r in dying.connections]}; "
@@ -1720,7 +1727,13 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
                 f"--- status ---\n{proxy.read_status_json()}\n"
                 f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
             ) from exc
-        assert_eq(echoed, second, "client session did not survive the upstream re-dial")
+        if echoed != second:
+            cf_seen = [(r.status_returned, r.host_header, r.frames_in) for r in cf.connections]
+            raise AssertionError(
+                f"client session did not survive the upstream re-dial (frames={frames}); "
+                f"cf={cf_seen}; status={proxy.read_status_json()}\n"
+                f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
+            )
 
     assert_true(
         len(dying.connections) >= 1, "the dying upstream never saw the session"
@@ -1732,20 +1745,27 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
 
 
 def _obfs2_read_payload(
-    sock: socket.socket, ciphers: "mtproto.Obfs2Ciphers", tag: bytes
-) -> bytes:
-    """Reads exactly one MTProto frame on an already-established client socket."""
-    buf = bytearray()
+    sock: socket.socket,
+    ciphers: "mtproto.Obfs2Ciphers",
+    tag: bytes,
+    pending: Optional[bytearray] = None,
+) -> tuple[bytes, bytearray]:
+    """Reads one MTProto frame on an established client socket.
+
+    `pending` carries leftover bytes between calls, so frames that arrive in the
+    same TCP segment are not dropped.
+    """
+    buf = pending if pending is not None else bytearray()
     while True:
-        chunk = sock.recv(65536)
-        if not chunk:
-            raise EOFError("client socket closed while waiting for the echo")
-        buf.extend(ciphers.decrypt(chunk))
         decoded = mtproto.decode_frame(
             tag, buf, strip_mode="mtproto" if tag == mtproto.PROTO_TAG_PADDED else "mod4"
         )
         if decoded is not None:
-            return decoded[0]
+            return decoded[0], buf
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise EOFError("client socket closed while waiting for the echo")
+        buf.extend(ciphers.decrypt(chunk))
 
 
 def test_t1_f06_04_transparent_tls_passthrough_preserves_sni(ctx: TestContext) -> None:

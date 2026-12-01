@@ -49,7 +49,12 @@ pub struct ClientBridgeContext<S> {
 /// Idle keepalive for an established upstream WebSocket. Mobile clients keep
 /// one long-lived session; if the tunnel reaps an idle upgrade the client has to
 /// reconnect, which shows up as Telegram blinking "connecting".
-const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+///
+/// 45 s: a ping every 20 s correlated with a leg dying ~0.1 s later on a shared
+/// Cloudflare worker (field logs), and legs that never reached the ping lived
+/// longer, so the cadence is kept well above the worker's own idle handling
+/// while still under the 100 s Cloudflare WebSocket idle limit.
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
 
 /// Keepalive period, overridable through `SHUM_TG_WS_KEEPALIVE_SECS` (E2E).
 fn ws_keepalive_interval() -> Duration {
@@ -455,6 +460,10 @@ where
 
     let started = Instant::now();
     let mut leg_started = Instant::now();
+    // Per-leg traffic, so a field log can tell an idle reaping from a kill.
+    let mut leg_in = 0u64;
+    let mut leg_out = 0u64;
+    let mut leg_last_rx = Instant::now();
     let mut reconnects = 0usize;
     let mut quick_deaths = 0usize;
     let mut sess_in = 0u64;
@@ -545,6 +554,7 @@ where
                     for frame in &frames {
                         metrics.add_bytes_in(Some(dc_key), frame.len() as u64);
                         sess_in += frame.len() as u64;
+                        leg_in += frame.len() as u64;
                         if w.send_binary(frame).await.is_err() {
                             sent_all = false;
                             break;
@@ -597,6 +607,9 @@ where
                 );
                 up = leg;
                 leg_started = Instant::now();
+                leg_last_rx = Instant::now();
+                leg_in = 0;
+                leg_out = 0;
                 let writer = up.writer.clone();
                 let mut w = writer.lock().await;
                 for frame in &frames {
@@ -621,6 +634,8 @@ where
                         }
                         metrics.add_bytes_out(Some(dc_key), data.len() as u64);
                         sess_out += data.len() as u64;
+                        leg_out += data.len() as u64;
+                        leg_last_rx = Instant::now();
                         up.dec.apply_keystream(&mut data);
                         if let Some(ref mut enc) = clt_enc {
                             enc.apply_keystream(&mut data);
@@ -673,13 +688,19 @@ where
                             LogLevel::Info,
                             "bridge",
                             format!(
-                                "DC{} upstream closed after {:.1}s; re-dialled in place (#{reconnects}), client stays connected",
+                                "DC{} upstream closed after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialled in place (#{reconnects}), client stays connected",
                                 dc_key,
-                                leg_age.as_secs_f64()
+                                leg_age.as_secs_f64(),
+                                leg_in,
+                                leg_out,
+                                leg_last_rx.elapsed().as_secs_f64()
                             ),
                         );
                         up = leg;
                         leg_started = Instant::now();
+                        leg_last_rx = Instant::now();
+                        leg_in = 0;
+                        leg_out = 0;
                         continue;
                     }
                     Ok(Err(_)) => {
@@ -716,13 +737,19 @@ where
                             LogLevel::Info,
                             "bridge",
                             format!(
-                                "DC{} upstream errored after {:.1}s; re-dialled in place (#{reconnects})",
+                                "DC{} upstream errored after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialled in place (#{reconnects})",
                                 dc_key,
-                                leg_age.as_secs_f64()
+                                leg_age.as_secs_f64(),
+                                leg_in,
+                                leg_out,
+                                leg_last_rx.elapsed().as_secs_f64()
                             ),
                         );
                         up = leg;
                         leg_started = Instant::now();
+                        leg_last_rx = Instant::now();
+                        leg_in = 0;
+                        leg_out = 0;
                         continue;
                     }
                     Err(_elapsed) => {
@@ -754,6 +781,9 @@ where
                         reconnects += 1;
                         up = leg;
                         leg_started = Instant::now();
+                        leg_last_rx = Instant::now();
+                        leg_in = 0;
+                        leg_out = 0;
                         continue;
                     }
                 }

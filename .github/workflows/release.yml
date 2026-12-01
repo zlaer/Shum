@@ -198,6 +198,6 @@ jobs:
             gh release edit "$TAG" --title "Shum ${VERSION}" --notes-file RELEASE_NOTES.md
             gh release upload "$TAG" dist/aarch64/SHA256SUMS dist/aarch64/*.ipk dist/aarch64/*.apk --clobber
           else
-            gh release create "$TAG" --title "Shum ${VERSION}" --notes-file RELEASE_NOTES.md \
+            gh release create "$TAG" --target "$(git rev-parse HEAD)" --title "Shum ${VERSION}" --notes-file RELEASE_NOTES.md \
               dist/aarch64/SHA256SUMS dist/aarch64/*.ipk dist/aarch64/*.apk
           fi
