@@ -390,6 +390,9 @@ async fn redial_upstream(
 /// hard-blocked link must still surface as a closed connection instead of an
 /// endless reconnect loop.
 const MAX_UPSTREAM_REDIALS: usize = 32;
+/// Consecutive legs that die this fast mean nothing survives on this path; stop
+/// replacing them and let the client pick another transport.
+const MAX_CONSECUTIVE_QUICK_DEATHS: usize = 3;
 /// Pause before re-dialling a leg that died immediately, so a blocked
 /// transport does not spin.
 const REDIAL_QUICK_DEATH_PAUSE: Duration = Duration::from_millis(300);
@@ -453,6 +456,7 @@ where
     let started = Instant::now();
     let mut leg_started = Instant::now();
     let mut reconnects = 0usize;
+    let mut quick_deaths = 0usize;
     let mut sess_in = 0u64;
     let mut sess_out = 0u64;
     let mut cbuf = vec![0u8; BRIDGE_BUF_SIZE];
@@ -566,8 +570,16 @@ where
                     end = reason;
                     break;
                 }
-                if leg_started.elapsed() < REDIAL_QUICK_DEATH_WINDOW {
+                let leg_age = leg_started.elapsed();
+                if leg_age < REDIAL_QUICK_DEATH_WINDOW {
+                    quick_deaths += 1;
+                    if quick_deaths >= MAX_CONSECUTIVE_QUICK_DEATHS {
+                        end = reason;
+                        break;
+                    }
                     tokio::time::sleep(REDIAL_QUICK_DEATH_PAUSE).await;
+                } else {
+                    quick_deaths = 0;
                 }
                 let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
                     end = reason;
@@ -641,7 +653,15 @@ where
                         }
                         let leg_age = leg_started.elapsed();
                         if leg_age < REDIAL_QUICK_DEATH_WINDOW {
+                            quick_deaths += 1;
+                            if quick_deaths >= MAX_CONSECUTIVE_QUICK_DEATHS {
+                                let _ = clt_write.shutdown().await;
+                                end = reason;
+                                break;
+                            }
                             tokio::time::sleep(REDIAL_QUICK_DEATH_PAUSE).await;
+                        } else {
+                            quick_deaths = 0;
                         }
                         let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
                             let _ = clt_write.shutdown().await;
@@ -677,7 +697,15 @@ where
                         }
                         let leg_age = leg_started.elapsed();
                         if leg_age < REDIAL_QUICK_DEATH_WINDOW {
+                            quick_deaths += 1;
+                            if quick_deaths >= MAX_CONSECUTIVE_QUICK_DEATHS {
+                                let _ = clt_write.shutdown().await;
+                                end = reason;
+                                break;
+                            }
                             tokio::time::sleep(REDIAL_QUICK_DEATH_PAUSE).await;
+                        } else {
+                            quick_deaths = 0;
                         }
                         let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
                             end = reason;

@@ -522,6 +522,9 @@ def _start_proxy(
     env["SHUM_CONFIG"] = str(uci_path)
     env["SHUM_RUN_DIR"] = str(run_dir)
     env["SHUM_TG_DISABLE_STARTUP_MASK_PROBE"] = "1"
+    # Keep transport-selection tests offline: the built-in CF worker pool would
+    # otherwise be dialled for real whenever a test leaves cf_proxy_domain empty.
+    env["SHUM_TG_DISABLE_DEFAULT_CF"] = "1"
     env.setdefault("RUST_LOG", "debug")
     if ca_bundle is not None:
         env["SHUM_TG_CA_CERT"] = str(ca_bundle)
@@ -1698,8 +1701,8 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
 
     tag = mtproto.PROTO_TAG_INTERMEDIATE
     init, ciphers = mtproto.build_obfs2_init(tag, dc_idx=2)
-    first = b"BEFORE_REDIAL"
-    second = b"AFTER_REDIAL"
+    first = b"BEFORE_REDIAL_01"
+    second = b"AFTER_REDIAL__01"
 
     with socket.create_connection(proxy.transparent_v4, timeout=6.0) as sock:
         sock.settimeout(6.0)
