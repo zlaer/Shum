@@ -15,7 +15,8 @@ Two different diseases, both now addressed:
   into it and the leg died a tenth of a second later. The pool probe now sends a WebSocket ping and
   waits for the pong (400 ms budget); anything else - close, data, silence - marks the entry stale,
   it is dropped and the session dials a fresh leg instead. `pool_stale` in `shumctl status` now
-  shows how often this happens.
+  shows how often this happens. A socket that a session returned less than a second ago is reused
+  without the round trip, so quick reconnects keep their latency.
 - **Keepalive that killed instead of keeping alive.** With a 20 s cadence legs died at 20.1 s; with
   45 s, a leg with real traffic died at 47.6 s with `idle=45.3s`, i.e. right after our ping. On a
   shared Cloudflare worker the upgrade ends on our ping, while the clients' own MTProto pings keep
