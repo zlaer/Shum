@@ -1880,7 +1880,10 @@ def test_t2_f06_02_reserved_obfs2_prefixes_not_parsed_as_mtproto(ctx: TestContex
         tcp_fallback=True,
     )
     probes = [
-        b"\xef" + os.urandom(63),
+        # Full reserved obfuscated2 prefix. A bare leading 0xEF is *not* an
+        # obfuscated2 handshake: per MTProxy rules it means plain Abridged
+        # MTProto, which the transparent proxy relays to a DC on purpose.
+        b"\xef\xef\xef\xef" + os.urandom(60),
         b"HEAD / HTTP/1.1\r\n" + os.urandom(47),
         b"POST / HTTP/1.1\r\n" + os.urandom(47),
         b"GET  / HTTP/1.1\r\n" + os.urandom(47),
