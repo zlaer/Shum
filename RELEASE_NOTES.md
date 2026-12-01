@@ -1,23 +1,23 @@
-Replayed frames after an upstream swap: no more stuck "Updating..." on mobile.
+Field diagnostics for the remaining upstream churn.
 
-0.3.5 removed the connection drops, and the field report shows the remaining symptom:
-`upstream_redials` 68, `session_close_upstream` 0, upstream legs closing cleanly after
-20-37 s, mobile Telegram stuck on "Updating..." while messages and photos still work.
+0.3.5 removed the client-visible drops: the router log shows `session_close_upstream 0`,
+`upstream_redials 68` and legs that die cleanly after 20-37 s while the client socket stays
+open. The desktop client is happy with that; mobile Telegram can still hang on "Updating..."
+because a request it sent into the dying leg is gone and only its own RPC timeout notices.
 
-Cause: the swap keeps the client socket, so the app cannot tell that a request it already
-sent went down with the old transport. It only notices when its own RPC timeout expires -
-for an `updates.getDifference` that is the endless "Updating...". The desktop client retries
-sooner, which is why only the phone showed it.
+This release makes that churn measurable and less frequent:
 
-- the last 16 frames (64 KiB) the client pushed into a leg are kept as plaintext and
-  re-encrypted onto the new leg after a swap, so the same msg_ids reach the DC again and it
-  answers from its duplicate-response cache
-- the replay is bounded and never touches the client-side cipher stream
-- new log line: `DC2 replayed 3 frame(s) on the new upstream leg`
-- E2E T2-F06-11 now also asserts the pre-swap frame arrives on the new leg
+- every leg now logs its own traffic and idle time:
+  `DC2 upstream closed after 20.1s (in=812B out=4210B, idle=20.0s); re-dialled in place (#17)`
+  - `idle` close to the leg age means the tunnel/worker reaps idle upgrades
+  - `idle` far below the leg age means something kills the connection mid-traffic
+- WebSocket keepalive moved from 20 s to 45 s: on a shared Cloudflare worker the 20 s ping
+  correlated with a leg dying about 0.1 s later, while legs that never reached the ping lived
+  longer; 45 s still stays under the 100 s Cloudflare WebSocket idle limit
+- the reconnect paths keep their full diagnostics: quick-death guarding, `tier-1` benching and
+  the `#N` swap counter
 
-Upstream legs still die every ~20 s on the shared Cloudflare worker; that is the worker's or
-the DC's idle policy, not the proxy. The swap is now invisible to the application, and lost
-requests are recovered instead of waiting for a timeout.
+No protocol behaviour changed in this release; the numbers from one real mobile session are
+what the next fix is based on.
 
 Packages: shum-0.3.6-aarch64_cortex-a53.ipk/.apk, luci-app-shum-0.3.6-*.{ipk,apk}.
