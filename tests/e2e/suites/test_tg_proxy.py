@@ -1706,10 +1706,9 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
 
     with socket.create_connection(proxy.transparent_v4, timeout=6.0) as sock:
         sock.settimeout(6.0)
+        # The first frame goes into the leg that the "DPI" kills 200 ms later;
+        # the mock swallows it and never answers, exactly like a reset tunnel.
         sock.sendall(init + ciphers.encrypt(mtproto.encode_frame(tag, first)))
-        assert_eq(_obfs2_read_payload(sock, ciphers, tag), first)
-
-        # The first leg is killed by the "DPI" 200 ms in; the session must stay.
         time.sleep(1.2)
         sock.sendall(ciphers.encrypt(mtproto.encode_frame(tag, second)))
         try:
