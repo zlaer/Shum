@@ -358,6 +358,43 @@ impl RedialPlan {
     }
 }
 
+/// Re-sends the last frames the client pushed into the dying leg.
+///
+/// A swap keeps the client socket, so the app cannot tell that a request it
+/// already sent was lost with the old transport - it only notices when its RPC
+/// timeout expires, which is exactly the "stuck on Updating..." a mobile client
+/// reports. Replaying the same msg_ids on the fresh connection lets the DC
+/// answer from its duplicate-response cache instead.
+async fn replay_on_new_leg(
+    leg: &mut UpstreamLeg,
+    frames: &VecDeque<Vec<u8>>,
+    metrics: &TgProxyMetrics,
+    dc_key: i16,
+) {
+    if frames.is_empty() {
+        return;
+    }
+    let writer = leg.writer.clone();
+    let mut w = writer.lock().await;
+    let mut sent = 0usize;
+    for plain in frames {
+        let mut buf = plain.clone();
+        leg.enc.apply_keystream(&mut buf);
+        if w.send_binary(&buf).await.is_err() {
+            break;
+        }
+        sent += 1;
+    }
+    drop(w);
+    if sent > 0 {
+        metrics.log(
+            LogLevel::Info,
+            "bridge",
+            format!("DC{dc_key} replayed {sent} frame(s) on the new upstream leg"),
+        );
+    }
+}
+
 /// Replaces a dead upstream leg: new transport, new relay init, same client.
 async fn redial_upstream(
     plan: &RedialPlan,
@@ -460,6 +497,11 @@ where
     let mut sess_in = 0u64;
     let mut sess_out = 0u64;
     let mut cbuf = vec![0u8; BRIDGE_BUF_SIZE];
+    // Plaintext of the frames pushed into the current leg, so they can be
+    // re-encrypted and replayed when that leg dies.
+    let mut plain_tail: Vec<u8> = Vec::new();
+    let mut leg_frames: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut leg_frame_bytes = 0usize;
     let keepalive_interval = ws_keepalive_interval();
     let mut end = SessionEnd::ClientEof;
 
@@ -519,6 +561,7 @@ where
                     dec.apply_keystream(&mut plain);
                 }
 
+                plain_tail.extend_from_slice(&plain);
                 let mut cipher = plain.clone();
                 up.enc.apply_keystream(&mut cipher);
 
@@ -536,6 +579,25 @@ where
 
                 if frames.is_empty() {
                     continue;
+                }
+
+                // Keep the tail of the client stream in frame granularity.
+                for frame in &frames {
+                    let take = frame.len().min(plain_tail.len());
+                    if take == 0 {
+                        continue;
+                    }
+                    leg_frames.push_back(plain_tail[..take].to_vec());
+                    leg_frame_bytes += take;
+                    plain_tail.drain(..take);
+                    while leg_frames.len() > REPLAY_HISTORY_PACKETS
+                        || leg_frame_bytes > REPLAY_HISTORY_BYTES
+                    {
+                        match leg_frames.pop_front() {
+                            Some(dropped) => leg_frame_bytes -= dropped.len(),
+                            None => break,
+                        }
+                    }
                 }
 
                 let mut sent_all = true;
@@ -595,6 +657,11 @@ where
                         started.elapsed().as_secs_f64()
                     ),
                 );
+                let mut leg = leg;
+                replay_on_new_leg(&mut leg, &leg_frames, &metrics, dc_key).await;
+                leg_frames.clear();
+                leg_frame_bytes = 0;
+                plain_tail.clear();
                 up = leg;
                 leg_started = Instant::now();
                 let writer = up.writer.clone();
@@ -678,6 +745,11 @@ where
                                 leg_age.as_secs_f64()
                             ),
                         );
+                        let mut leg = leg;
+                        replay_on_new_leg(&mut leg, &leg_frames, &metrics, dc_key).await;
+                        leg_frames.clear();
+                        leg_frame_bytes = 0;
+                        plain_tail.clear();
                         up = leg;
                         leg_started = Instant::now();
                         continue;
@@ -721,6 +793,11 @@ where
                                 leg_age.as_secs_f64()
                             ),
                         );
+                        let mut leg = leg;
+                        replay_on_new_leg(&mut leg, &leg_frames, &metrics, dc_key).await;
+                        leg_frames.clear();
+                        leg_frame_bytes = 0;
+                        plain_tail.clear();
                         up = leg;
                         leg_started = Instant::now();
                         continue;
@@ -752,6 +829,11 @@ where
                             break;
                         };
                         reconnects += 1;
+                        let mut leg = leg;
+                        replay_on_new_leg(&mut leg, &leg_frames, &metrics, dc_key).await;
+                        leg_frames.clear();
+                        leg_frame_bytes = 0;
+                        plain_tail.clear();
                         up = leg;
                         leg_started = Instant::now();
                         continue;
