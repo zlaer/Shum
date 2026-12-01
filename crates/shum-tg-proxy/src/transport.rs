@@ -679,6 +679,11 @@ impl TransportManager {
         );
     }
 
+    /// True while tier-1 direct WS is benched after early session deaths.
+    pub fn ws_tier_benched(&self) -> bool {
+        self.ws_tier_in_cooldown()
+    }
+
     fn ws_tier_in_cooldown(&self) -> bool {
         let guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
         guard.is_some_and(|until| Instant::now() < until)

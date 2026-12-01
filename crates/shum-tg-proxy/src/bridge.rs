@@ -20,7 +20,7 @@ use crate::transport::{
     H2_MAX_CHANNEL_BYTES, H2_MAX_CHANNEL_REQUESTS, H2_MAX_LANE_REPLY_BYTES, H2_REQUEST_TIMEOUT,
     H2Lane, PoolKey, TransportManager,
 };
-use crate::ws_client::RawWebSocket;
+use crate::ws_client::{RawWebSocket, WsReader, WsWriter};
 
 const BRIDGE_BUF_SIZE: usize = 65_536;
 const WS_SEND_INIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,6 +118,12 @@ where
                 ),
             );
             let proto_tag = ctx.proto_tag;
+            let redial = Some(RedialPlan::new(
+                tm.clone(),
+                key,
+                ctx.dc.dc_id,
+                ctx.dc.is_test_dc,
+            ));
             return bridge_ws_session(
                 ctx,
                 ws,
@@ -126,7 +132,8 @@ where
                 Some(MsgSplitter::new(proto_tag)),
                 dc_key,
                 metrics,
-                Some((tm.clone(), fronted)),
+                fronted,
+                redial,
             )
             .await;
         }
@@ -182,6 +189,12 @@ where
                     format!("DC{} bridged via CF WS ({cf_host})", ctx.dc.dc_id),
                 );
                 let proto_tag = ctx.proto_tag;
+                let redial = Some(RedialPlan::new(
+                    tm.clone(),
+                    key,
+                    ctx.dc.dc_id,
+                    ctx.dc.is_test_dc,
+                ));
                 return bridge_ws_session(
                     ctx,
                     ws,
@@ -190,7 +203,8 @@ where
                     Some(MsgSplitter::new(proto_tag)),
                     dc_key,
                     metrics,
-                    None,
+                    false,
+                    redial,
                 )
                 .await;
             }
@@ -274,21 +288,133 @@ impl SessionEnd {
     }
 }
 
+/// One live upstream leg (WS reader + writer + its obfuscated2 ciphers).
+struct UpstreamLeg {
+    reader: WsReader,
+    writer: Arc<tokio::sync::Mutex<WsWriter>>,
+    enc: Aes256Ctr,
+    dec: Aes256Ctr,
+    /// True when the leg used the fronted SNI variant.
+    fronted: bool,
+}
+
+impl UpstreamLeg {
+    fn new(ws: RawWebSocket, enc: Aes256Ctr, dec: Aes256Ctr, fronted: bool) -> Self {
+        let (reader, writer) = ws.split();
+        Self {
+            reader,
+            writer,
+            enc,
+            dec,
+            fronted,
+        }
+    }
+
+    async fn close(&self, code: u16) {
+        let writer = self.writer.clone();
+        let mut w = writer.lock().await;
+        w.close(code).await;
+    }
+}
+
+/// Everything needed to replace a dying upstream leg without touching the
+/// client socket.
+#[derive(Clone)]
+pub struct RedialPlan {
+    tm: Arc<TransportManager>,
+    key: PoolKey,
+    dc_id: u16,
+    is_test_dc: bool,
+}
+
+impl RedialPlan {
+    pub fn new(tm: Arc<TransportManager>, key: PoolKey, dc_id: u16, is_test_dc: bool) -> Self {
+        Self {
+            tm,
+            key,
+            dc_id,
+            is_test_dc,
+        }
+    }
+
+    /// Picks the best transport that is currently in rotation: tier-1 WS while
+    /// it is not benched, Cloudflare WS afterwards.
+    async fn dial(&self) -> Option<(RawWebSocket, bool)> {
+        if !self.tm.ws_tier_benched() {
+            if let Some((ws, fronted)) = self.tm.acquire_ws(self.key).await {
+                return Some((ws, fronted));
+            }
+            if let Ok((ws, fronted)) = self.tm.connect_ws_fresh(self.key).await {
+                return Some((ws, fronted));
+            }
+        }
+        if self.is_test_dc {
+            return None;
+        }
+        self.tm
+            .connect_cf_ws(self.dc_id)
+            .await
+            .map(|(ws, _)| (ws, false))
+    }
+}
+
+/// Replaces a dead upstream leg: new transport, new relay init, same client.
+async fn redial_upstream(
+    plan: &RedialPlan,
+    proto_tag: ProtoTag,
+    dc_key: i16,
+    metrics: &TgProxyMetrics,
+) -> Option<UpstreamLeg> {
+    let (ws, fronted) = plan.dial().await?;
+    let (relay_init, enc, dec) = build_relay_init(proto_tag, dc_key);
+    let leg = UpstreamLeg::new(ws, enc, dec, fronted);
+    let accepted = tokio::time::timeout(WS_SEND_INIT_TIMEOUT, async {
+        let writer = leg.writer.clone();
+        let mut w = writer.lock().await;
+        w.send_binary(&relay_init).await
+    })
+    .await;
+    match accepted {
+        Ok(Ok(())) => {
+            metrics.inc_upstream_redial();
+            Some(leg)
+        }
+        _ => {
+            leg.close(1000).await;
+            None
+        }
+    }
+}
+
+/// Upper bound on in-place upstream re-dials for a single client session: a
+/// hard-blocked link must still surface as a closed connection instead of an
+/// endless reconnect loop.
+const MAX_UPSTREAM_REDIALS: usize = 32;
+/// Pause before re-dialling a leg that died immediately, so a blocked
+/// transport does not spin.
+const REDIAL_QUICK_DEATH_PAUSE: Duration = Duration::from_millis(300);
+const REDIAL_QUICK_DEATH_WINDOW: Duration = Duration::from_secs(1);
+/// How long the downlink keeps draining after the client hung up.
+const CLIENT_EOF_DRAIN: Duration = Duration::from_secs(2);
+
 async fn bridge_ws_session<S>(
     ctx: ClientBridgeContext<S>,
     ws: RawWebSocket,
-    mut tg_enc: Aes256Ctr,
-    mut tg_dec: Aes256Ctr,
+    tg_enc: Aes256Ctr,
+    tg_dec: Aes256Ctr,
     mut splitter: Option<MsgSplitter>,
     dc_key: i16,
     metrics: Arc<TgProxyMetrics>,
-    // Tier-1 feedback: (transport manager, fronted) so early deaths can steer
-    // the next dial variant. `None` for tiers that do not share this path.
-    health: Option<(Arc<TransportManager>, bool)>,
+    // Dial variant of the initial leg, for session-outcome feedback.
+    fronted: bool,
+    // When present, a dying upstream is replaced in place: the client socket
+    // stays open, so Telegram never sees the reconnect.
+    redial: Option<RedialPlan>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let proto_tag = ctx.proto_tag;
     let ClientBridgeContext {
         stream,
         initial_plain,
@@ -298,185 +424,318 @@ where
     } = ctx;
 
     let (mut clt_read, mut clt_write) = tokio::io::split(stream);
-    let (mut ws_read, ws_write) = ws.split();
+    let mut up = UpstreamLeg::new(ws, tg_enc, tg_dec, fronted);
 
     // Flush any pre-decrypted initial bytes (if caller had buffered plaintext)
     if !initial_plain.is_empty() {
         let mut up_buf = initial_plain.clone();
-        tg_enc.apply_keystream(&mut up_buf);
+        up.enc.apply_keystream(&mut up_buf);
         let frames = match splitter {
             Some(ref mut sp) => match sp.feed(&up_buf, &initial_plain) {
                 Ok(frames) => frames,
                 Err(e) => {
-                    let mut w = ws_write.lock().await;
-                    w.close(1002).await;
+                    up.close(1002).await;
                     return Err(e);
                 }
             },
             None => vec![up_buf],
         };
-        let mut w = ws_write.lock().await;
+        let writer = up.writer.clone();
+        let mut w = writer.lock().await;
         for f in frames {
             metrics.add_bytes_in(Some(dc_key), f.len() as u64);
-            w.send_binary(&f).await?;
+            if w.send_binary(&f).await.is_err() {
+                return Err(TgProxyError::WsProtocol("relay init failed".into()));
+            }
         }
     }
 
-    let m_up = metrics.clone();
-    let ws_w_up = ws_write.clone();
-    let sess_in = Arc::new(AtomicU64::new(0));
-    let sess_out = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
-    let in_up = sess_in.clone();
-    let up_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
-        loop {
-            let n = match clt_read.read(&mut buf).await {
-                Ok(n) => n,
-                Err(_) => return SessionEnd::ClientReadError,
-            };
-            if n == 0 {
-                if let Some(ref mut sp) = splitter {
-                    if let Some(tail) = sp.flush() {
-                        m_up.add_bytes_in(Some(dc_key), tail.len() as u64);
-                        in_up.fetch_add(tail.len() as u64, Ordering::Relaxed);
-                        let mut w = ws_w_up.lock().await;
-                        if w.send_binary(&tail).await.is_err() {
-                            return SessionEnd::UpstreamSendError;
+    let mut leg_started = Instant::now();
+    let mut reconnects = 0usize;
+    let mut sess_in = 0u64;
+    let mut sess_out = 0u64;
+    let mut cbuf = vec![0u8; BRIDGE_BUF_SIZE];
+    let keepalive_interval = ws_keepalive_interval();
+    let mut end = SessionEnd::ClientEof;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            read = clt_read.read(&mut cbuf) => {
+                let n = match read {
+                    Ok(n) => n,
+                    Err(_) => {
+                        end = SessionEnd::ClientReadError;
+                        break;
+                    }
+                };
+                if n == 0 {
+                    // Client half-closed: flush the tail, say goodbye upstream,
+                    // then drain whatever the server still sends.
+                    if let Some(ref mut sp) = splitter {
+                        if let Some(tail) = sp.flush() {
+                            metrics.add_bytes_in(Some(dc_key), tail.len() as u64);
+                            sess_in += tail.len() as u64;
+                            let writer = up.writer.clone();
+                            let mut w = writer.lock().await;
+                            let _ = w.send_binary(&tail).await;
+                        }
+                    }
+                    up.close(1000).await;
+                    let deadline = tokio::time::Instant::now() + CLIENT_EOF_DRAIN;
+                    loop {
+                        let next = tokio::time::timeout_at(deadline, up.reader.recv_message()).await;
+                        match next {
+                            Ok(Ok(Some(mut data))) => {
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                metrics.add_bytes_out(Some(dc_key), data.len() as u64);
+                                sess_out += data.len() as u64;
+                                up.dec.apply_keystream(&mut data);
+                                if let Some(ref mut enc) = clt_enc {
+                                    enc.apply_keystream(&mut data);
+                                }
+                                if clt_write.write_all(&data).await.is_err() {
+                                    break;
+                                }
+                                let _ = clt_write.flush().await;
+                            }
+                            _ => break,
+                        }
+                    }
+                    end = SessionEnd::ClientEof;
+                    break;
+                }
+
+                let mut plain = cbuf[..n].to_vec();
+                if let Some(ref mut dec) = clt_dec {
+                    dec.apply_keystream(&mut plain);
+                }
+
+                let mut cipher = plain.clone();
+                up.enc.apply_keystream(&mut cipher);
+
+                let frames = match splitter {
+                    Some(ref mut sp) => match sp.feed(&cipher, &plain) {
+                        Ok(frames) => frames,
+                        Err(_) => {
+                            up.close(1002).await;
+                            end = SessionEnd::ClientReadError;
+                            break;
+                        }
+                    },
+                    None => vec![cipher],
+                };
+
+                if frames.is_empty() {
+                    continue;
+                }
+
+                let mut sent_all = true;
+                {
+                    let writer = up.writer.clone();
+                    let mut w = writer.lock().await;
+                    for frame in &frames {
+                        metrics.add_bytes_in(Some(dc_key), frame.len() as u64);
+                        sess_in += frame.len() as u64;
+                        if w.send_binary(frame).await.is_err() {
+                            sent_all = false;
+                            break;
                         }
                     }
                 }
-                let mut w = ws_w_up.lock().await;
-                w.close(1000).await;
-                return SessionEnd::ClientEof;
-            }
+                if sent_all {
+                    continue;
+                }
 
-            let mut plain = buf[..n].to_vec();
-            if let Some(ref mut dec) = clt_dec {
-                dec.apply_keystream(&mut plain);
-            }
-
-            let mut cipher = plain.clone();
-            tg_enc.apply_keystream(&mut cipher);
-
-            let frames = match splitter {
-                Some(ref mut sp) => match sp.feed(&cipher, &plain) {
-                    Ok(frames) => frames,
-                    Err(_) => {
-                        // Malformed MTProto framing from the client.
-                        let mut w = ws_w_up.lock().await;
-                        w.close(1002).await;
-                        return SessionEnd::ClientReadError;
-                    }
-                },
-                None => vec![cipher],
-            };
-
-            if !frames.is_empty() {
-                let mut w = ws_w_up.lock().await;
-                for frame in frames {
-                    m_up.add_bytes_in(Some(dc_key), frame.len() as u64);
-                    in_up.fetch_add(frame.len() as u64, Ordering::Relaxed);
-                    if w.send_binary(&frame).await.is_err() {
-                        return SessionEnd::UpstreamSendError;
+                // The write failed: the leg is dead. Swap it and replay the
+                // frames; MTProto de-duplicates by msg_id, so replaying on the
+                // fresh connection is safe.
+                let reason = SessionEnd::UpstreamSendError;
+                let Some(plan) = redial.as_ref() else {
+                    end = reason;
+                    break;
+                };
+                plan.tm
+                    .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                    .await;
+                if reconnects >= MAX_UPSTREAM_REDIALS {
+                    end = reason;
+                    break;
+                }
+                if leg_started.elapsed() < REDIAL_QUICK_DEATH_WINDOW {
+                    tokio::time::sleep(REDIAL_QUICK_DEATH_PAUSE).await;
+                }
+                let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
+                    end = reason;
+                    break;
+                };
+                reconnects += 1;
+                metrics.log(
+                    LogLevel::Info,
+                    "bridge",
+                    format!(
+                        "DC{} upstream write failed; re-dialled in place (#{reconnects}) after {:.1}s",
+                        dc_key,
+                        started.elapsed().as_secs_f64()
+                    ),
+                );
+                up = leg;
+                leg_started = Instant::now();
+                let writer = up.writer.clone();
+                let mut w = writer.lock().await;
+                for frame in &frames {
+                    if w.send_binary(frame).await.is_err() {
+                        sent_all = false;
+                        break;
                     }
                 }
+                drop(w);
+                if sent_all {
+                    continue;
+                }
+                end = SessionEnd::UpstreamSendError;
+                break;
             }
-        }
-    });
 
-    let m_ka = metrics.clone();
-    let ws_w_ka = ws_write.clone();
-    let keepalive_interval = ws_keepalive_interval();
-    let keepalive_task = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(keepalive_interval).await;
-            let mut w = ws_w_ka.lock().await;
-            if w.is_closed() {
-                return;
-            }
-            if w.send_ping(b"shum").await.is_err() {
-                m_ka.log(
-                    LogLevel::Debug,
-                    "bridge",
-                    "upstream WS keepalive failed; closing session",
-                );
-                return;
-            }
-        }
-    });
-
-    let m_down = metrics.clone();
-    let out_down = sess_out.clone();
-    let down_task = tokio::spawn(async move {
-        loop {
-            let msg = match ws_read.recv_message().await {
-                Ok(msg) => msg,
-                Err(_) => return SessionEnd::UpstreamError,
-            };
-            match msg {
-                Some(mut data) => {
-                    if data.is_empty() {
+            msg = tokio::time::timeout(keepalive_interval, up.reader.recv_message()) => {
+                match msg {
+                    Ok(Ok(Some(mut data))) => {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        metrics.add_bytes_out(Some(dc_key), data.len() as u64);
+                        sess_out += data.len() as u64;
+                        up.dec.apply_keystream(&mut data);
+                        if let Some(ref mut enc) = clt_enc {
+                            enc.apply_keystream(&mut data);
+                        }
+                        if clt_write.write_all(&data).await.is_err() {
+                            end = SessionEnd::ClientWriteError;
+                            break;
+                        }
+                        if clt_write.flush().await.is_err() {
+                            end = SessionEnd::ClientWriteError;
+                            break;
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        // Upstream said goodbye while the client is still here:
+                        // keep the client and continue on a new leg.
+                        let reason = SessionEnd::UpstreamClosed;
+                        let Some(plan) = redial.as_ref() else {
+                            let _ = clt_write.shutdown().await;
+                            end = reason;
+                            break;
+                        };
+                        plan.tm
+                            .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                            .await;
+                        if reconnects >= MAX_UPSTREAM_REDIALS {
+                            let _ = clt_write.shutdown().await;
+                            end = reason;
+                            break;
+                        }
+                        let leg_age = leg_started.elapsed();
+                        if leg_age < REDIAL_QUICK_DEATH_WINDOW {
+                            tokio::time::sleep(REDIAL_QUICK_DEATH_PAUSE).await;
+                        }
+                        let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
+                            let _ = clt_write.shutdown().await;
+                            end = reason;
+                            break;
+                        };
+                        reconnects += 1;
+                        metrics.log(
+                            LogLevel::Info,
+                            "bridge",
+                            format!(
+                                "DC{} upstream closed after {:.1}s; re-dialled in place (#{reconnects}), client stays connected",
+                                dc_key,
+                                leg_age.as_secs_f64()
+                            ),
+                        );
+                        up = leg;
+                        leg_started = Instant::now();
                         continue;
                     }
-                    m_down.add_bytes_out(Some(dc_key), data.len() as u64);
-                    out_down.fetch_add(data.len() as u64, Ordering::Relaxed);
-                    tg_dec.apply_keystream(&mut data);
-                    if let Some(ref mut enc) = clt_enc {
-                        enc.apply_keystream(&mut data);
+                    Ok(Err(_)) => {
+                        let reason = SessionEnd::UpstreamError;
+                        let Some(plan) = redial.as_ref() else {
+                            end = reason;
+                            break;
+                        };
+                        plan.tm
+                            .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                            .await;
+                        if reconnects >= MAX_UPSTREAM_REDIALS {
+                            end = reason;
+                            break;
+                        }
+                        let leg_age = leg_started.elapsed();
+                        if leg_age < REDIAL_QUICK_DEATH_WINDOW {
+                            tokio::time::sleep(REDIAL_QUICK_DEATH_PAUSE).await;
+                        }
+                        let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
+                            end = reason;
+                            break;
+                        };
+                        reconnects += 1;
+                        metrics.log(
+                            LogLevel::Info,
+                            "bridge",
+                            format!(
+                                "DC{} upstream errored after {:.1}s; re-dialled in place (#{reconnects})",
+                                dc_key,
+                                leg_age.as_secs_f64()
+                            ),
+                        );
+                        up = leg;
+                        leg_started = Instant::now();
+                        continue;
                     }
-                    if clt_write.write_all(&data).await.is_err() {
-                        return SessionEnd::ClientWriteError;
+                    Err(_elapsed) => {
+                        // Idle session: keep the upgrade alive instead of
+                        // letting the tunnel reap it.
+                        let writer = up.writer.clone();
+                        let mut w = writer.lock().await;
+                        let healthy = !w.is_closed() && w.send_ping(b"shum").await.is_ok();
+                        drop(w);
+                        if healthy {
+                            continue;
+                        }
+                        let reason = SessionEnd::UpstreamError;
+                        let Some(plan) = redial.as_ref() else {
+                            end = reason;
+                            break;
+                        };
+                        plan.tm
+                            .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                            .await;
+                        if reconnects >= MAX_UPSTREAM_REDIALS {
+                            end = reason;
+                            break;
+                        }
+                        let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
+                            end = reason;
+                            break;
+                        };
+                        reconnects += 1;
+                        up = leg;
+                        leg_started = Instant::now();
+                        continue;
                     }
-                    if clt_write.flush().await.is_err() {
-                        return SessionEnd::ClientWriteError;
-                    }
-                }
-                None => {
-                    let _ = clt_write.shutdown().await;
-                    return SessionEnd::UpstreamClosed;
                 }
             }
         }
-    });
+    }
 
-    tokio::pin!(up_task);
-    tokio::pin!(down_task);
-
-    let end = tokio::select! {
-        r = &mut up_task => {
-            let up_end = r.unwrap_or(SessionEnd::ClientReadError);
-            // Client finished (usually a clean half-close); let the downlink
-            // drain briefly, but report the client's own reason.
-            let _ = tokio::time::timeout(Duration::from_secs(5), &mut down_task).await;
-            down_task.abort();
-            up_end
-        }
-        r = &mut down_task => {
-            up_task.abort();
-            r.unwrap_or(SessionEnd::UpstreamError)
-        }
-    };
-
-    keepalive_task.abort();
     metrics.inc_session_close(end.counter_key());
 
     let elapsed = started.elapsed();
-    let bin = sess_in.load(Ordering::Relaxed);
-    let bout = sess_out.load(Ordering::Relaxed);
-    // Only upstream failures say anything about the dial path; a client that
-    // hangs up (or a malformed frame) must not steer transport selection.
-    let upstream_failure = matches!(end, SessionEnd::UpstreamError | SessionEnd::UpstreamSendError);
-    // A DPI kill shows up as a plain upstream EOF, not an error, so both the
-    // clean close and the hard error are reported as upstream-side endings.
-    let upstream_end = matches!(
-        end,
-        SessionEnd::UpstreamClosed | SessionEnd::UpstreamError | SessionEnd::UpstreamSendError
-    );
-    if let Some((tm, fronted)) = health {
-        tm.note_ws_session_end(fronted, elapsed, upstream_end, &metrics)
-            .await;
-    }
     if matches!(
         end,
         SessionEnd::UpstreamError | SessionEnd::UpstreamSendError
@@ -488,12 +747,13 @@ where
             LogLevel::Info,
             "bridge",
             format!(
-                "DC{} WS tunnel died ({}) after {:.1}s, in={}B out={}B",
+                "DC{} WS tunnel died ({}) after {:.1}s, in={}B out={}B, redials={}",
                 dc_key,
                 end.as_str(),
                 elapsed.as_secs_f64(),
-                bin,
-                bout
+                sess_in,
+                sess_out,
+                reconnects
             ),
         );
         return Err(TgProxyError::WsProtocol(format!(
@@ -506,12 +766,13 @@ where
         LogLevel::Debug,
         "bridge",
         format!(
-            "DC{} WS session ended ({}): {:.1}s, in={}B out={}B",
+            "DC{} WS session ended ({}): {:.1}s, in={}B out={}B, redials={}",
             dc_key,
             end.as_str(),
             elapsed.as_secs_f64(),
-            bin,
-            bout
+            sess_in,
+            sess_out,
+            reconnects
         ),
     );
     Ok(())
