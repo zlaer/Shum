@@ -1,0 +1,379 @@
+[1m[92m   Compiling[0m proc-macro2 v1.0.107
+[1m[92m   Compiling[0m libc v0.2.191
+[1m[92m   Compiling[0m quote v1.0.47
+[1m[92m   Compiling[0m unicode-ident v1.0.27
+[1m[92m   Compiling[0m cfg-if v1.0.5
+[1m[92m   Compiling[0m version_check v0.9.5
+[1m[92m   Compiling[0m generic-array v0.14.7
+[1m[92m   Compiling[0m typenum v1.20.1
+[1m[92m   Compiling[0m shlex v2.0.1
+[1m[92m   Compiling[0m find-msvc-tools v0.1.15
+[1m[92m   Compiling[0m cc v1.11.3
+[1m[92m   Compiling[0m syn v3.0.10
+[1m[92m   Compiling[0m getrandom v0.2.17
+[1m[92m   Compiling[0m smallvec v1.16.6
+[1m[92m   Compiling[0m crypto-common v0.1.7
+[1m[92m   Compiling[0m once_cell v1.21.4
+[1m[92m   Compiling[0m parking_lot_core v0.9.12
+[1m[92m   Compiling[0m scopeguard v1.2.0
+[1m[92m   Compiling[0m pin-project-lite v0.2.18
+[1m[92m   Compiling[0m subtle v2.6.1
+[1m[92m   Compiling[0m lock_api v0.4.14
+[1m[92m   Compiling[0m errno v0.3.15
+[1m[92m   Compiling[0m zeroize v1.9.2
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m zerocopy v0.8.66
+[1m[92m   Compiling[0m bytes v1.12.2
+[1m[92m   Compiling[0m ring v0.17.14
+[1m[92m   Compiling[0m rustls-pki-types v1.16.0
+[1m[92m   Compiling[0m parking_lot v0.12.5
+[1m[92m   Compiling[0m signal-hook-registry v1.4.8
+[1m[92m   Compiling[0m tracing-core v0.1.36
+[1m[92m   Compiling[0m block-buffer v0.10.4
+[1m[92m   Compiling[0m socket2 v0.6.5
+[1m[92m   Compiling[0m mio v1.2.5
+[1m[92m   Compiling[0m syn v2.0.119
+[1m[92m   Compiling[0m zmij v1.0.23
+[1m[92m   Compiling[0m untrusted v0.9.0
+[1m[92m   Compiling[0m itoa v1.0.19
+[1m[92m   Compiling[0m digest v0.10.7
+[1m[92m   Compiling[0m tokio-macros v2.7.2
+[1m[92m   Compiling[0m tokio v1.54.1
+[1m[92m   Compiling[0m tracing-attributes v0.1.31
+[1m[92m   Compiling[0m inout v0.1.4
+[1m[92m   Compiling[0m cpufeatures v0.2.17
+[1m[92m   Compiling[0m thiserror v2.0.21
+[1m[92m   Compiling[0m utf8parse v0.2.2
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m   Compiling[0m rustls v0.23.46
+[1m[92m   Compiling[0m serde_json v1.0.154
+[1m[92m   Compiling[0m anstyle-parse v1.0.0
+[1m[92m   Compiling[0m ppv-lite86 v0.2.21
+[1m[92m   Compiling[0m cipher v0.4.4
+[1m[92m   Compiling[0m tracing v0.1.44
+[1m[92m   Compiling[0m serde_derive v1.0.229
+[1m[92m   Compiling[0m thiserror-impl v2.0.21
+[1m[92m   Compiling[0m rand_core v0.6.4
+[1m[92m   Compiling[0m memchr v2.8.3
+[1m[92m   Compiling[0m equivalent v1.0.3
+[1m[92m   Compiling[0m hashbrown v0.17.2
+[1m[92m   Compiling[0m anstyle-query v1.1.5
+[1m[92m   Compiling[0m httparse v1.10.1
+[1m[92m   Compiling[0m anstyle v1.0.14
+[1m[92m   Compiling[0m colorchoice v1.0.5
+[1m[92m   Compiling[0m regex-syntax v0.8.12
+[1m[92m   Compiling[0m futures-core v0.3.34
+[1m[92m   Compiling[0m is_terminal_polyfill v1.70.2
+[1m[92m   Compiling[0m futures-sink v0.3.34
+[1m[92m   Compiling[0m tokio-util v0.7.20
+[1m[92m   Compiling[0m anstream v1.0.0
+[1m[92m   Compiling[0m indexmap v2.14.2
+[1m[92m   Compiling[0m regex-automata v0.4.19
+[1m[92m   Compiling[0m rand_chacha v0.3.1
+[1m[92m   Compiling[0m http v1.5.0
+[1m[92m   Compiling[0m slab v0.4.12
+[1m[92m   Compiling[0m lazy_static v1.5.1
+[1m[92m   Compiling[0m log v0.4.35
+[1m[92m   Compiling[0m ipnet v2.12.2
+[1m[92m   Compiling[0m fnv v1.0.7
+[1m[92m   Compiling[0m anyhow v1.0.105
+[1m[92m   Compiling[0m clap_lex v1.1.2
+[1m[92m   Compiling[0m atomic-waker v1.1.2
+[1m[92m   Compiling[0m strsim v0.11.1
+[1m[92m   Compiling[0m heck v0.5.0
+[1m[92m   Compiling[0m clap_derive v4.6.9
+[1m[92m   Compiling[0m clap_builder v4.6.10
+[1m[92m   Compiling[0m h2 v0.4.21
+[1m[92m   Compiling[0m shum-core v0.3.7 (/home/runner/work/Shum/Shum/crates/shum-core)
+[1m[92m   Compiling[0m matchers v0.2.0
+[1m[92m   Compiling[0m tracing-log v0.2.0
+[1m[92m   Compiling[0m sharded-slab v0.1.7
+[1m[92m   Compiling[0m rand v0.8.8
+[1m[92m   Compiling[0m aes v0.8.4
+[1m[92m   Compiling[0m ctr v0.9.2
+[1m[92m   Compiling[0m sha1 v0.10.7
+[1m[92m   Compiling[0m sha2 v0.10.9
+[1m[92m   Compiling[0m hmac v0.12.1
+[1m[92m   Compiling[0m webpki-roots v1.0.12
+[1m[92m   Compiling[0m thread_local v1.1.10
+[1m[92m   Compiling[0m nu-ansi-term v0.50.3
+[1m[92m   Compiling[0m base64 v0.22.1
+[1m[92m   Compiling[0m tracing-subscriber v0.3.23
+[1m[92m   Compiling[0m clap v4.6.10
+[1m[92m   Compiling[0m rustls-webpki v0.103.17
+[1m[92m   Compiling[0m tokio-rustls v0.26.6
+[1m[92m   Compiling[0m shum-tg-proxy v0.3.7 (/home/runner/work/Shum/Shum/crates/shum-tg-proxy)
+[1m[33mwarning[0m[1m: unused import: `AtomicU64`[0m
+ [1m[94m--> [0mcrates/shum-tg-proxy/src/bridge.rs:4:25
+  [1m[94m|[0m
+[1m[94m4[0m [1m[94m|[0m use std::sync::atomic::{AtomicU64, Ordering};
+  [1m[94m|[0m                         [1m[33m^^^^^^^^^[0m
+  [1m[94m|[0m
+  [1m[94m= [0m[1mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency[0m
+   [1m[94m--> [0mcrates/shum-tg-proxy/src/metrics.rs:198:14
+    [1m[94m|[0m
+[1m[94m198[0m [1m[94m|[0m             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+    [1m[94m|[0m              [1m[33m^^^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(deprecated)]` on by default
+[1m[96mhelp[0m: replace the use of the deprecated method
+    [1m[94m|[0m
+[1m[94m198[0m [91m- [0m            .[91mfetch_update[0m(Ordering::Relaxed, Ordering::Relaxed, |v| {
+[1m[94m198[0m [92m+ [0m            .[92mtry_update[0m(Ordering::Relaxed, Ordering::Relaxed, |v| {
+    [1m[94m|[0m
+
+[1m[33mwarning[0m[1m: value assigned to `end` is never read[0m
+   [1m[94m--> [0mcrates/shum-tg-proxy/src/bridge.rs:474:19
+    [1m[94m|[0m
+[1m[94m474[0m [1m[94m|[0m     let mut end = SessionEnd::ClientEof;
+    [1m[94m|[0m                   [1m[33m^^^^^^^^^^^^^^^^^^^^^[0m [1m[33mthis value is reassigned later and never used[0m
+[1m[94m...[0m
+[1m[94m540[0m [1m[94m|[0m                             end = SessionEnd::ClientReadError;
+    [1m[94m|[0m                             [1m[94m---------------------------------[0m [1m[94m`end` is overwritten here before the previous value is read[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: constant `WS_TIER_COOLDOWN` is never used[0m
+  [1m[94m--> [0mcrates/shum-tg-proxy/src/transport.rs:46:7
+   [1m[94m|[0m
+[1m[94m46[0m [1m[94m|[0m const WS_TIER_COOLDOWN: Duration = Duration::from_secs(60);
+   [1m[94m|[0m       [1m[33m^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[92m   Compiling[0m shumd v0.3.7 (/home/runner/work/Shum/Shum/crates/shumd)
+[1m[33mwarning[0m: `shum-tg-proxy` (lib) generated 4 warnings (run `cargo fix --lib -p shum-tg-proxy` to apply 2 suggestions)
+[1m[33mwarning[0m[1m: unused dependency `serde_json`[0m
+  [1m[94m--> [0mcrates/shum-core/Cargo.toml:13:1
+   [1m[94m|[0m
+[1m[94m13[0m [1m[94m|[0m serde_json = { workspace = true }
+   [1m[94m|[0m [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
+[1m[96mhelp[0m: consider removing the dependency on `serde_json`
+[1m[33mwarning[0m: `shum-core` (manifest) generated 1 warning
+[1m[33mwarning[0m[1m: unused dependency `sha1`[0m
+  [1m[94m--> [0mcrates/shum-tg-proxy/Cargo.toml:27:1
+   [1m[94m|[0m
+[1m[94m27[0m [1m[94m|[0m sha1 = { workspace = true }
+   [1m[94m|[0m [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
+[1m[96mhelp[0m: consider removing the dependency on `sha1`
+[1m[33mwarning[0m: `shum-tg-proxy` (manifest) generated 1 warning
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 24.01s
+Running 209 tests (mode=offline, tier=all, repo_root=/home/runner/work/Shum/Shum)
+[PASS] T1-F01-01 - Cargo workspace metadata & shum-core offline test suite
+[PASS] T1-F01-02 - Default shipped OpenWrt /etc/config/shum UCI schema validation
+[PASS] T1-F01-03 - UCI boolean & hex/decimal fwmark/bypass_mark parsing equivalence
+[PASS] T1-F01-04 - Partial UCI config preserves default lists & sections
+[PASS] T1-F01-05 - Full UCI options & lists applied into compiled config and nft
+[PASS] T2-F01-01 - Negative: malformed UCI syntax & unknown section/option/list keys
+[PASS] T2-F01-02 - Boundary: zero & colliding fwmark/bypass_mark rejected
+[PASS] T2-F01-03 - Boundary: tg_proxy.pool_size (0 vs 1) and max_age_secs (9 vs 10)
+[PASS] T2-F01-04 - Negative: bad secret; explicit DD with empty domain is valid
+[PASS] T2-F01-05 - Negative: invalid log_level, run_dir, SocketAddr, dc=0, and TG CIDR
+[PASS] T1-F02-01 - dist/aarch64/nfqws2 ELF64 aarch64 static/musl ABI & markers
+[PASS] T1-F02-02 - All 5 staged Lua scripts exist, pass syntax check & match upstream hashes
+[PASS] T1-F02-03 - lua/shum-extras.lua hostfakesplit_altorder v1 transmission parity
+[PASS] T1-F02-04 - scripts/build-nfqws2.ps1 pinned dependency SHA-256 & Lua staging
+[PASS] T1-F02-05 - Compiled nfqws2.conf --lua-init order & MAX_CONFIG_FILE_SIZE parity
+[PASS] T2-F02-01 - Negative: reject x86_64/glibc/truncated ELF & corrupt Lua syntax
+[PASS] T2-F02-02 - Boundary: nfqws2.conf > 16381 byte limit rejected cleanly
+[PASS] T2-F02-03 - Negative: '#' comment characters rejected in extra_args & custom_profiles
+[PASS] T2-F02-04 - Boundary: quoted tokens vs unterminated quote in extra_args
+[PASS] T2-F02-05 - Boundary: --bind-fix4, --bind-fix6 & --debug flag toggling
+[PASS] T1-F03-01 - All 22 vendor .bat presets & 23 .bin blobs present with SHA-256 parity
+[PASS] T1-F03-02 - shumctl presets --json enumerates all 22 presets & 21 fake blobs
+[PASS] T1-F03-03 - All 22 presets compile to valid nfqws2.conf (<=16381B, no #/--wf-*)
+[PASS] T1-F03-04 - Strategy parity: tls_client_hello_clone, hostfakesplit_altorder, tcp_md5/seq/ts
+[PASS] T1-F03-05 - ip_id=zero on P4 Google profile parity across all 22 presets
+[PASS] T2-F03-01 - Preset lookup normalization (id, display name, .bat, case/spaces)
+[PASS] T2-F03-02 - Negative: unknown preset id / .bat rejected cleanly
+[PASS] T2-F03-03 - alt5 IPv4 all-port syndata & exp L7 QUIC + fonts.googleapis.com exclude
+[PASS] T2-F03-04 - Custom profiles injection with and without leading --new separator
+[PASS] T2-F03-05 - Blob magic & payload sanity across all 21 staged TLS/QUIC/STUN .bin files
+[PASS] T1-F04-01 - GameFilter 4 modes (disabled, all, tcp, udp) profiles & nft ports
+[PASS] T1-F04-02 - Custom game_filter_tcp_ports & game_filter_udp_ports reflected in conf & nft
+[PASS] T1-F04-03 - IPSet mode cycle (loaded -> none -> any -> loaded) & backup preservation
+[PASS] T1-F04-04 - Active Discord & Game UDP fake swap updates ACTIVE_*.bin SHA-256
+[PASS] T1-F04-05 - Dummy port 12 from Windows .bat never emitted in conf or nft-gen
+[PASS] T2-F04-01 - Negative: invalid game_filter & ipset_mode enum values rejected
+[PASS] T2-F04-02 - Boundary & negative: game_filter port ranges (0, inverted, 65536, 1-65535)
+[PASS] T2-F04-03 - Negative: ipset_mode=loaded without ipset-all.txt.backup fails cleanly
+[PASS] T2-F04-04 - Negative: unknown fake blob name & path traversal rejected
+[PASS] T2-F04-05 - Boundary: preset-specific GameFilter cutoffs (n3/n4/n5) & exp dual fakes
+[PASS] T1-F05-01 - Vendor default list files exist and pass domain/IP format checks
+[PASS] T1-F05-02 - shumctl lists initializes all 10 list kinds including tg-cidrs.txt
+[PASS] T1-F05-03 - Domain list valid syntax (^exact, !bang, comments) round-trip
+[PASS] T1-F05-04 - IP/CIDR list valid IPv4/IPv6 CIDRs & bare IPs (::1) round-trip
+[PASS] T1-F05-05 - Atomic list write leaves zero .tmp.* files & preserves user edits
+[PASS] T2-F05-01 - Negative: domain validation rejects whitespace, '..', leading/trailing '.' or '-'
+[PASS] T2-F05-02 - Boundary: domain length 253 vs 254 and label length 63 vs 64
+[PASS] T2-F05-03 - Negative: IP/CIDR list rejects bad IPs, /33, /129 & domains
+[PASS] T2-F05-04 - Negative: unknown list name & path traversal rejected without creating files
+[PASS] T2-F05-05 - Negative: failed validation on write preserves prior valid list atomically
+[PASS] T1-F11-01 - shumd target binary is valid ELF64 aarch64 static/musl
+[PASS] T1-F11-02 - shumd --help and --version CLI contract
+[PASS] T1-F11-03 - shumd --check validates UCI & renders nfqws2.conf and shum.nft
+[PASS] T1-F11-04 - shumd status.json schema matches PROJECT.md contract
+[PASS] T1-F11-05 - shumd respects global.enabled=0 and zapret.enabled=0
+[PASS] T1-F11-06 - nfqws2 ELF64 present & shumd supervisor wiring verified
+[PASS] T2-F11-01 - Negative: missing UCI config path rejected cleanly by shumd
+[PASS] T2-F11-02 - Negative: malformed UCI & unknown preset rejected by shumd
+[PASS] T2-F11-03 - Negative: fwmark == bypass_mark collision rejected by shumd
+[PASS] T2-F11-04 - Boundary: zero fwmark/bypass_mark rejected by shumd
+[PASS] T2-F11-05 - Negative: missing bin_dir/lua_dir assets detected cleanly
+[PASS] T2-F11-06 - Boundary: nfqws2.conf >16381B ConfigTooLarge rejected by shumd
+[PASS] T1-F12-01 - shumctl target binary is valid ELF64 aarch64 static/musl
+[PASS] T1-F12-02 - shumctl --help lists all 8 required subcommands
+[PASS] T1-F12-03 - shumctl presets --json & human output return all 22 presets & fakes
+[PASS] T1-F12-04 - shumctl lists --json enumerates list files in lists_dir
+[PASS] T1-F12-05 - shumctl status --json & doctor --json return valid structured JSON
+[PASS] T1-F12-06 - shumctl nft-gen & logs --json operate offline cleanly
+[PASS] T2-F12-01 - Negative: unknown subcommand & unknown flag fail non-zero
+[PASS] T2-F12-02 - Negative: missing UCI config fails nft-gen and apply
+[PASS] T2-F12-03 - Negative: corrupt status.json handled gracefully without panic
+[PASS] T2-F12-04 - Negative: invalid UCI values rejected by apply & nft-gen
+[PASS] T2-F12-05 - Negative: shumctl lists rejects unknown name & bad CIDR
+[PASS] T2-F12-06 - Boundary: shumctl logs --limit 0, 1, 10000 boundary handling
+[PASS] T1-F13-01 - Default OpenWrt /etc/config/shum passes validate_shum_uci
+[PASS] T1-F13-02 - OpenWrt /etc/init.d/shum procd script structure & HUP reload
+[PASS] T1-F13-03 - OpenWrt hotplug script 90-shum structure
+[PASS] T1-F13-04 - nft-gen table inet shum_zapret predefrag conntrack-safe NFQUEUE bypass
+[PASS] T1-F13-05 - nft-gen fw4 dstnat Telegram REDIRECT excluding 0x08000000
+[PASS] T1-F13-06 - nft-gen incorporates GameFilter TCP/UDP port ranges
+[PASS] T2-F13-01 - Boundary: flow_offload_exempt=0 vs 1 toggles offload bypass rules
+[PASS] T2-F13-02 - Boundary: module independence transparent_enabled=0 vs zapret.enabled=0
+[PASS] T2-F13-03 - Boundary: qnum limits (-1, 65536 rejected; 0, 1, 65535 accepted)
+[PASS] T2-F13-04 - Boundary: transparent_listen_v4 port limits (0, 65536 rejected; 1, 65535 accepted)
+[PASS] T2-F13-05 - Boundary & negative: custom & malformed telegram_cidrs_v4 handling
+[PASS] T2-F13-06 - Negative: check_nft_syntax rejects tampered/malformed nft rulesets
+[PASS] T1-F14-01 - Packaging scripts & OpenWrt Makefile exist and compile
+[PASS] T1-F14-02 - Built .apk passes inspect_apk & contains Shum markers
+[PASS] T1-F14-03 - Built .ipk passes inspect_ipk & contains expected control/data layout
+[PASS] T1-F14-04 - .ipk executable permissions (0o111) & conffiles metadata valid
+[PASS] T1-F14-05 - dist/ SHA256SUMS manifest matches built artifacts
+[PASS] T1-F14-06 - pack-apk.py & pack-ipk.py produce deterministic reproducible archives
+[PASS] T2-F14-01 - Negative: inspect_apk rejects Zip, tar.gz, truncated & schema=0 files
+[PASS] T2-F14-02 - Negative: inspect_ipk rejects corrupt ar, missing control/data archives
+[PASS] T2-F14-03 - Negative: pack-apk.py & pack-ipk.py reject missing staging directory
+[PASS] T2-F14-04 - Negative: pack-apk.py & pack-ipk.py reject empty package name
+[PASS] T2-F14-05 - Negative: 1-byte tampered artifact detected by SHA-256 verification
+[PASS] T2-F14-06 - Hygiene: OpenWrt Makefile & scripts have zero Windows paths or CRLF
+[PASS] T1-F15-01 - luci-app-shum Makefile & zero Lua runtime dependency
+[PASS] T1-F15-02 - LuCI menu.d JSON schema & 5-tab view routing
+[PASS] T1-F15-03 - rpcd acl.d least-privilege permissions match menu ACL
+[PASS] T1-F15-04 - rpcd luci.shum ucode/ash compatibility & 7-method exposure
+[PASS] T1-F15-05 - rpcd <-> shumctl JSON contract parity (status, presets, lists, logs)
+[PASS] T1-F15-06 - rpcd save_list, action allowlist & .apk/.ipk staging
+[PASS] T2-F15-01 - Negative: ACL wildcard & file/exec privilege escalation rejected
+[PASS] T2-F15-02 - Negative: rpcd action rejects unlisted ops & shell metacharacters
+[PASS] T2-F15-03 - Negative: get_list/save_list rejects path traversal & unknown lists
+[PASS] T2-F15-04 - Negative: invalid JSON & missing params handled without crash
+[PASS] T2-F15-05 - Boundary: oversized save_list payload & logs limit bounds
+[PASS] T2-F15-06 - Negative: menu/acl referential integrity & malformed JSON rejection
+[PASS] T1-F16-01 - All 5 LuCI ES6 JS views exist & pass node --check
+[PASS] T1-F16-02 - status.js RPC bindings, polling & tg_stats counters
+[PASS] T1-F16-03 - settings.js toggles, 22-preset/fake/GameFilter/IPSet & custom params
+[PASS] T1-F16-04 - lists.js domain/IP/CIDR editor get_list/save_list roundtrip
+[PASS] T1-F16-05 - logs.js source filter, line limit & live refresh
+[PASS] T1-F16-06 - Mock HTTP/ubus LuCI panel DOM check (+ Playwright when installed)
+[PASS] T2-F16-01 - Negative: check_js_syntax rejects broken ES6 & Lua CBI tokens
+[PASS] T2-F16-02 - Security: XSS & unsafe sink hygiene across all 5 JS views
+[PASS] T2-F16-03 - Negative: JS views handle /ubus RPC error & HTTP 500 cleanly
+[PASS] T2-F16-04 - Boundary: empty tg_stats, zero logs & 1000-line list render
+[PASS] T2-F16-05 - Negative: invalid domain/CIDR & save_list failure handling
+[PASS] T2-F16-06 - Menu-to-view & luci-app-shum package static asset consistency
+[PASS] T1-F16-07 - Overview current version, check_update button & shum-update script
+[PASS] T1-F16-08 - Async updater job: non-blocking update RPC, progress polling & check cache
+[PASS] T2-F16-07 - Negative: update single-flight, invalid version & bounded check timeout
+[PASS] T1-F06-01 - Transparent raw obfuscated2 (secret='', dc_idx=2) routes to upstream WS
+[PASS] T1-F06-02 - Transparent raw obfuscated2 preserves media (dc_idx=-4) and test DC (10002)
+[PASS] T1-F06-03 - Transparent dc_idx=0 resolves DC via SO_ORIGINAL_DST IP-to-DC fallback
+[PASS] T2-F06-07 - Boundary: non-DC obfs2 dc_idx falls back to the destination IP
+[ERROR       ] T2-F06-08      (704.5ms) Corner: stale pooled WS is redialled instead of dropping the session
+  Reason: Unexpected EOF from 127.0.0.1:32849 waiting for MTProto echo
+[PASS] T2-F06-09 - Boundary: idle upstream WS receives keepalive pings
+[PASS] T2-F06-10 - Corner: early tier-1 death benches direct WS and retries via Cloudflare
+[PASS] T2-F06-11 - Corner: dying upstream leg is re-dialled without dropping the client
+[PASS] T1-F06-04 - Transparent TLS ClientHello passthrough preserves SNI to origin
+[PASS] T1-F06-05 - Transparent HTTP and unknown non-MTProto passthrough to origin
+[PASS] T1-F06-06 - Dual-stack IPv6 transparent listener and SO_MARK 0x08000000 contract
+[PASS] T2-F06-01 - Boundary: truncated initial handshakes (1B, 7B, 63B) close cleanly
+[PASS] T2-F06-02 - Boundary: reserved obfuscated2 prefixes never parsed as MTProto
+[PASS] T2-F06-03 - Negative: corrupted tag and dd-secret rejected on raw transparent listener
+[PASS] T2-F06-04 - Negative: self-loop / un-redirected direct connect guard prevents looping
+[PASS] T2-F06-05 - Corner: stalled slowloris first-byte peek does not starve valid clients
+[PASS] T2-F06-06 - Negative: transparent_enabled=0 disables port; invalid bypass_mark rejected
+[PASS] T1-F07-01 - Explicit dd mode (16B secret) obfuscated2 handshake & bidirectional relay
+[PASS] T1-F07-02 - Explicit ee Fake-TLS ClientHello/ServerHello handshake + AppData relay
+[PASS] T1-F07-03 - Fake-TLS ee accepts boundary timestamps within +/-120s window
+[PASS] T1-F07-04 - Active-probe masking forwards real TLS probe with SNI to origin
+[PASS] T1-F07-05 - Active-probe masking forwards wrong-secret Fake-TLS ClientHello verbatim
+[PASS] T1-F07-06 - Explicit ee concurrent sessions & multi-record AppData (>16384B)
+[PASS] T2-F07-01 - Boundary: Fake-TLS timestamps outside +/-120s (-125s/+125s) rejected & masked
+[PASS] T2-F07-02 - Negative: replay cache rejects duplicate identical ee ClientHello
+[PASS] T2-F07-03 - Boundary: replay cache retains 256 unique entries and rejects earlier replays
+[PASS] T2-F07-04 - Negative: malformed TLS ClientHellos handled cleanly without crash
+[PASS] T2-F07-05 - Negative: secret mode mismatch & tampered ee ClientHello rejected
+[PASS] T2-F07-06 - Negative: explicit_enabled=0 closes port; dead mask origin handled safely
+[PASS] T1-F08-01 - Abridged short & extended discrete WS OP_BINARY framing
+[PASS] T1-F08-02 - Intermediate 4-cipher AES-256-CTR bidirectional roundtrip
+[PASS] T1-F08-03 - Padded MTProto framing with random padding and quick_ack recovery
+[PASS] T1-F08-04 - Explicit ee+dd frontend to raw WS upstream 4-cipher bridge
+[PASS] T1-F08-05 - Multi-packet burst (5 packets) discrete framing & FIFO CTR sync
+[PASS] T1-F08-06 - relay_init reserved-byte & zero-continuation avoidance across 25 sessions
+[PASS] T2-F08-01 - Boundary: 1-byte TCP trickle delivery of init & multi-packet stream
+[PASS] T2-F08-02 - Boundary: 508B abridged & 16KB/131KB WS extended-length frames
+[PASS] T2-F08-03 - Corner: fragmented upstream WS (OP_CONT) & unsolicited OP_PING handling
+[PASS] T2-F08-04 - Negative: invalid abridged 0-word headers rejected cleanly
+[PASS] T2-F08-05 - Negative: invalid intermediate & padded length boundaries rejected
+[PASS] T2-F08-06 - Negative: oversized frame length DoS guard & mid-frame EOF cleanup
+[PASS] T1-F09-01 - WsPool warm WS pooling & connection reuse under pool_size=2
+[PASS] T1-F09-02 - Domain fronting TLS SNI (sprinthost.ru) vs HTTP Host (kws2.web.telegram.org)
+[PASS] T1-F09-03 - CfWs kws{dc} subdomain routing across DC2 & DC4
+[PASS] T1-F09-04 - CfH2Pool HTTP/2 POST /api media endpoint for media DC (dc_idx < 0)
+[PASS] T1-F09-05 - CfWs domain balancer routing when direct WS unavailable
+[PASS] T1-F09-06 - TcpFallback direct obfuscated2 TCP to DC when WS/CF unavailable
+[PASS] T2-F09-01 - Boundary: CfWs HTTP 429 cooldown & TcpFallback recovery
+[PASS] T2-F09-02 - Cascade: Direct WS 502 -> CfWs refused -> TcpFallback
+[PASS] T2-F09-03 - Corner: blackholed/hanging upstream timeout triggers fallback cleanly
+[PASS] T2-F09-04 - Negative: direct WS HTTP 302 redirect avoids loop & falls back
+[PASS] T2-F09-05 - Negative: CfH2Pool HTTP/2 500 error recovery without daemon crash
+[PASS] T2-F09-06 - Negative: all transports exhausted closes cleanly without hang
+[PASS] T1-F10-01 - status.json & shumctl status --json intercepted vs passthrough counters
+[PASS] T1-F10-02 - Per-transport telemetry counters (ws, tcp_fallback) accuracy
+[PASS] T1-F10-03 - Byte counters (bytes_in/bytes_out) & per-DC breakdown
+[PASS] T1-F10-04 - shumctl logs --json ring-buffer entries & --source tg filtering
+[PASS] T1-F10-05 - Human-readable shumctl status & logs consistency with --json
+[PASS] T2-F10-01 - Concurrency: atomic counter monotonicity across 10 concurrent sessions
+[PASS] T2-F10-02 - Boundary: ring-buffer wraparound bounds count & retains newest entries
+[PASS] T2-F10-03 - Boundary: shumctl logs --limit 0 and --limit 999999 edge cases
+[PASS] T2-F10-04 - Negative: missing and corrupted status.json handled without Rust panic
+[PASS] T2-F10-05 - Concurrency: atomic status.json write-temp-rename prevents torn JSON
+[PASS] T3-01 - F1xF3: UCI transport flags x preset compilation parity
+[PASS] T3-02 - F2xF3: nfqws2 ELF + Lua engine x all 22 compiled presets
+[PASS] T3-03 - F4xF3xF5: GameFilter x IPSet x ActiveFakes x Presets matrix
+[PASS] T3-04 - F5xF11xF12: Atomic list updates x shumd/shumctl reload
+[PASS] T3-05 - F6xF11xF13: Disjoint SO_MARK/DESYNC_MARK x fw4 nftables
+[PASS] T3-06 - F1xF6xF13: Custom telegram_cidrs UCI x fw4 dstnat redirect
+[PASS] T3-07 - F7xF8xF9: Explicit ee/dd x MsgSplitter x WsPool domain fronting
+[PASS] T3-08 - F6xF8xF9: Transparent dc_idx=0 fallback x MsgSplitter x CfH2Pool
+[PASS] T3-09 - F9xF6xF10: CF Worker 429 cooldown x TcpFallback x telemetry
+[PASS] T3-10 - F6xF7xF10: Transparent TLS passthrough x ee masking x telemetry
+[PASS] T3-11 - F10xF12xF15: Proxy telemetry/logs x shumctl JSON x rpcd parity
+[PASS] T3-12 - F16xF1xF11: LuCI ES6 JS views x UCI schema x shumd --check
+[PASS] T3-13 - F15xF16xF5: LuCI lists.js x rpcd get/save_list x shumctl lists
+[PASS] T3-14 - F14xF13xF11: shum .apk/.ipk x procd init.d x hotplug layout
+[PASS] T3-15 - F14xF15xF16: luci-app-shum .apk/.ipk x rpcd x ES6 JS layout
+[PASS] T3-16 - F11xF12xF13: shumd --check x shumctl doctor x fw4 nft toggles
+[PASS] T3-17 - F17xF13xF14: RouterSession rollback x real .apk & nft contract
+[PASS] T3-18 - F2xF4xF12: shumctl presets --json x Active UDP Fake swaps
+[PASS] T4-07 - Scenario #7: Concurrent zapret2 (0x40000000) + tg-proxy (0x08000000) CF fallback
+[PASS] T4-08 - Scenario #8: Explicit ee Fake-TLS + active-probe masking against real TLS SNI
+[PASS] T4-09 - Scenario #9: GameFilter + IPSet + Active Fake lifecycle via CLI & LuCI
+
+Summary: total=209 pass=208 fail=0 missing_impl=0 error=1 skip=0
