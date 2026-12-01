@@ -1688,7 +1688,7 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
         cf_proxy_domain="cf-ws.example.com",
         fallback_cfproxy=True,
         tcp_fallback=False,
-        pool_size=0,
+        pool_size=1,
         wss_endpoint=f"https://127.0.0.1:{dying.port}",
         cf_ws_endpoint=f"https://127.0.0.1:{cf.port}",
         ca_certs=[c for c in (dying.cert_path, cf._cert.cert_path if cf._cert else None) if c],
@@ -3073,7 +3073,16 @@ def test_t2_f09_05_cf_h2_500_and_mtproto_404_recovery(ctx: TestContext) -> None:
         pass
     assert_true(proxy.proc.poll() is None, "Proxy crashed after H2 500")
     # Subsequent DC2 session succeeds
-    assert_eq(_obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, payload=b"POST_H2_500_OK!!"), b"POST_H2_500_OK!!")
+    try:
+        echo = _obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, payload=b"POST_H2_500_OK!!")
+    except Exception as exc:  # noqa: BLE001 - surface daemon logs on failure
+        raise AssertionError(
+            f"{exc}; ws_ok={[(r.status_returned, r.host_header) for r in wss_ok.connections]}; "
+            f"dc={[(r.valid, r.bytes_in) for r in dc.connections]}\n"
+            f"--- status ---\n{proxy.read_status_json()}\n"
+            f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
+        ) from exc
+    assert_eq(echo, b"POST_H2_500_OK!!")
 
 
 def test_t2_f09_06_all_transports_exhausted_closes_cleanly(ctx: TestContext) -> None:
