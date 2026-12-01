@@ -1549,7 +1549,9 @@ def test_t2_f06_08_stale_pooled_ws_is_redialled_transparently(ctx: TestContext) 
     while len(wss.connections) < 2 and time.monotonic() < deadline:
         time.sleep(0.02)
     assert_true(wss.drop_connections() >= 1, "no idle pooled WS to drop")
-    time.sleep(0.3)  # give the kernel time to deliver the reset
+    # Sockets returned less than WS_POOL_FRESH_WINDOW (1 s) ago are reused without a
+    # liveness ping, so the entry has to age past that window for this case to apply.
+    time.sleep(1.2)  # give the kernel time to deliver the reset
 
     reset_payload, reset_echo = roundtrip("AFTER_RESET")
     assert_eq(reset_echo, reset_payload, "session after a pooled reset was not bridged")
