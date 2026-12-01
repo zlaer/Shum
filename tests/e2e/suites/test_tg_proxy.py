@@ -830,6 +830,7 @@ class _InspectingWssServer:
         send_ping: bool = False,
         extra_domains: tuple[str, ...] = (),
         close_after_ms: Optional[int] = None,
+        close_only_first: Optional[int] = None,
     ) -> None:
         self.host = "127.0.0.1"
         self.port = 0
@@ -841,8 +842,11 @@ class _InspectingWssServer:
         self.send_ping = send_ping
         self.extra_domains = extra_domains
         # Simulates a DPI that lets the handshake through and then kills the
-        # TLS session a few hundred ms later.
+        # TLS session a few hundred ms later. `close_only_first` limits that to
+        # the first N upgrades, so a re-dial can be observed landing elsewhere.
         self.close_after_ms = close_after_ms
+        self.close_only_first = close_only_first
+        self._served = 0
         self._sni_map: dict[int, Optional[str]] = {}
         self.connections: list[_InspectingWsRecord] = []
         self._live_writers: list[asyncio.StreamWriter] = []
@@ -922,7 +926,10 @@ class _InspectingWssServer:
         await writer.drain()
         self._live_writers.append(writer)
 
-        if self.close_after_ms is not None:
+        self._served += 1
+        if self.close_after_ms is not None and (
+            self.close_only_first is None or self._served <= self.close_only_first
+        ):
             await asyncio.sleep(self.close_after_ms / 1000.0)
             return
 
@@ -1656,6 +1663,82 @@ def test_t2_f06_10_early_tier1_death_benches_direct_ws(ctx: TestContext) -> None
         any(rec.status_returned == 101 and rec.host_header == "kws2.cf-ws.example.com" for rec in cf.connections),
         "the retry did not use the Cloudflare WS tier",
     )
+
+
+def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> None:
+    """A dying upstream leg is replaced without closing the client socket.
+
+    Field logs on 0.3.4 show thousands of ``upstream_closed`` session ends over
+    the Cloudflare tier: the tunnel dies every few seconds, the proxy closes the
+    client connection, Telegram reconnects - on the phone and on the desktop at
+    the same time, which is exactly the "blinks for a moment" report. The
+    client's obfuscated2 stream must survive the swap: the proxy re-keys only
+    the upstream leg.
+    """
+    dying = _start_inspecting_wss(
+        ctx, mtproto_mode=True, close_after_ms=200, close_only_first=1
+    )
+    cf = ctx.mocks.start_wss_server(
+        mtproto_mode=True,
+        extra_domains=("kws2.cf-ws.example.com", "cf-ws.example.com"),
+    )
+    proxy = _start_proxy(
+        ctx,
+        transparent_enabled=True,
+        cf_proxy_domain="cf-ws.example.com",
+        fallback_cfproxy=True,
+        tcp_fallback=False,
+        pool_size=0,
+        wss_endpoint=f"https://127.0.0.1:{dying.port}",
+        cf_ws_endpoint=f"https://127.0.0.1:{cf.port}",
+        ca_certs=[c for c in (dying.cert_path, cf._cert.cert_path if cf._cert else None) if c],
+        orig_dst_override="149.154.167.51:443",
+        require_orig_dst_override=True,
+    )
+
+    tag = mtproto.PROTO_TAG_INTERMEDIATE
+    init, ciphers = mtproto.build_obfs2_init(tag, dc_idx=2)
+    first = b"BEFORE_REDIAL"
+    second = b"AFTER_REDIAL"
+
+    with socket.create_connection(proxy.transparent_v4, timeout=6.0) as sock:
+        sock.settimeout(6.0)
+        sock.sendall(init + ciphers.encrypt(mtproto.encode_frame(tag, first)))
+        assert_eq(_obfs2_read_payload(sock, ciphers, tag), first)
+
+        # The first leg is killed by the "DPI" 200 ms in; the session must stay.
+        time.sleep(1.2)
+        sock.sendall(ciphers.encrypt(mtproto.encode_frame(tag, second)))
+        assert_eq(
+            _obfs2_read_payload(sock, ciphers, tag),
+            second,
+            "client session did not survive the upstream re-dial",
+        )
+
+    assert_true(
+        len(dying.connections) >= 1, "the dying upstream never saw the session"
+    )
+    assert_true(
+        any(rec.status_returned == 101 for rec in cf.connections),
+        "the re-dial did not land on the Cloudflare WS tier",
+    )
+
+
+def _obfs2_read_payload(
+    sock: socket.socket, ciphers: "mtproto.Obfs2Ciphers", tag: bytes
+) -> bytes:
+    """Reads exactly one MTProto frame on an already-established client socket."""
+    buf = bytearray()
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise EOFError("client socket closed while waiting for the echo")
+        buf.extend(ciphers.decrypt(chunk))
+        decoded = mtproto.decode_frame(
+            tag, buf, strip_mode="mtproto" if tag == mtproto.PROTO_TAG_PADDED else "mod4"
+        )
+        if decoded is not None:
+            return decoded[0]
 
 
 def test_t1_f06_04_transparent_tls_passthrough_preserves_sni(ctx: TestContext) -> None:
@@ -3503,6 +3586,7 @@ def get_tests() -> list[TestCase]:
         TestCase("T2-F06-08", 2, "F6", "offline", "Corner: stale pooled WS is redialled instead of dropping the session", test_t2_f06_08_stale_pooled_ws_is_redialled_transparently),
         TestCase("T2-F06-09", 2, "F6", "offline", "Boundary: idle upstream WS receives keepalive pings", test_t2_f06_09_ws_keepalive_ping_keeps_idle_session),
         TestCase("T2-F06-10", 2, "F6", "offline", "Corner: early tier-1 death benches direct WS and retries via Cloudflare", test_t2_f06_10_early_tier1_death_benches_direct_ws),
+        TestCase("T2-F06-11", 2, "F6", "offline", "Corner: dying upstream leg is re-dialled without dropping the client", test_t2_f06_11_upstream_redial_keeps_client_session),
         TestCase("T1-F06-04", 1, "F6", "offline", "Transparent TLS ClientHello passthrough preserves SNI to origin", test_t1_f06_04_transparent_tls_passthrough_preserves_sni),
         TestCase("T1-F06-05", 1, "F6", "offline", "Transparent HTTP and unknown non-MTProto passthrough to origin", test_t1_f06_05_transparent_http_and_unknown_passthrough),
         TestCase("T1-F06-06", 1, "F6", "offline", "Dual-stack IPv6 transparent listener and SO_MARK 0x08000000 contract", test_t1_f06_06_ipv6_transparent_and_so_mark_contract),
