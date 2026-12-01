@@ -522,6 +522,9 @@ def _start_proxy(
     env["SHUM_CONFIG"] = str(uci_path)
     env["SHUM_RUN_DIR"] = str(run_dir)
     env["SHUM_TG_DISABLE_STARTUP_MASK_PROBE"] = "1"
+    # Keep transport-selection tests offline: the built-in CF worker pool would
+    # otherwise be dialled for real whenever a test leaves cf_proxy_domain empty.
+    env["SHUM_TG_DISABLE_DEFAULT_CF"] = "1"
     env.setdefault("RUST_LOG", "debug")
     if ca_bundle is not None:
         env["SHUM_TG_CA_CERT"] = str(ca_bundle)
@@ -830,6 +833,7 @@ class _InspectingWssServer:
         send_ping: bool = False,
         extra_domains: tuple[str, ...] = (),
         close_after_ms: Optional[int] = None,
+        close_only_first: Optional[int] = None,
     ) -> None:
         self.host = "127.0.0.1"
         self.port = 0
@@ -841,8 +845,11 @@ class _InspectingWssServer:
         self.send_ping = send_ping
         self.extra_domains = extra_domains
         # Simulates a DPI that lets the handshake through and then kills the
-        # TLS session a few hundred ms later.
+        # TLS session a few hundred ms later. `close_only_first` limits that to
+        # the first N upgrades, so a re-dial can be observed landing elsewhere.
         self.close_after_ms = close_after_ms
+        self.close_only_first = close_only_first
+        self._served = 0
         self._sni_map: dict[int, Optional[str]] = {}
         self.connections: list[_InspectingWsRecord] = []
         self._live_writers: list[asyncio.StreamWriter] = []
@@ -922,7 +929,10 @@ class _InspectingWssServer:
         await writer.drain()
         self._live_writers.append(writer)
 
-        if self.close_after_ms is not None:
+        self._served += 1
+        if self.close_after_ms is not None and (
+            self.close_only_first is None or self._served <= self.close_only_first
+        ):
             await asyncio.sleep(self.close_after_ms / 1000.0)
             return
 
@@ -1658,6 +1668,86 @@ def test_t2_f06_10_early_tier1_death_benches_direct_ws(ctx: TestContext) -> None
     )
 
 
+def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> None:
+    """A dying upstream leg is replaced without closing the client socket.
+
+    Field logs on 0.3.4 show thousands of ``upstream_closed`` session ends over
+    the Cloudflare tier: the tunnel dies every few seconds, the proxy closes the
+    client connection, Telegram reconnects - on the phone and on the desktop at
+    the same time, which is exactly the "blinks for a moment" report. The
+    client's obfuscated2 stream must survive the swap: the proxy re-keys only
+    the upstream leg.
+    """
+    dying = _start_inspecting_wss(
+        ctx, mtproto_mode=True, close_after_ms=200, close_only_first=1
+    )
+    cf = ctx.mocks.start_wss_server(
+        mtproto_mode=True,
+        extra_domains=("kws2.cf-ws.example.com", "cf-ws.example.com"),
+    )
+    proxy = _start_proxy(
+        ctx,
+        transparent_enabled=True,
+        cf_proxy_domain="cf-ws.example.com",
+        fallback_cfproxy=True,
+        tcp_fallback=False,
+        pool_size=1,
+        wss_endpoint=f"https://127.0.0.1:{dying.port}",
+        cf_ws_endpoint=f"https://127.0.0.1:{cf.port}",
+        ca_certs=[c for c in (dying.cert_path, cf._cert.cert_path if cf._cert else None) if c],
+        orig_dst_override="149.154.167.51:443",
+        require_orig_dst_override=True,
+    )
+
+    tag = mtproto.PROTO_TAG_INTERMEDIATE
+    init, ciphers = mtproto.build_obfs2_init(tag, dc_idx=2)
+    first = b"BEFORE_REDIAL_01"
+    second = b"AFTER_REDIAL__01"
+
+    with socket.create_connection(proxy.transparent_v4, timeout=6.0) as sock:
+        sock.settimeout(6.0)
+        # The first frame goes into the leg that the "DPI" kills 200 ms later;
+        # the mock swallows it and never answers, exactly like a reset tunnel.
+        sock.sendall(init + ciphers.encrypt(mtproto.encode_frame(tag, first)))
+        time.sleep(1.2)
+        sock.sendall(ciphers.encrypt(mtproto.encode_frame(tag, second)))
+        try:
+            echoed = _obfs2_read_payload(sock, ciphers, tag)
+        except Exception as exc:  # noqa: BLE001 - surface daemon logs on failure
+            raise AssertionError(
+                f"{exc}; dying={[(r.status_returned, r.host_header) for r in dying.connections]}; "
+                f"cf={[(r.status_returned, r.host_header, len(r.frames_in)) for r in cf.connections]}\n"
+                f"--- status ---\n{proxy.read_status_json()}\n"
+                f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
+            ) from exc
+        assert_eq(echoed, second, "client session did not survive the upstream re-dial")
+
+    assert_true(
+        len(dying.connections) >= 1, "the dying upstream never saw the session"
+    )
+    assert_true(
+        any(rec.status_returned == 101 for rec in cf.connections),
+        "the re-dial did not land on the Cloudflare WS tier",
+    )
+
+
+def _obfs2_read_payload(
+    sock: socket.socket, ciphers: "mtproto.Obfs2Ciphers", tag: bytes
+) -> bytes:
+    """Reads exactly one MTProto frame on an already-established client socket."""
+    buf = bytearray()
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise EOFError("client socket closed while waiting for the echo")
+        buf.extend(ciphers.decrypt(chunk))
+        decoded = mtproto.decode_frame(
+            tag, buf, strip_mode="mtproto" if tag == mtproto.PROTO_TAG_PADDED else "mod4"
+        )
+        if decoded is not None:
+            return decoded[0]
+
+
 def test_t1_f06_04_transparent_tls_passthrough_preserves_sni(ctx: TestContext) -> None:
     origin = ctx.mocks.start_origin(use_tls=True, extra_domains=("api.telegram.org",))
     proxy = _start_proxy(
@@ -1790,7 +1880,10 @@ def test_t2_f06_02_reserved_obfs2_prefixes_not_parsed_as_mtproto(ctx: TestContex
         tcp_fallback=True,
     )
     probes = [
-        b"\xef" + os.urandom(63),
+        # Full reserved obfuscated2 prefix. A bare leading 0xEF is *not* an
+        # obfuscated2 handshake: per MTProxy rules it means plain Abridged
+        # MTProto, which the transparent proxy relays to a DC on purpose.
+        b"\xef\xef\xef\xef" + os.urandom(60),
         b"HEAD / HTTP/1.1\r\n" + os.urandom(47),
         b"POST / HTTP/1.1\r\n" + os.urandom(47),
         b"GET  / HTTP/1.1\r\n" + os.urandom(47),
@@ -2990,7 +3083,16 @@ def test_t2_f09_05_cf_h2_500_and_mtproto_404_recovery(ctx: TestContext) -> None:
         pass
     assert_true(proxy.proc.poll() is None, "Proxy crashed after H2 500")
     # Subsequent DC2 session succeeds
-    assert_eq(_obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, payload=b"POST_H2_500_OK!!"), b"POST_H2_500_OK!!")
+    try:
+        echo = _obfs2_roundtrip_tcp(*proxy.transparent_v4, proto_tag=mtproto.PROTO_TAG_ABRIDGED, dc_idx=2, payload=b"POST_H2_500_OK!!")
+    except Exception as exc:  # noqa: BLE001 - surface daemon logs on failure
+        raise AssertionError(
+            f"{exc}; ws_ok={[(r.status_returned, r.host_header) for r in wss_ok.connections]}; "
+            f"dc={[(r.valid, r.bytes_in) for r in dc.connections]}\n"
+            f"--- status ---\n{proxy.read_status_json()}\n"
+            f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
+        ) from exc
+    assert_eq(echo, b"POST_H2_500_OK!!")
 
 
 def test_t2_f09_06_all_transports_exhausted_closes_cleanly(ctx: TestContext) -> None:
@@ -3503,6 +3605,7 @@ def get_tests() -> list[TestCase]:
         TestCase("T2-F06-08", 2, "F6", "offline", "Corner: stale pooled WS is redialled instead of dropping the session", test_t2_f06_08_stale_pooled_ws_is_redialled_transparently),
         TestCase("T2-F06-09", 2, "F6", "offline", "Boundary: idle upstream WS receives keepalive pings", test_t2_f06_09_ws_keepalive_ping_keeps_idle_session),
         TestCase("T2-F06-10", 2, "F6", "offline", "Corner: early tier-1 death benches direct WS and retries via Cloudflare", test_t2_f06_10_early_tier1_death_benches_direct_ws),
+        TestCase("T2-F06-11", 2, "F6", "offline", "Corner: dying upstream leg is re-dialled without dropping the client", test_t2_f06_11_upstream_redial_keeps_client_session),
         TestCase("T1-F06-04", 1, "F6", "offline", "Transparent TLS ClientHello passthrough preserves SNI to origin", test_t1_f06_04_transparent_tls_passthrough_preserves_sni),
         TestCase("T1-F06-05", 1, "F6", "offline", "Transparent HTTP and unknown non-MTProto passthrough to origin", test_t1_f06_05_transparent_http_and_unknown_passthrough),
         TestCase("T1-F06-06", 1, "F6", "offline", "Dual-stack IPv6 transparent listener and SO_MARK 0x08000000 contract", test_t1_f06_06_ipv6_transparent_and_so_mark_contract),

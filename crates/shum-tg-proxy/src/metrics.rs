@@ -73,6 +73,8 @@ pub struct TgProxyStats {
     pub session_close_upstream_error: u64,
     /// Session ended because the client socket failed mid-write.
     pub session_close_client_error: u64,
+    /// Upstream legs replaced in place while the client stayed connected.
+    pub upstream_redials: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub pool_hits: u64,
@@ -111,6 +113,7 @@ pub struct TgProxyMetrics {
     session_close_client: AtomicU64,
     session_close_upstream_error: AtomicU64,
     session_close_client_error: AtomicU64,
+    upstream_redials: AtomicU64,
     log_throttle: Mutex<BTreeMap<&'static str, std::time::Instant>>,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
@@ -153,6 +156,7 @@ impl TgProxyMetrics {
             session_close_client: AtomicU64::new(0),
             session_close_upstream_error: AtomicU64::new(0),
             session_close_client_error: AtomicU64::new(0),
+            upstream_redials: AtomicU64::new(0),
             log_throttle: Mutex::new(BTreeMap::new()),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
@@ -238,6 +242,11 @@ impl TgProxyMetrics {
 
     pub fn inc_passthrough_error(&self) {
         self.passthrough_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts an upstream leg that was replaced without dropping the client.
+    pub fn inc_upstream_redial(&self) {
+        self.upstream_redials.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records how a bridged session ended, so field reports can tell a dead
@@ -364,6 +373,7 @@ impl TgProxyMetrics {
                 .session_close_upstream_error
                 .load(Ordering::Relaxed),
             session_close_client_error: self.session_close_client_error.load(Ordering::Relaxed),
+            upstream_redials: self.upstream_redials.load(Ordering::Relaxed),
             bytes_in: self.bytes_in.load(Ordering::Relaxed),
             bytes_out: self.bytes_out.load(Ordering::Relaxed),
             pool_hits: self.pool_hits.load(Ordering::Relaxed),

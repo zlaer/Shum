@@ -259,6 +259,10 @@ impl TransportManager {
         let user_cf = coerce_domain_list(&cfg.cf_proxy_domain);
         let cf_domains = if !user_cf.is_empty() {
             user_cf
+        } else if std::env::var_os("SHUM_TG_DISABLE_DEFAULT_CF").is_some() {
+            // E2E runs must never talk to the public worker pool: it would make
+            // transport-selection tests depend on the internet.
+            Vec::new()
         } else {
             default_cf_domains()
         };
@@ -677,6 +681,11 @@ impl TransportManager {
                 strikes,
             },
         );
+    }
+
+    /// True while tier-1 direct WS is benched after early session deaths.
+    pub fn ws_tier_benched(&self) -> bool {
+        self.ws_tier_in_cooldown()
     }
 
     fn ws_tier_in_cooldown(&self) -> bool {
