@@ -1712,11 +1712,16 @@ def test_t2_f06_11_upstream_redial_keeps_client_session(ctx: TestContext) -> Non
         # The first leg is killed by the "DPI" 200 ms in; the session must stay.
         time.sleep(1.2)
         sock.sendall(ciphers.encrypt(mtproto.encode_frame(tag, second)))
-        assert_eq(
-            _obfs2_read_payload(sock, ciphers, tag),
-            second,
-            "client session did not survive the upstream re-dial",
-        )
+        try:
+            echoed = _obfs2_read_payload(sock, ciphers, tag)
+        except Exception as exc:  # noqa: BLE001 - surface daemon logs on failure
+            raise AssertionError(
+                f"{exc}; dying={[(r.status_returned, r.host_header) for r in dying.connections]}; "
+                f"cf={[(r.status_returned, r.host_header, len(r.frames_in)) for r in cf.connections]}\n"
+                f"--- status ---\n{proxy.read_status_json()}\n"
+                f"--- daemon log tail ---\n{_proxy_log_tail(proxy)}"
+            ) from exc
+        assert_eq(echoed, second, "client session did not survive the upstream re-dial")
 
     assert_true(
         len(dying.connections) >= 1, "the dying upstream never saw the session"
