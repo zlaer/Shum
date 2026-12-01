@@ -471,6 +471,11 @@ where
     let mut sess_out = 0u64;
     let mut cbuf = vec![0u8; BRIDGE_BUF_SIZE];
     let keepalive_interval = ws_keepalive_interval();
+    // The upstream went away while the client was silent: nothing is in flight,
+    // so the re-dial is deferred until the app actually writes something. A leg
+    // that the worker reaps for being idle then costs nothing instead of turning
+    // into a fresh dial every 45 s.
+    let mut need_redial = false;
     let mut end = SessionEnd::ClientEof;
 
     loop {
@@ -522,6 +527,38 @@ where
                     }
                     end = SessionEnd::ClientEof;
                     break;
+                }
+
+                if need_redial {
+                    let Some(plan) = redial.as_ref() else {
+                        end = SessionEnd::UpstreamClosed;
+                        break;
+                    };
+                    if reconnects >= MAX_UPSTREAM_REDIALS {
+                        end = SessionEnd::UpstreamClosed;
+                        break;
+                    }
+                    let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
+                        end = SessionEnd::UpstreamClosed;
+                        break;
+                    };
+                    reconnects += 1;
+                    quick_deaths = 0;
+                    metrics.log(
+                        LogLevel::Info,
+                        "bridge",
+                        format!(
+                            "DC{} re-dialled in place (#{reconnects}) on client data, session age {:.1}s",
+                            dc_key,
+                            started.elapsed().as_secs_f64()
+                        ),
+                    );
+                    up = leg;
+                    leg_started = Instant::now();
+                    leg_last_rx = Instant::now();
+                    leg_in = 0;
+                    leg_out = 0;
+                    need_redial = false;
                 }
 
                 let mut plain = cbuf[..n].to_vec();
@@ -627,7 +664,7 @@ where
                 break;
             }
 
-            msg = tokio::time::timeout(keepalive_interval, up.reader.recv_message()) => {
+            msg = tokio::time::timeout(keepalive_interval, up.reader.recv_message()), if !need_redial => {
                 match msg {
                     Ok(Ok(Some(mut data))) => {
                         if data.is_empty() {
@@ -651,106 +688,48 @@ where
                         }
                     }
                     Ok(Ok(None)) => {
-                        // Upstream said goodbye while the client is still here:
-                        // keep the client and continue on a new leg.
-                        let reason = SessionEnd::UpstreamClosed;
-                        let Some(plan) = redial.as_ref() else {
-                            let _ = clt_write.shutdown().await;
-                            end = reason;
-                            break;
-                        };
-                        plan.tm
-                            .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
-                            .await;
-                        if reconnects >= MAX_UPSTREAM_REDIALS {
-                            let _ = clt_write.shutdown().await;
-                            end = reason;
-                            break;
+                        // Upstream said goodbye while the client is still here.
+                        // Nothing is in flight, so keep the client and dial again
+                        // lazily, when it actually sends something.
+                        if let Some(plan) = redial.as_ref() {
+                            plan.tm
+                                .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                                .await;
                         }
-                        let leg_age = leg_started.elapsed();
-                        if leg_age < REDIAL_QUICK_DEATH_WINDOW {
-                            quick_deaths += 1;
-                            if quick_deaths >= MAX_CONSECUTIVE_QUICK_DEATHS {
-                                let _ = clt_write.shutdown().await;
-                                end = reason;
-                                break;
-                            }
-                            tokio::time::sleep(REDIAL_QUICK_DEATH_PAUSE).await;
-                        } else {
-                            quick_deaths = 0;
-                        }
-                        let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
-                            let _ = clt_write.shutdown().await;
-                            end = reason;
-                            break;
-                        };
-                        reconnects += 1;
                         metrics.log(
                             LogLevel::Info,
                             "bridge",
                             format!(
-                                "DC{} upstream closed after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialled in place (#{reconnects}), client stays connected",
+                                "DC{} upstream closed after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialling on the next client write",
                                 dc_key,
-                                leg_age.as_secs_f64(),
+                                leg_started.elapsed().as_secs_f64(),
                                 leg_in,
                                 leg_out,
                                 leg_last_rx.elapsed().as_secs_f64()
                             ),
                         );
-                        up = leg;
-                        leg_started = Instant::now();
-                        leg_last_rx = Instant::now();
-                        leg_in = 0;
-                        leg_out = 0;
+                        need_redial = true;
                         continue;
                     }
                     Ok(Err(_)) => {
-                        let reason = SessionEnd::UpstreamError;
-                        let Some(plan) = redial.as_ref() else {
-                            end = reason;
-                            break;
-                        };
-                        plan.tm
-                            .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
-                            .await;
-                        if reconnects >= MAX_UPSTREAM_REDIALS {
-                            end = reason;
-                            break;
+                        if let Some(plan) = redial.as_ref() {
+                            plan.tm
+                                .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                                .await;
                         }
-                        let leg_age = leg_started.elapsed();
-                        if leg_age < REDIAL_QUICK_DEATH_WINDOW {
-                            quick_deaths += 1;
-                            if quick_deaths >= MAX_CONSECUTIVE_QUICK_DEATHS {
-                                let _ = clt_write.shutdown().await;
-                                end = reason;
-                                break;
-                            }
-                            tokio::time::sleep(REDIAL_QUICK_DEATH_PAUSE).await;
-                        } else {
-                            quick_deaths = 0;
-                        }
-                        let Some(leg) = redial_upstream(plan, proto_tag, dc_key, &metrics).await else {
-                            end = reason;
-                            break;
-                        };
-                        reconnects += 1;
                         metrics.log(
                             LogLevel::Info,
                             "bridge",
                             format!(
-                                "DC{} upstream errored after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialled in place (#{reconnects})",
+                                "DC{} upstream errored after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialling on the next client write",
                                 dc_key,
-                                leg_age.as_secs_f64(),
+                                leg_started.elapsed().as_secs_f64(),
                                 leg_in,
                                 leg_out,
                                 leg_last_rx.elapsed().as_secs_f64()
                             ),
                         );
-                        up = leg;
-                        leg_started = Instant::now();
-                        leg_last_rx = Instant::now();
-                        leg_in = 0;
-                        leg_out = 0;
+                        need_redial = true;
                         continue;
                     }
                     Err(_elapsed) => {
