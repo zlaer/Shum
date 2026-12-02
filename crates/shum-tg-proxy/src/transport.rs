@@ -41,9 +41,6 @@ const WS_HEALTHY_SESSION: Duration = Duration::from_secs(30);
 /// After an early death the client's next connection must not land on the same
 /// dying path, so tier-1 steps aside. The window doubles per consecutive strike.
 const WS_TIER_SKIP: Duration = Duration::from_secs(60);
-/// How long the cascade skips tier-1 after repeated early deaths (doubles on
-/// every repeat, up to the cap below).
-const WS_TIER_COOLDOWN: Duration = Duration::from_secs(60);
 const WS_TIER_COOLDOWN_MAX: Duration = Duration::from_secs(1800);
 /// Repeated timeouts on the same target IP mean a real blackhole.
 const WS_TARGET_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(30);
@@ -386,7 +383,6 @@ impl TransportManager {
                 guard
                     .get_mut(&key)
                     .and_then(|entry| entry.idle.pop_front())
-                    .map(|(ws, ts, fronted)| (ws, ts, fronted))
             };
             let Some((mut ws, ts, fronted)) = next else {
                 break;
@@ -608,12 +604,10 @@ impl TransportManager {
                 } else {
                     domain.as_str()
                 };
-                let timeout = self.overrides.connect_timeout_override.unwrap_or_else(|| {
-                    if fronted {
-                        WS_FRONTED_TIMEOUT
-                    } else {
-                        WS_DIRECT_TIMEOUT
-                    }
+                let timeout = self.overrides.connect_timeout_override.unwrap_or(if fronted {
+                    WS_FRONTED_TIMEOUT
+                } else {
+                    WS_DIRECT_TIMEOUT
                 });
                 match RawWebSocket::connect(
                     self.connector.as_ref(),

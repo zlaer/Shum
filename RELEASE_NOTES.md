@@ -1,24 +1,14 @@
-An idle leg is no longer re-dialled every time the tunnel reaps it.
+## Shum 0.4.0
 
-0.3.7 field log from the router already shows the shape of the remaining churn:
+### LuCI — единый карточный интерфейс и русский язык
+- Все 5 вкладок (**Обзор**, **Статус**, **Настройки**, **Списки**, **Логи**) оформлены карточками с увеличенными отступами перед нижней панелью LuCI.
+- В **Обзоре** добавлены 3 карточки статуса (`Сервис Shum`, `Обход DPI`, `Telegram-прокси`), карточка **Быстрое управление**, карточка **Обновления** и карточка **Удалить Shum** с двухшаговым подтверждением (`luci.shum.uninstall` останавливает сервис, чистит таблицы `nftables`, сносит пакеты, `/etc/config/shum` и `/etc/shum`).
+- На вкладке **Списки** добавлены описания ролей каждого списка (`list-general-user`, `list-exclude-user`, `ipset-exclude-user`, `tg-cidrs`) и счётчик активных записей.
+- Добавлен общий модуль локализации `view.shum.i18n`: **русский язык включён по умолчанию**, переключение `Русский / English` доступно в карточке **Быстрое управление** без перезапуска `shumd`.
 
-```
-DC-2 upstream closed after 45.1s (in=0B out=0B, idle=45.1s); re-dialled in place (#2)
-```
+### Демон `shumd` и документация
+- Добавлен экспоненциальный backoff (1s → 30s) при рестарте `nfqws2` и подавление повторной записи `status.json` / `shum.log` при неизменном состоянии.
+- Уточнены платформенные зависимости `shum-tg-proxy` и синхронизирован `Cargo.lock` для сборки с `--locked`.
+- `README.md` переведён на русский язык, добавлены требования к роутеру OpenWrt и замеры потребления Flash (~8.9 MiB) и RAM (~10 MiB).
 
-A leg that carried **no bytes at all** was killed by the worker's idle policy after 45 s and the
-session immediately dialled a new one - which then sat idle and was killed 45 s later, forever.
-Every one of those swaps is a window in which a request the app sends can land in a dead leg.
-
-- an upstream that closes or errors while the client is silent now only marks the session as
-  "needs a re-dial": nothing is in flight, so nothing can be lost
-- the dial happens on the client's next write, in the same obfuscated2 session, and is logged as
-  `DC2 re-dialled in place (#1) on client data, session age 12.4s`
-- the idle close is logged as `... re-dialling on the next client write` instead of an immediate dial
-- tier benching still records every early death, so a path that dies in 0.1 s is still taken out of
-  rotation even though the dial is deferred
-
-Net effect: an idle Telegram session stops burning a new upstream leg every 45 s, and a busy one
-only swaps when it actually has data to send.
-
-Packages: shum-0.3.8-aarch64_cortex-a53.ipk/.apk, luci-app-shum-0.3.8-*.{ipk,apk}.
+Пакеты: `shum-0.4.0-aarch64_cortex-a53.ipk/.apk`, `luci-app-shum-0.4.0-*.{ipk,apk}`.

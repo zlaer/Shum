@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -123,11 +123,10 @@ async fn main() -> Result<()> {
     status.tg_proxy_running = proxy.is_some();
     status.fw4_active = !args.tg_proxy_only && (cfg.zapret.enabled || cfg.tg_proxy.transparent_enabled);
     status.tg_stats = serde_json::to_value(metrics.snapshot()).unwrap_or_default();
-    shumd::atomic_write(
-        &layout.run_dir.join("status.json"),
-        serde_json::to_string_pretty(&status)?.as_bytes(),
-    )?;
-    write_recent_logs(&metrics, &layout.run_dir)?;
+    let mut last_status = serde_json::to_string_pretty(&status)?;
+    shumd::atomic_write(&layout.run_dir.join("status.json"), last_status.as_bytes())?;
+    let mut last_log = String::new();
+    write_recent_logs(&metrics, &layout.run_dir, Some(&mut last_log))?;
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -144,7 +143,14 @@ async fn main() -> Result<()> {
                 },
                 _ = terminate.recv() => { info!("received SIGTERM; shutting down"); break; },
                 _ = hangup.recv() => { info!("received SIGHUP; shutting down for procd restart"); break; },
-                _ = refresh.tick() => refresh_status(&mut status, &metrics, &nfqws2_pid, &layout.run_dir)?,
+                _ = refresh.tick() => refresh_status(
+                    &mut status,
+                    &metrics,
+                    &nfqws2_pid,
+                    &layout.run_dir,
+                    &mut last_status,
+                    &mut last_log,
+                )?,
             }
         }
     }
@@ -155,7 +161,14 @@ async fn main() -> Result<()> {
                 if let Err(e) = result { warn!("signal handler error: {e}"); }
                 break;
             },
-            _ = refresh.tick() => refresh_status(&mut status, &metrics, &nfqws2_pid, &layout.run_dir)?,
+            _ = refresh.tick() => refresh_status(
+                &mut status,
+                &metrics,
+                &nfqws2_pid,
+                &layout.run_dir,
+                &mut last_status,
+                &mut last_log,
+            )?,
         }
     }
     cancel.cancel();
@@ -176,7 +189,7 @@ async fn main() -> Result<()> {
         &layout.run_dir.join("status.json"),
         serde_json::to_string_pretty(&stopped)?.as_bytes(),
     )?;
-    write_recent_logs(&metrics, &layout.run_dir)?;
+    write_recent_logs(&metrics, &layout.run_dir, None)?;
     Ok(())
 }
 
@@ -188,6 +201,8 @@ async fn supervise_nfqws2(
     nft_path: PathBuf,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) {
+    let mut backoff = Duration::from_secs(1);
+
     loop {
         if cancel.is_cancelled() {
             break;
@@ -205,10 +220,14 @@ async fn supervise_nfqws2(
                 warn!("failed to start {}: {e}", executable.display());
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    _ = tokio::time::sleep(backoff) => {
+                        backoff = next_restart_backoff(backoff, Duration::ZERO);
+                        continue;
+                    }
                 }
             }
         };
+        let started_at = Instant::now();
         pid.store(child.id().unwrap_or(0), Ordering::Relaxed);
         info!("started nfqws2 pid={}", pid.load(Ordering::Relaxed));
 
@@ -250,7 +269,10 @@ async fn supervise_nfqws2(
             remove_managed_nft();
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                _ = tokio::time::sleep(backoff) => {
+                    backoff = next_restart_backoff(backoff, Duration::ZERO);
+                    continue;
+                }
             }
         }
 
@@ -262,7 +284,10 @@ async fn supervise_nfqws2(
             pid.store(0, Ordering::Relaxed);
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                _ = tokio::time::sleep(backoff) => {
+                    backoff = next_restart_backoff(backoff, Duration::ZERO);
+                    continue;
+                }
             }
         }
         if let Some(tx) = ready.take() {
@@ -283,14 +308,19 @@ async fn supervise_nfqws2(
         // Fail open: if nfqws2 dies, remove the queue rules immediately so
         // packet forwarding is not blackholed while it is restarting.
         remove_managed_nft();
+        if started_at.elapsed() >= Duration::from_secs(30) {
+            backoff = Duration::from_secs(1);
+        }
         if let Err(e) = result {
             warn!("error waiting for nfqws2: {e}");
         } else if !cancel.is_cancelled() {
-            warn!("nfqws2 exited; firewall rules removed, restarting after a short delay");
+            warn!("nfqws2 exited; firewall rules removed, restarting in {}s", backoff.as_secs());
         }
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            _ = tokio::time::sleep(backoff) => {
+                backoff = next_restart_backoff(backoff, Duration::ZERO);
+            }
         }
     }
     remove_managed_nft();
@@ -301,20 +331,27 @@ fn refresh_status(
     metrics: &TgProxyMetrics,
     pid: &AtomicU32,
     run_dir: &std::path::Path,
+    last_status: &mut String,
+    last_log: &mut String,
 ) -> Result<()> {
     let pid = pid.load(Ordering::Relaxed);
     status.nfqws2_running = pid != 0;
     status.nfqws2_pid = (pid != 0).then_some(pid);
     status.tg_stats = serde_json::to_value(metrics.snapshot())?;
-    shumd::atomic_write(
-        &run_dir.join("status.json"),
-        serde_json::to_string_pretty(status)?.as_bytes(),
-    )?;
-    write_recent_logs(metrics, run_dir)?;
+    let serialized = serde_json::to_string_pretty(status)?;
+    if serialized != *last_status {
+        shumd::atomic_write(&run_dir.join("status.json"), serialized.as_bytes())?;
+        *last_status = serialized;
+    }
+    write_recent_logs(metrics, run_dir, Some(last_log))?;
     Ok(())
 }
 
-fn write_recent_logs(metrics: &TgProxyMetrics, run_dir: &std::path::Path) -> Result<()> {
+fn write_recent_logs(
+    metrics: &TgProxyMetrics,
+    run_dir: &std::path::Path,
+    last_log: Option<&mut String>,
+) -> Result<()> {
     let text = metrics
         .recent_logs(1024)
         .into_iter()
@@ -326,6 +363,12 @@ fn write_recent_logs(metrics: &TgProxyMetrics, run_dir: &std::path::Path) -> Res
         })
         .collect::<Vec<_>>()
         .join("\n");
+    if let Some(prev) = last_log {
+        if text == *prev && run_dir.join("shum.log").is_file() {
+            return Ok(());
+        }
+        *prev = text.clone();
+    }
     shumd::atomic_write(&run_dir.join("shum.log"), text.as_bytes())
 }
 
@@ -396,5 +439,33 @@ fn remove_managed_nft() {
                 }
             }
         }
+    }
+}
+
+fn next_restart_backoff(current: Duration, ran_for: Duration) -> Duration {
+    const BASE: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(30);
+    if ran_for >= MAX {
+        BASE
+    } else {
+        (current * 2).min(MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_backoff_doubles_caps_and_resets() {
+        let mut b = Duration::from_secs(1);
+        for expected in [2, 4, 8, 16, 30, 30] {
+            b = next_restart_backoff(b, Duration::from_secs(2));
+            assert_eq!(b, Duration::from_secs(expected));
+        }
+        assert_eq!(
+            next_restart_backoff(b, Duration::from_secs(30)),
+            Duration::from_secs(1)
+        );
     }
 }

@@ -10,7 +10,7 @@
     "write": {
       "uci": ["shum"],
       "ubus": {
-        "luci.shum": ["save_list", "action", "update"]
+        "luci.shum": ["save_list", "action", "update", "uninstall"]
       }
     }
   }

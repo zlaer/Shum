@@ -1,7 +1,7 @@
 #!/bin/sh
 # rpcd plugin for LuCI. Inputs are JSON and all external calls use fixed argv.
 
-methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"},"version":{},"check_update":{},"update":{"version":"String"},"update_status":{}}'
+methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"},"version":{},"check_update":{},"update":{"version":"String"},"update_status":{},"uninstall":{}}'
 
 case "$1" in
 	list)
@@ -112,8 +112,11 @@ case "$method" in
 		json_content_to_file "$tmp" || { printf '{"ok":false,"error":"missing or invalid content"}\n'; exit 1; }
 		[ "$(wc -c <"$tmp")" -le 262144 ] || { printf '{"ok":false,"error":"list exceeds 256 KiB limit"}\n'; exit 1; }
 		if shumctl lists set "$name" --file "$tmp" >/dev/null 2>&1; then
-			shumctl apply >/dev/null 2>&1 || true
-			printf '{"ok":true,"reloaded":true}\n'
+			if shumctl apply >/dev/null 2>&1; then
+				printf '{"ok":true,"reloaded":true}\n'
+			else
+				printf '{"ok":true,"reloaded":false}\n'
+			fi
 		else
 			printf '{"ok":false,"error":"list validation or write failed"}\n'
 			exit 1
@@ -272,6 +275,48 @@ case "$method" in
 				;;
 		esac
 		with_running_flag "$body" "$run_flag" "$log_tail"
+		exit 0
+		;;
+	uninstall)
+		script="${SHUM_UNINSTALL_SCRIPT:-/tmp/shum-uninstall.sh}"
+		cat > "$script" <<'EOF'
+#!/bin/sh
+sleep 1
+if [ -x /etc/init.d/shum ]; then
+	/etc/init.d/shum stop >/dev/null 2>&1 || true
+	/etc/init.d/shum disable >/dev/null 2>&1 || true
+fi
+killall shumd nfqws2 >/dev/null 2>&1 || true
+if command -v nft >/dev/null 2>&1; then
+	for t in shum_zapret shum_tg shum_disabled; do
+		nft delete table inet "$t" >/dev/null 2>&1 || true
+	done
+	nft -a list chain inet fw4 dstnat 2>/dev/null | \
+		awk '/shum_tg_v[46]/ { for (i = 1; i <= NF; i++) if ($i == "handle" && (i + 1) <= NF) print $(i + 1) }' | \
+		while read -r h; do
+			[ -n "$h" ] && nft delete rule inet fw4 dstnat handle "$h" >/dev/null 2>&1 || true
+		done
+fi
+if command -v apk >/dev/null 2>&1; then
+	apk del luci-app-shum shum >/dev/null 2>&1 || apk del shum >/dev/null 2>&1 || true
+elif command -v opkg >/dev/null 2>&1; then
+	opkg remove --force-removal-of-dependent-packages luci-app-shum shum >/dev/null 2>&1 || true
+fi
+rm -rf /etc/config/shum /etc/shum /usr/share/shum /var/run/shum /var/run/shum-update /tmp/shum-update \
+	/etc/init.d/shum /etc/hotplug.d/firewall/90-shum /usr/libexec/rpcd/luci.shum \
+	/usr/share/luci/menu.d/luci-app-shum.json /usr/share/rpcd/acl.d/luci-app-shum.json \
+	/usr/bin/shumd /usr/bin/shumctl /usr/bin/nfqws2 /usr/bin/shum-update \
+	/www/luci-static/resources/view/shum /tmp/luci-indexcache /tmp/luci-modulecache/*
+[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+rm -f "$0"
+EOF
+		chmod 0755 "$script" 2>/dev/null || true
+		if command -v start-stop-daemon >/dev/null 2>&1; then
+			start-stop-daemon -S -b -x /bin/sh -- "$script" >/dev/null 2>&1 || true
+		else
+			( exec /bin/sh "$script" >/dev/null 2>&1 ) &
+		fi
+		printf '{"ok":true,"started":true}\n'
 		exit 0
 		;;
 	*)

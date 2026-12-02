@@ -281,9 +281,6 @@ pub fn validate_config(cfg: &ShumConfig) -> Result<()> {
             }
         }
     }
-    if cfg.zapret.qnum == 0 && cfg.zapret.enabled {
-        // Queue 0 is valid in nftables, retained for OpenWrt compatibility.
-    }
     for cidr in cfg
         .tg_proxy
         .telegram_cidrs_v4
@@ -325,7 +322,7 @@ pub fn prepare_check(cfg: &ShumConfig) -> Result<(PathBuf, PathBuf)> {
             }
         }
     }
-    if plan.conf_content.as_bytes().len() > shum_core::MAX_NFQWS2_CONF_BYTES {
+    if plan.conf_content.len() > shum_core::MAX_NFQWS2_CONF_BYTES {
         anyhow::bail!(
             "generated nfqws2.conf exceeds {} bytes",
             shum_core::MAX_NFQWS2_CONF_BYTES

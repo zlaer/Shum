@@ -1,0 +1,7 @@
+* text=auto
+*.sh text eol=lf
+*.lua text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+openwrt/** text eol=lf
+*.ps1 text eol=crlf

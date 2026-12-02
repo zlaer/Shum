@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use aes::cipher::StreamCipher;
@@ -406,6 +406,7 @@ const REDIAL_QUICK_DEATH_WINDOW: Duration = Duration::from_secs(1);
 /// How long the downlink keeps draining after the client hung up.
 const CLIENT_EOF_DRAIN: Duration = Duration::from_secs(2);
 
+#[allow(clippy::too_many_arguments)]
 async fn bridge_ws_session<S>(
     ctx: ClientBridgeContext<S>,
     ws: RawWebSocket,
@@ -476,7 +477,7 @@ where
     // that the worker reaps for being idle then costs nothing instead of turning
     // into a fresh dial every 45 s.
     let mut need_redial = false;
-    let mut end = SessionEnd::ClientEof;
+    let end: SessionEnd;
 
     loop {
         tokio::select! {

@@ -207,6 +207,7 @@ pub struct ParsedClientObfs2 {
 ///   initial frame or >= 28B header present without premature EOF.
 ///
 /// Random garbage after `0xEF` / `0xEEEEEEEE` / `0xDDDDDDDD` is rejected (`Err(())`).
+#[allow(clippy::result_unit_err)]
 pub fn probe_plain_mtproto(buf: &[u8]) -> std::result::Result<Option<(ProtoTag, usize)>, ()> {
     if buf.is_empty() {
         return Ok(None);
@@ -373,10 +374,7 @@ pub fn is_reserved_obfs2_prefix(buf: &[u8]) -> bool {
             return true;
         }
     }
-    if buf.len() >= 8 && buf[4..8] == [0, 0, 0, 0] {
-        return true;
-    }
-    false
+    buf.len() >= 8 && buf[4..8] == [0, 0, 0, 0]
 }
 
 /// Builds a 64-byte upstream `relay_init` handshake (unhashed raw obfuscated2) and returns

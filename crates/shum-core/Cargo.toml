@@ -10,5 +10,4 @@ description = "Core configuration, 22-preset nfqws2 compiler, list/ipset manager
 [dependencies]
 ipnet = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }

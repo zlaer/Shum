@@ -688,6 +688,7 @@ def _run_js_in_node_luci_harness(
     hook_code = action_hook or ""
     harness_code = r"""
 import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
 
 const [jsPath, rpcUrl] = process.argv.slice(2);
@@ -857,6 +858,14 @@ const viewMod = {
   }
 };
 
+const baseclassMod = {
+  extend(proto) {
+    const inst = Object.create(proto);
+    inst.super = function() { return null; };
+    return inst;
+  }
+};
+
 const domMod = {
   content(node, child) { if (node && node.replaceChildren) node.replaceChildren(child); return node; },
   append(node, child) { if (node && node.appendChild) node.appendChild(child); return node; },
@@ -865,6 +874,7 @@ const domMod = {
 
 const modules = {
   view: viewMod,
+  baseclass: baseclassMod,
   rpc: rpcMod,
   uci: uciMod,
   ui: uiMod,
@@ -873,8 +883,31 @@ const modules = {
   dom: domMod,
 };
 
+const storageData = {};
+const localStorageMock = {
+  getItem(k) { return Object.prototype.hasOwnProperty.call(storageData, k) ? storageData[k] : null; },
+  setItem(k, v) { storageData[k] = String(v); },
+  removeItem(k) { delete storageData[k]; },
+};
+
 const L = {
-  require(name) { return modules[name] || {}; },
+  require(name) {
+    if (modules[name]) return modules[name];
+    if (name.startsWith('view.shum.')) {
+      const sibling = path.join(path.dirname(jsPath), name.slice('view.shum.'.length) + '.js');
+      if (fs.existsSync(sibling)) {
+        let modSrc = fs.readFileSync(sibling, 'utf8');
+        modSrc = modSrc.replace(/^\s*['"]require\s+([^'"]+)['"]\s*;\s*$/gm, (_, m) => {
+          const id = m.split('.').pop().replace(/[^A-Za-z0-9_$]/g, '_');
+          return `const ${id} = L.require('${m}');`;
+        });
+        const modCtx = vm.createContext(sandbox);
+        modules[name] = vm.runInContext('(function() {\n' + modSrc + '\n})()', modCtx, { filename: sibling });
+        return modules[name];
+      }
+    }
+    return {};
+  },
   resolveDefault(p, defVal) { return Promise.resolve(p).catch(() => defVal); },
   dom: domMod,
   ui: uiMod,
@@ -905,6 +938,7 @@ const sandbox = {
   RegExp,
   Date,
   Math,
+  localStorage: localStorageMock,
   setTimeout,
   clearTimeout,
   setInterval() { return 1; },
@@ -919,18 +953,17 @@ const sandbox = {
     querySelector: () => makeNode('div'),
     querySelectorAll: () => [],
   },
-  window: { L, E },
+  window: { L, E, location: { href: '', reload() {} } },
   require(name) {
-    if (modules[name]) return modules[name];
-    throw new Error('Unsupported require: ' + name);
+    return L.require(name);
   },
 };
 sandbox.globalThis = sandbox;
 
 let src = fs.readFileSync(jsPath, 'utf8');
 // Support LuCI `'require view'; ... return view.extend(...)` and ES6 `export default ...`
-src = src.replace(/^\s*['"]require\s+([^'"]+)['"]\s*;\s*$/gm, (_, mod) => {
-  const ident = mod.split('.').pop().replace(/[^A-Za-z0-9_$]/g, '_');
+src = src.replace(/^\s*['"]require\s+(\S+?)(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?['"]\s*;\s*$/gm, (_, mod, alias) => {
+  const ident = alias || mod.replace(/[^A-Za-z0-9_$]/g, '_');
   return `const ${ident} = L.require('${mod}');`;
 });
 if (/\bexport\s+default\b/.test(src)) {
@@ -1612,24 +1645,31 @@ def test_t1_f16_07_overview_version_check_button_and_shum_update_script(ctx: Tes
     base_url = _start_luci_mock_http_server(ctx, views, rpc_state)
 
     click_hook = r"""
-      function findButtons(n, out = []) {
+      function findByTag(n, tag, out = []) {
         if (!n || typeof n !== 'object') return out;
-        if (n.tagName === 'BUTTON') out.push(n);
-        for (const c of (n.children || [])) findButtons(c, out);
+        if (n.tagName === tag) out.push(n);
+        for (const c of (n.children || [])) findByTag(c, tag, out);
         return out;
       }
-      const renderedRoot = await viewObj.render(await viewObj.load());
-      const buttons = findButtons(renderedRoot);
-      const checkBtn = buttons.find(b => b.toText().includes('Check for updates'));
-      const updateBtn = buttons.find(b => b.toText().includes('Update now'));
-      if (!checkBtn || !updateBtn) throw new Error('Version buttons missing in overview.js');
+      const loadedData = await viewObj.load();
+      const renderedRoot = await viewObj.render(loadedData);
+      const buttons = findByTag(renderedRoot, 'BUTTON');
+      const checkBtn = buttons.find(b => b.toText().includes('Проверить обновления'));
+      const updateBtn = buttons.find(b => b.toText().includes('Обновить сейчас'));
+      if (!checkBtn || !updateBtn) throw new Error('Version buttons missing in overview.js (ru)');
+      const selects = findByTag(renderedRoot, 'SELECT');
+      const langSel = selects.find(s => s.attributes && String(s.attributes.class || '').includes('shum-lang-select'));
+      if (!langSel) throw new Error('Language switcher missing in overview.js');
       checkBtn.click();
       await new Promise(r => setTimeout(r, 50));
       if (updateBtn.style.display === 'none') throw new Error('Update now button did not become visible');
       updateBtn.click();
       // The update RPC starts a background job, so the view polls update_status.
       await new Promise(r => setTimeout(r, 2600));
-      domText = renderedRoot.toText();
+      langSel.value = 'en';
+      for (const fn of ((langSel._listeners && langSel._listeners.change) || [])) fn({ target: langSel });
+      const enRoot = await viewObj.render(loadedData);
+      domText = renderedRoot.toText() + '\n' + enRoot.toText();
     """
     res = _run_js_in_node_luci_harness(ctx, views["overview.js"], base_url, action_hook=click_hook)
     assert_true(res["ok"], f"overview.js version/update flow failed: {res}")
@@ -1638,7 +1678,8 @@ def test_t1_f16_07_overview_version_check_button_and_shum_update_script(ctx: Tes
     assert_in(("luci.shum", "check_update"), called_methods)
     assert_in(("luci.shum", "update"), called_methods)
     assert_in(("luci.shum", "update_status"), called_methods)
-    assert_in("Updated to 9.9.9", res["domText"], "update polling never reported completion")
+    assert_in("Обновлено до 9.9.9", res["domText"], "update polling never reported completion")
+    assert_in("Check for updates", res["domText"], "switching language to en did not update labels")
 
     # 3. Verify openwrt/shum/files/shum-update --check and --yes against a local mock release server
     updater = ctx.require_file("openwrt/shum/files/shum-update", "shum-update router script")

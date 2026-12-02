@@ -1,9 +1,41 @@
 'require view';
 'require rpc';
+'require view.shum.i18n as i18n';
 
 const listNames = [ 'list-general-user', 'list-exclude-user', 'ipset-exclude-user', 'tg-cidrs' ];
 const getList = rpc.declare({ object: 'luci.shum', method: 'get_list', params: [ 'name' ] });
 const saveList = rpc.declare({ object: 'luci.shum', method: 'save_list', params: [ 'name', 'content' ] });
+
+const listMeta = {
+	'list-general-user': {
+		role: 'DPI Bypass • Include Domains',
+		desc: 'Extra domains routed through zapret2 DPI bypass in addition to the built-in list-general. One domain per line.'
+	},
+	'list-exclude-user': {
+		role: 'DPI Bypass • Exclude Domains',
+		desc: 'Domains bypassed by zapret2 without packet modification. One domain per line.'
+	},
+	'ipset-exclude-user': {
+		role: 'DPI Bypass • Exclude IPs',
+		desc: 'IP addresses and CIDR subnets excluded from zapret2 DPI bypass (local or trusted ranges). One IP or CIDR per line.'
+	},
+	'tg-cidrs': {
+		role: 'Telegram Proxy • Target CIDRs',
+		desc: 'Telegram server IP/CIDR ranges intercepted by fw4 into Telegram Proxy in transparent LAN mode. One IP or CIDR per line.'
+	}
+};
+
+function countEntries(text) {
+	if (!text) return 0;
+	let count = 0;
+	const lines = String(text).split(/\r?\n/);
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i].trim();
+		if (line && line.charAt(0) !== '#')
+			count++;
+	}
+	return count;
+}
 
 return view.extend({
 	load: function() {
@@ -14,22 +46,84 @@ return view.extend({
 	},
 
 	render: function(lists) {
-		const root = E('div', { 'class': 'cbi-map' }, [ E('h2', {}, _('Domain and IP lists')) ]);
-		(lists || []).forEach(function(item) {
-			const editor = E('textarea', { 'class': 'cbi-input-textarea', rows: '8', 'aria-label': item.name }, String(item.content || ''));
-			const message = E('span', { 'class': 'shum-list-message' }, item.error ? String(item.error) : '');
-			const save = E('button', { 'class': 'btn cbi-button cbi-button-save' }, _('Save'));
+		const tr = (i18n && typeof i18n.tr === 'function') ? i18n.tr.bind(i18n) : function(s) { return _(s); };
+
+		const styles = E('style', {}, [
+			'.shum-list-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0.9rem; margin: 0.75rem 0 1.45rem; }',
+			'.shum-card { border: 1px solid rgba(127,127,127,0.24); border-radius: 8px; padding: 0.95rem 1.05rem; background: rgba(127,127,127,0.05); display: flex; flex-direction: column; justify-content: space-between; gap: 0.65rem; }',
+			'.shum-card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }',
+			'.shum-card-title { font-size: 1rem; font-weight: 600; margin: 0; font-family: monospace; }',
+			'.shum-card-role { font-size: 0.78rem; font-weight: 600; opacity: 0.72; margin-top: 0.2rem; }',
+			'.shum-card-desc { font-size: 0.85rem; line-height: 1.4; opacity: 0.85; margin: 0.35rem 0 0; }',
+			'.shum-pill { font-size: 0.78rem; font-weight: 600; padding: 0.18rem 0.55rem; border-radius: 999px; white-space: nowrap; }',
+			'.shum-pill-ok { background: rgba(34,197,94,0.16); color: #16a34a; border: 1px solid rgba(34,197,94,0.35); }',
+			'.shum-pill-off { background: rgba(239,68,68,0.14); color: #dc2626; border: 1px solid rgba(239,68,68,0.32); }',
+			'.shum-pill-muted { background: rgba(127,127,127,0.14); color: inherit; opacity: 0.8; border: 1px solid rgba(127,127,127,0.28); }',
+			'.shum-list-editor { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 0.86rem; resize: vertical; }',
+			'.shum-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }',
+			'.shum-list-message { font-size: 0.84rem; opacity: 0.88; }'
+		].join('\n'));
+
+		const cards = (lists || []).map(function(item, idx) {
+			const name = String((item && item.name) || listNames[idx] || 'list');
+			const meta = listMeta[name] || { role: 'Custom List', desc: 'One entry per line.' };
+			const content = String((item && item.content) || '');
+			const hasErr = Boolean(item && item.error);
+
+			const pill = E('span', {
+				'class': 'shum-pill ' + (hasErr ? 'shum-pill-off' : 'shum-pill-muted')
+			}, hasErr ? tr('Error') : (countEntries(content) + ' ' + tr('entries')));
+
+			const editor = E('textarea', {
+				'class': 'cbi-input-textarea shum-list-editor',
+				rows: '9',
+				'aria-label': name,
+				spellcheck: 'false'
+			}, content);
+
+			const message = E('span', { 'class': 'shum-list-message' }, hasErr ? String(item.error) : '');
+			const save = E('button', { 'class': 'btn cbi-button cbi-button-save' }, tr('Save'));
+
 			save.addEventListener('click', function(event) {
 				event.preventDefault();
 				save.disabled = true;
-				saveList(item.name, editor.value).then(function(result) {
-					message.textContent = result && result.ok === false ? String(result.error || 'Save failed') : _('Saved');
+				message.textContent = tr('Saving...');
+				saveList(name, editor.value).then(function(result) {
+					if (result && result.ok === false) {
+						message.textContent = String(result.error || tr('Save failed'));
+						return;
+					}
+					pill.className = 'shum-pill shum-pill-ok';
+					pill.textContent = countEntries(editor.value) + ' ' + tr('entries');
+					message.textContent = (result && result.reloaded === false)
+						? tr('Saved (reload pending)')
+						: tr('Saved');
 				}).catch(function(error) {
 					message.textContent = String(error);
-				}).finally(function() { save.disabled = false; });
+				}).finally(function() {
+					save.disabled = false;
+				});
 			});
-			root.appendChild(E('section', {}, [ E('h3', {}, item.name), editor, save, message ]));
+
+			return E('section', { 'class': 'shum-card' }, [
+				E('div', {}, [
+					E('div', { 'class': 'shum-card-head' }, [
+						E('h4', { 'class': 'shum-card-title' }, name),
+						pill
+					]),
+					E('div', { 'class': 'shum-card-role' }, tr(meta.role)),
+					E('p', { 'class': 'shum-card-desc' }, tr(meta.desc))
+				]),
+				editor,
+				E('div', { 'class': 'shum-card-actions' }, [ save, message ])
+			]);
 		});
-		return root;
+
+		return E('div', { 'class': 'cbi-map', style: 'padding-bottom: 1rem;' }, [
+			styles,
+			E('h2', {}, tr('Domain and IP lists')),
+			E('div', { 'class': 'cbi-map-descr' }, tr('Edit custom domain hostlists and IP/CIDR sets. Saving validates entries and reloads Shum automatically.')),
+			E('div', { 'class': 'shum-list-cards' }, cards)
+		]);
 	}
 });

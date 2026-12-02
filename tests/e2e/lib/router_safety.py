@@ -81,6 +81,8 @@ class ParamikoSSHTransport:
         password: str,
         timeout: float = 10.0,
     ) -> None:
+        import paramiko
+
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         client.connect(
@@ -133,10 +135,14 @@ class ParamikoSSHTransport:
         if self._sftp is not None and not self._sftp_unavailable:
             with self._sftp.open(remote_path, "rb") as f:
                 return f.read()
-        rc, out, err = self.exec_command(f"base64 < {shlex.quote(remote_path)}")
+        client = self._require_client()
+        _stdin, stdout, stderr = client.exec_command(f"cat {shlex.quote(remote_path)}", timeout=30.0)
+        rc = stdout.channel.recv_exit_status()
+        data = stdout.read()
+        err = stderr.read().decode("utf-8", errors="replace")
         if rc != 0:
             raise FileNotFoundError(f"Remote read failed for {remote_path}: {err.strip()}")
-        return base64.b64decode(out.encode("ascii"))
+        return data
 
     def write_bytes(self, remote_path: str, data: bytes, mode: int = 0o644) -> None:
         parent = str(Path(remote_path).parent).replace("\\", "/")
@@ -147,11 +153,16 @@ class ParamikoSSHTransport:
                 f.write(data)
             self._sftp.chmod(remote_path, mode)
             return
-        b64 = base64.b64encode(data).decode("ascii")
-        # Write via shell base64 -d in chunks if needed
-        rc, _out, err = self.exec_command(
-            f"printf %s {shlex.quote(b64)} | base64 -d > {shlex.quote(remote_path)} && chmod {mode:o} {shlex.quote(remote_path)}"
+        client = self._require_client()
+        stdin, stdout, stderr = client.exec_command(
+            f"cat > {shlex.quote(remote_path)} && chmod {mode:o} {shlex.quote(remote_path)}",
+            timeout=60.0,
         )
+        stdin.write(data)
+        stdin.flush()
+        stdin.channel.shutdown_write()
+        rc = stdout.channel.recv_exit_status()
+        err = stderr.read().decode("utf-8", errors="replace")
         if rc != 0:
             raise OSError(f"Remote write failed for {remote_path}: {err.strip()}")
 
