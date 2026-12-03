@@ -140,10 +140,22 @@ def compile_static_lib(
 
 def find_zig_queue_header() -> Path:
     res = subprocess.run(["zig", "env"], capture_output=True, text=True, check=True)
-    m = re.search(r'\.lib_dir\s*=\s*"([^"]+)"', res.stdout)
-    if not m:
-        raise RuntimeError("Could not parse .lib_dir from 'zig env'")
-    lib_dir = Path(m.group(1).replace("\\\\", "\\"))
+    lib_dir_raw = None
+    try:
+        import json
+
+        parsed = json.loads(res.stdout)
+        if isinstance(parsed, dict):
+            lib_dir_raw = parsed.get("lib_dir")
+    except ValueError:
+        pass
+    if not lib_dir_raw:
+        m = re.search(r'(?:\.lib_dir\s*=|"lib_dir"\s*:)\s*"([^"]+)"', res.stdout)
+        if m:
+            lib_dir_raw = m.group(1)
+    if not lib_dir_raw:
+        raise RuntimeError("Could not parse lib_dir from 'zig env'")
+    lib_dir = Path(lib_dir_raw.replace("\\\\", "\\"))
     hdr = lib_dir / "libc" / "include" / "generic-glibc" / "sys" / "queue.h"
     if not hdr.is_file():
         raise RuntimeError(f"Cannot find zig sys/queue.h at {hdr}")
