@@ -91,7 +91,7 @@ dist/SHA256SUMS
 wget -qO- https://raw.githubusercontent.com/zlaer/Shum/master/scripts/install.sh | sh
 ```
 
-Скрипт [scripts/install.sh](scripts/install.sh) сам определяет `apk` / `opkg`, ставит зависимости (`nftables`, `kmod-nft-queue`, `kmod-nft-nat`), скачивает последний релиз с GitHub, проверяет `SHA256SUMS`, ставит `shum` + `luci-app-shum` (при наличии LuCI) и сохраняет существующий конфиг `/etc/config/shum`. Для конкретной версии добавьте `SHUM_VERSION=0.4.0 sh` (через загрузку файла или `export SHUM_VERSION=0.4.0`).
+Скрипт [scripts/install.sh](scripts/install.sh) сам определяет `apk` / `opkg`, ставит зависимости (`nftables`, `kmod-nft-queue`, `kmod-nft-nat`), скачивает последний релиз с GitHub, проверяет `SHA256SUMS`, ставит `shum` + `luci-app-shum` (при наличии LuCI) и сохраняет существующий конфиг `/etc/config/shum`. Для конкретной версии добавьте `SHUM_VERSION=0.4.1 sh` (через загрузку файла или `export SHUM_VERSION=0.4.1`).
 
 ### Ручная установка
 
@@ -100,16 +100,16 @@ wget -qO- https://raw.githubusercontent.com/zlaer/Shum/master/scripts/install.sh
 **OpenWrt 25.12+ (`apk`):**
 
 ```sh
-scp dist/aarch64/shum-0.4.0-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
-scp dist/aarch64/luci-app-shum-0.4.0-all.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/shum-0.4.1-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/luci-app-shum-0.4.1-all.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
-apk add --allow-untrusted /tmp/shum-0.4.0-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.4.0-all.apk
+apk add --allow-untrusted /tmp/shum-0.4.1-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.4.1-all.apk
 ```
 
 **OpenWrt с `opkg` (`.ipk`):**
 
 ```sh
-opkg install shum-0.4.0-aarch64_cortex-a53.ipk luci-app-shum-0.4.0-aarch64_cortex-a53.ipk
+opkg install shum-0.4.1-aarch64_cortex-a53.ipk luci-app-shum-0.4.1-aarch64_cortex-a53.ipk
 ```
 
 Пакеты **не подписаны** (`--allow-untrusted`). Перед установкой сверяйте `SHA256SUMS` или пересобирайте пакеты самостоятельно.
