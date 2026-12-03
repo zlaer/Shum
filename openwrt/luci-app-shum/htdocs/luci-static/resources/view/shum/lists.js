@@ -5,6 +5,7 @@
 const listNames = [ 'list-general-user', 'list-exclude-user', 'ipset-exclude-user', 'tg-cidrs' ];
 const getList = rpc.declare({ object: 'luci.shum', method: 'get_list', params: [ 'name' ] });
 const saveList = rpc.declare({ object: 'luci.shum', method: 'save_list', params: [ 'name', 'content' ] });
+const callUpdateLists = rpc.declare({ object: 'luci.shum', method: 'update_lists', expect: {} });
 
 const listMeta = {
 	'list-general-user': {
@@ -119,10 +120,34 @@ return view.extend({
 			]);
 		});
 
+		const updateStatus = E('span', { 'style': 'margin-left:.65rem;color:#64748b;font-size:.9em;' }, '');
+		const updateBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'type': 'button' }, tr('Update lists & tg-cidrs'));
+		updateBtn.addEventListener('click', function() {
+			updateBtn.disabled = true;
+			updateStatus.style.color = '#64748b';
+			updateStatus.textContent = tr('Updating lists from upstream...');
+			callUpdateLists().then(function(res) {
+				if (!res || res.ok === false) {
+					updateStatus.style.color = '#dc2626';
+					updateStatus.textContent = tr('Update failed: ') + ((res && res.error) ? res.error : tr('unknown error'));
+					return;
+				}
+				updateStatus.style.color = '#16a34a';
+				updateStatus.textContent = tr('Lists updated: ') + String(res.updated || 0);
+				setTimeout(function() { location.reload(); }, 900);
+			}).catch(function(err) {
+				updateStatus.style.color = '#dc2626';
+				updateStatus.textContent = String(err);
+			}).finally(function() {
+				updateBtn.disabled = false;
+			});
+		});
+
 		return E('div', { 'class': 'cbi-map', style: 'padding-bottom: 1rem;' }, [
 			styles,
 			E('h2', {}, tr('Domain and IP lists')),
 			E('div', { 'class': 'cbi-map-descr' }, tr('Edit custom domain hostlists and IP/CIDR sets. Saving validates entries and reloads Shum automatically.')),
+			E('div', { 'style': 'display:flex;align-items:center;flex-wrap:wrap;gap:.5rem;margin:.75rem 0 1rem;' }, [ updateBtn, updateStatus ]),
 			E('div', { 'class': 'shum-list-cards' }, cards)
 		]);
 	}

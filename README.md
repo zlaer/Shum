@@ -100,21 +100,26 @@ dist/SHA256SUMS
 **OpenWrt 25.12+ (`apk`):**
 
 ```sh
-scp dist/aarch64/shum-0.4.1-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
-scp dist/aarch64/luci-app-shum-0.4.1-all.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/shum-0.4.2-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/luci-app-shum-0.4.2-all.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
-apk add --allow-untrusted /tmp/shum-0.4.1-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.4.1-all.apk
+apk add --allow-untrusted /tmp/shum-0.4.2-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.4.2-all.apk
 ```
 
 **OpenWrt с `opkg` (`.ipk`):**
 
 ```sh
-opkg install shum-0.4.1-aarch64_cortex-a53.ipk luci-app-shum-0.4.1-aarch64_cortex-a53.ipk
+opkg install shum-0.4.2-aarch64_cortex-a53.ipk luci-app-shum-0.4.2-aarch64_cortex-a53.ipk
 ```
 
-Пакеты **не подписаны** (`--allow-untrusted`). Перед установкой сверяйте `SHA256SUMS` или пересобирайте пакеты самостоятельно.
+Пакеты **не подписаны** (`--allow-untrusted`). Поддерживаются архитектуры `aarch64_cortex-a53`, `x86_64` и `arm_cortex-a7_neon-vfpv4` (скрипт установки и `shum-update` определяют архитектуру автоматически). `/usr/bin/shumctl` работает как multicall-обёртка над `/usr/bin/shumd ctl` для экономии flash-памяти роутера.
 
-По умолчанию в конфиге выставлено `shum.global.enabled='0'`, поэтому сразу после установки перехват не включается. Откройте **LuCI → Services → Shum → Overview**, включите нужные модули, выберите пресет и нажмите **Save & Apply**.
+По умолчанию в конфиге выставлено `shum.global.enabled='0'`, `shum.zapret.block_google_quic='1'` (блокировка QUIC для Google/YouTube чтобы плеер всегда шёл через TCP TLS `zapret2`) и `shum.zapret.watchdog_enabled='0'` (автопереключение пресета по расписанию при двойном сбое). Откройте **LuCI → Services → Shum → Overview**, включите нужные модули, выберите пресет (или проверьте в **Tester**) и нажмите **Save & Apply**.
+
+Дополнительно в LuCI:
+- **Tester**: автотест пресетов (с опциональным своим доменом) и **Telegram Transport Tester** (Direct WS, Fronting, CF H2, CF WS с выбором лучшего CF-домена и Happy-Eyeballs 300ms race).
+- **Lists**: кнопка **Обновить списки и tg-cidrs** обновляет подсети Telegram и базовые списки доменов с сохранением обязательных доменов.
+- **Settings**: экспорт и восстановление полной конфигурации (`/etc/config/shum` + списки) одним JSON-бэкапом.
 
 ## Обновление и удаление с роутера
 

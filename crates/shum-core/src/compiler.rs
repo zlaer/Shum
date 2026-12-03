@@ -149,6 +149,23 @@ impl PresetCompiler {
             gf_tcp_str.as_deref(),
             gf_udp_str.as_deref(),
         )?;
+        // Isolate googlevideo.com from fake/ip_id=zero presets so ISP GGC nodes
+        // (which drop fake/ip_id=zero ClientHellos) use pure multidisorder.
+        builder.add_profile(vec![
+            "--filter-tcp=443".to_string(),
+            "--hostlist-domains=googlevideo.com".to_string(),
+            "--payload=tls_client_hello".to_string(),
+            "--lua-desync=multidisorder:pos=1,midsld".to_string(),
+        ]);
+        if cfg.zapret.block_google_quic {
+            let google_list = builder.list_arg("--hostlist", "list-google.txt");
+            builder.add_profile(vec![
+                "--filter-udp=443".to_string(),
+                google_list,
+                "--payload=quic_initial".to_string(),
+                "--lua-desync=drop".to_string(),
+            ]);
+        }
 
         let mut args = Vec::new();
         args.push(format!("--qnum={}", cfg.zapret.qnum));
@@ -285,6 +302,12 @@ impl<'a> PlanBuilder<'a> {
         prof.push(self.list_arg("--ipset-exclude", "ipset-exclude-user.txt"));
     }
 
+    fn exclude_quic_google(&mut self, prof: &mut Vec<String>) {
+        if self.cfg.zapret.block_google_quic {
+            prof.push(self.list_arg("--hostlist-exclude", "list-google.txt"));
+        }
+    }
+
     fn exclude_ip(&mut self, prof: &mut Vec<String>) {
         prof.push(self.list_arg("--ipset-exclude", "ipset-exclude.txt"));
         prof.push(self.list_arg("--ipset-exclude", "ipset-exclude-user.txt"));
@@ -303,6 +326,7 @@ impl<'a> PlanBuilder<'a> {
         }
         self.hostlist_gen(&mut p);
         self.exclude_all(&mut p);
+        self.exclude_quic_google(&mut p);
         let blob = self.use_blob("b_quic_google");
         p.push("--payload=quic_initial".to_string());
         p.push(format!("--lua-desync=fake:blob={blob}:repeats={repeats}"));
@@ -314,6 +338,7 @@ impl<'a> PlanBuilder<'a> {
         p.push("--filter-udp=443".to_string());
         p.push(self.list_arg("--ipset", "ipset-all.txt"));
         self.exclude_all(&mut p);
+        self.exclude_quic_google(&mut p);
         let blob = self.use_blob("b_quic_google");
         p.push("--payload=quic_initial".to_string());
         p.push(format!("--lua-desync=fake:blob={blob}:repeats={repeats}"));
@@ -360,6 +385,7 @@ impl<'a> PlanBuilder<'a> {
         vec![
             "--filter-tcp=443".to_string(),
             self.list_arg("--hostlist", "list-google.txt"),
+            "--hostlist-exclude-domains=googlevideo.com".to_string(),
         ]
     }
 
@@ -375,15 +401,15 @@ impl<'a> PlanBuilder<'a> {
             "--filter-tcp=80,443,8443".to_string(),
             self.list_arg("--ipset", "ipset-all.txt"),
         ];
+        p.push(self.list_arg("--hostlist-exclude", "list-exclude.txt"));
+        p.push(self.list_arg("--hostlist-exclude", "list-exclude-user.txt"));
         if let Some(dom) = extra_exclude_domain {
-            p.push(self.list_arg("--hostlist-exclude", "list-exclude.txt"));
-            p.push(self.list_arg("--hostlist-exclude", "list-exclude-user.txt"));
-            p.push(format!("--hostlist-exclude-domains={dom}"));
-            p.push(self.list_arg("--ipset-exclude", "ipset-exclude.txt"));
-            p.push(self.list_arg("--ipset-exclude", "ipset-exclude-user.txt"));
+            p.push(format!("--hostlist-exclude-domains={dom},googlevideo.com"));
         } else {
-            self.exclude_all(&mut p);
+            p.push("--hostlist-exclude-domains=googlevideo.com".to_string());
         }
+        p.push(self.list_arg("--ipset-exclude", "ipset-exclude.txt"));
+        p.push(self.list_arg("--ipset-exclude", "ipset-exclude-user.txt"));
         p
     }
 
@@ -751,6 +777,7 @@ fn emit_preset(
             let mut p3 = vec![
                 "--filter-l3=ipv4".to_string(),
                 "--filter-tcp=80,443,2053,2083,2087,2096,8443".to_string(),
+                "--hostlist-exclude-domains=googlevideo.com".to_string(),
             ];
             b.exclude_ip(&mut p3);
             p3.push("--payload=empty".to_string());

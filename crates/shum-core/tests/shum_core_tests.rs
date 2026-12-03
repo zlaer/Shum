@@ -6,8 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use shum_core::{
     ensure_bin_assets, ensure_lua_assets, find_fake_blob, GameFilterMode, IpSetMode, ListKind,
-    ListManager, PathLayout, PortRange, PresetCatalog, PresetCompiler, ShumConfig, ShumError,
-    DEFAULT_TG_CIDRS_V4, DEFAULT_TG_CIDRS_V6, FAKE_BLOBS, MAX_NFQWS2_CONF_BYTES, SHUM_EXTRAS_LUA,
+    ListManager, PathLayout, PortRange, PresetCatalog, PresetCompiler, ShumBackupBundle, ShumConfig,
+    ShumError, DEFAULT_TG_CIDRS_V4, DEFAULT_TG_CIDRS_V6, FAKE_BLOBS, MAX_NFQWS2_CONF_BYTES,
+    SHUM_EXTRAS_LUA,
 };
 
 struct TestDir {
@@ -186,13 +187,20 @@ fn compile_all_22_presets_across_game_filter_and_ipset_modes() {
 
                 let profiles = split_profiles(&plan.args);
                 let expected_profiles = match (preset.id, gf) {
-                    ("alt5", GameFilterMode::Disabled) => 4,
-                    ("alt5", GameFilterMode::Tcp | GameFilterMode::Udp) => 5,
-                    ("alt5", GameFilterMode::All) => 6,
-                    (_, GameFilterMode::Disabled) => 7,
-                    (_, GameFilterMode::Tcp | GameFilterMode::Udp) => 8,
-                    (_, GameFilterMode::All) => 9,
+                    ("alt5", GameFilterMode::Disabled) => 6,
+                    ("alt5", GameFilterMode::Tcp | GameFilterMode::Udp) => 7,
+                    ("alt5", GameFilterMode::All) => 8,
+                    (_, GameFilterMode::Disabled) => 9,
+                    (_, GameFilterMode::Tcp | GameFilterMode::Udp) => 10,
+                    (_, GameFilterMode::All) => 11,
                 };
+                let gv_prof = &profiles[profiles.len() - 2];
+                assert!(gv_prof.iter().any(|s| s == "--hostlist-domains=googlevideo.com"));
+                assert!(gv_prof.iter().any(|s| s == "--lua-desync=multidisorder:pos=1,midsld"));
+                assert!(!gv_prof.iter().any(|s| s.contains("ip_id=zero") || s.contains("fake")));
+                let quic_drop_prof = profiles.last().expect("google quic drop profile");
+                assert!(quic_drop_prof.iter().any(|s| s == "--filter-udp=443"));
+                assert!(quic_drop_prof.iter().any(|s| s == "--lua-desync=drop"));
                 assert_eq!(
                     profiles.len(),
                     expected_profiles,
@@ -407,7 +415,7 @@ fn verify_exact_strategies_for_all_22_presets() {
         assert!(profs[0].iter().any(|s| s == "--filter-l7=quic"));
         assert!(profs[1].iter().any(|s| s == "--filter-l7=discord,stun,unknown"));
         assert!(profs[1].iter().any(|s| s == "--lua-desync=fake:blob=b_quic_google:repeats=4:payload=unknown"));
-        assert!(profs[6].iter().any(|s| s == "--hostlist-exclude-domains=fonts.googleapis.com"));
+        assert!(profs[6].iter().any(|s| s == "--hostlist-exclude-domains=fonts.googleapis.com,googlevideo.com"));
         assert!(!profs[7].iter().any(|s| s.contains("payload=unknown")));
         assert!(profs[8].iter().any(|s| s == "--lua-desync=fake:blob=b_quic_4pda:repeats=5:payload=unknown"));
         assert!(profs[8].iter().any(|s| s == "--lua-desync=fake:blob=b_game_udp:repeats=5:payload=unknown"));
@@ -1263,4 +1271,54 @@ fn validate_accepts_all_mtproto_secret_forms() {
             "invalid MTProto secret was accepted: {rejected:?}"
         );
     }
+}
+
+#[test]
+fn block_google_quic_toggle_and_backup_bundle_roundtrip() {
+    let tmp = TestDir::new("backup_roundtrip");
+    let uci_path = tmp.path.join("shum");
+    let lists_dir = tmp.path.join("lists");
+
+    let mut cfg = ShumConfig::default();
+    cfg.zapret.preset = "alt11".to_string();
+    cfg.zapret.block_google_quic = false;
+    cfg.zapret.watchdog_enabled = true;
+    cfg.zapret.watchdog_interval_secs = 120;
+    cfg.global.lists_dir = lists_dir.clone();
+    fs::write(&uci_path, cfg.to_uci()).unwrap();
+
+    let lm = ListManager::new(&lists_dir);
+    lm.ensure_defaults().unwrap();
+    lm.write_list(ListKind::ListGeneralUser, "example.org\n").unwrap();
+
+    let layout = PathLayout::from_config(&cfg.global);
+    let plan_no_drop = PresetCompiler::compile(&cfg, &layout).unwrap();
+    assert!(!plan_no_drop.conf_content.contains("--lua-desync=drop"));
+
+    let bundle = ShumBackupBundle::export(&uci_path, &lists_dir, "0.4.1").unwrap();
+    assert_eq!(bundle.format_version, 1);
+    assert!(bundle.lists.get("list-general-user.txt").unwrap().contains("example.org"));
+
+    let dest_uci = tmp.path.join("restored_shum");
+    let dest_lists = tmp.path.join("restored_lists");
+    let restored = bundle.restore(&dest_uci, Some(&dest_lists)).unwrap();
+    assert!(!restored.zapret.block_google_quic);
+    assert!(restored.zapret.watchdog_enabled);
+    assert_eq!(restored.zapret.watchdog_interval_secs, 120);
+    assert!(fs::read_to_string(dest_lists.join("list-general-user.txt"))
+        .unwrap()
+        .contains("example.org"));
+
+    let mut bad_bundle = bundle.clone();
+    bad_bundle.format_version = 99;
+    assert!(bad_bundle.validate().is_err());
+
+    let mut bad_list = bundle;
+    bad_list
+        .lists
+        .insert("tg-cidrs.txt".to_string(), "not_an_ip\n".to_string());
+    assert!(bad_list.validate().is_err());
+
+    cfg.zapret.watchdog_interval_secs = 10;
+    assert!(cfg.validate().is_err());
 }

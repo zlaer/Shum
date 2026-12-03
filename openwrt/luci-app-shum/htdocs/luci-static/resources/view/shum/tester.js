@@ -3,8 +3,10 @@
 'require uci';
 'require view.shum.i18n as i18n';
 
-const callTestPresets = rpc.declare({ object: 'luci.shum', method: 'test_presets' });
+const callTestPresets = rpc.declare({ object: 'luci.shum', method: 'test_presets', params: [ 'extra_host' ] });
 const callTestStatus = rpc.declare({ object: 'luci.shum', method: 'test_status' });
+const callTestTg = rpc.declare({ object: 'luci.shum', method: 'test_tg', params: [ 'dc', 'timeout_ms' ] });
+const callTgTestStatus = rpc.declare({ object: 'luci.shum', method: 'tg_test_status' });
 const callStatus = rpc.declare({ object: 'luci.shum', method: 'status' });
 
 return view.extend({
@@ -51,6 +53,12 @@ return view.extend({
 		const progressMsg = E('div', { 'class': 'shum-card-meta' }, tr('Click Start test to benchmark all presets against YouTube, Video CDN, and Discord.'));
 		const progressFill = E('div', { 'class': 'shum-progress-fill' });
 		const progressTrack = E('div', { 'class': 'shum-progress-track', style: 'display: none;' }, [ progressFill ]);
+		const extraHostInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'placeholder': tr('Custom target host (optional, e.g. rutracker.org)'),
+			'style': 'min-width: 15rem;'
+		});
 		const startBtn = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, tr('Start test'));
 		const applyStatus = E('span', { 'class': 'shum-tester-apply-msg', style: 'font-size: 0.84rem; opacity: 0.88;' }, '');
 
@@ -288,7 +296,7 @@ return view.extend({
 			progressMsg.textContent = tr('Starting test...');
 			statusPill.className = 'shum-pill shum-pill-muted';
 			statusPill.textContent = tr('Testing');
-			callTestPresets().then(function(res) {
+			callTestPresets(extraHostInput.value.trim()).then(function(res) {
 				if (res && res.ok === false && String(res.state || '') !== 'running') {
 					startBtn.disabled = false;
 					statusPill.className = 'shum-pill shum-pill-off';
@@ -319,7 +327,141 @@ return view.extend({
 			E('div', { 'class': 'shum-card-meta' }, tr('Tests all 22 nfqws2 strategies in an isolated queue without breaking active connections and ranks the top 3 configs.')),
 			progressMsg,
 			progressTrack,
-			E('div', { 'class': 'shum-card-actions' }, [ startBtn, applyStatus ])
+			E('div', { 'class': 'shum-card-actions' }, [ extraHostInput, startBtn, applyStatus ])
+		]);
+
+		const tgSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto;' }, [
+			E('option', { 'value': '2', 'selected': 'selected' }, 'DC 2'),
+			E('option', { 'value': '4' }, 'DC 4'),
+			E('option', { 'value': '1' }, 'DC 1'),
+			E('option', { 'value': '3' }, 'DC 3'),
+			E('option', { 'value': '5' }, 'DC 5')
+		]);
+		const tgTestBtn = E('button', { 'class': 'btn cbi-button cbi-button-apply', 'type': 'button' }, tr('Test Telegram transports'));
+		const tgResetBtn = E('button', { 'class': 'btn cbi-button cbi-button-neutral', 'type': 'button' }, tr('Reset CF auto-rotation (20 domains)'));
+		const tgApplyBestBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'type': 'button', 'style': 'display:none;' }, tr('Apply best CF domain'));
+		const tgStatusMsg = E('span', { style: 'font-size:0.86rem;opacity:0.88;' }, '');
+		const tgResultsWrap = E('div', { style: 'margin-top:0.45rem;' }, []);
+		let tgBestDomain = null;
+		let tgPollTimer = null;
+
+		function applyCfDomain(domain, btn) {
+			btn.disabled = true;
+			tgStatusMsg.textContent = tr('Applying...');
+			Promise.resolve().then(function() {
+				uci.set('shum', 'tg_proxy', 'cf_proxy_domain', domain);
+				return uci.save();
+			}).then(function() {
+				return uci.apply();
+			}).then(function() {
+				tgStatusMsg.style.color = '#16a34a';
+				tgStatusMsg.textContent = domain ? (tr('Applied') + ': ' + domain) : tr('Done');
+			}).catch(function(err) {
+				tgStatusMsg.style.color = '#dc2626';
+				tgStatusMsg.textContent = String(err);
+			}).finally(function() {
+				btn.disabled = false;
+			});
+		}
+
+		tgResetBtn.addEventListener('click', function() { applyCfDomain('', tgResetBtn); });
+		tgApplyBestBtn.addEventListener('click', function() {
+			if (tgBestDomain) applyCfDomain(tgBestDomain, tgApplyBestBtn);
+		});
+
+		function renderTgReport(st) {
+			if (!st) return;
+			if (st.running) {
+				tgTestBtn.disabled = true;
+				tgStatusMsg.style.color = '';
+				tgStatusMsg.textContent = tr('Testing...');
+				return;
+			}
+			tgTestBtn.disabled = false;
+			if (st.ok === false && st.error) {
+				tgStatusMsg.style.color = '#dc2626';
+				tgStatusMsg.textContent = String(st.error);
+				return;
+			}
+			const rep = st.report;
+			if (!rep) return;
+			tgStatusMsg.style.color = '#16a34a';
+			tgStatusMsg.textContent = tr('Done');
+			tgBestDomain = rep.best_cf_domain || null;
+			if (tgBestDomain) {
+				tgApplyBestBtn.style.display = '';
+				tgApplyBestBtn.textContent = tr('Apply best CF domain') + ' (' + tgBestDomain + ')';
+			} else {
+				tgApplyBestBtn.style.display = 'none';
+			}
+
+			const badges = [
+				['Direct WS', rep.ws_ok],
+				['Fronted WS', rep.front_ok],
+				['CF H2', rep.cf_h2_ok],
+				['CF WS', rep.cf_ws_ok]
+			].map(function(pair) {
+				return E('span', { 'class': 'shum-pill ' + (pair[1] ? 'shum-pill-ok' : 'shum-pill-off') }, pair[0] + ': ' + (pair[1] ? 'OK' : 'FAIL'));
+			});
+
+			const rows = [
+				E('tr', {}, [ E('th', {}, 'Tier'), E('th', {}, tr('Targets')), E('th', {}, 'Status'), E('th', {}, tr('Average latency')) ])
+			].concat((rep.items || []).map(function(item) {
+				return E('tr', {}, [
+					E('td', {}, String(item.tier || '')),
+					E('td', {}, String(item.domain || item.target || '')),
+					E('td', {}, item.ok ? E('span', { 'class': 'shum-pill shum-pill-ok' }, 'OK') : E('span', { 'class': 'shum-pill shum-pill-off', title: String(item.error || '') }, String(item.error || 'FAIL'))),
+					E('td', {}, String(item.latency_ms || 0) + ' ' + tr('ms'))
+				]);
+			}));
+
+			tgResultsWrap.replaceChildren(
+				E('div', { style: 'display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.6rem;' }, badges),
+				E('div', { 'class': 'shum-table-wrap' }, [
+					E('table', { 'class': 'table', style: 'margin:0;' }, [ E('tbody', {}, rows) ])
+				])
+			);
+		}
+
+		function pollTg(remaining) {
+			if (tgPollTimer) clearTimeout(tgPollTimer);
+			tgPollTimer = setTimeout(function() {
+				callTgTestStatus().then(function(st) {
+					renderTgReport(st);
+					if (st && st.running && remaining > 0) pollTg(remaining - 1);
+				}).catch(function() {
+					if (remaining > 0) pollTg(remaining - 1);
+					else tgTestBtn.disabled = false;
+				});
+			}, 900);
+		}
+
+		tgTestBtn.addEventListener('click', function() {
+			tgTestBtn.disabled = true;
+			tgStatusMsg.style.color = '';
+			tgStatusMsg.textContent = tr('Testing...');
+			callTestTg(Number(tgSelect.value || 2), 3500).then(function(res) {
+				if (res && res.ok === false && !res.running) {
+					tgTestBtn.disabled = false;
+					tgStatusMsg.style.color = '#dc2626';
+					tgStatusMsg.textContent = String(res.error || tr('Failed'));
+					return;
+				}
+				pollTg(60);
+			}).catch(function(err) {
+				tgTestBtn.disabled = false;
+				tgStatusMsg.style.color = '#dc2626';
+				tgStatusMsg.textContent = String(err);
+			});
+		});
+
+		const tgCard = E('section', { 'class': 'shum-card', style: 'margin-top: 0.75rem;' }, [
+			E('div', { 'class': 'shum-card-head' }, [
+				E('h4', { 'class': 'shum-card-title' }, tr('Telegram Transport Tester'))
+			]),
+			E('div', { 'class': 'shum-card-meta' }, tr('Benchmarks direct WS, domain fronting, Cloudflare H2 and Cloudflare WS to find the best fallback domain.')),
+			E('div', { 'class': 'shum-card-actions' }, [ tgSelect, tgTestBtn, tgApplyBestBtn, tgResetBtn, tgStatusMsg ]),
+			tgResultsWrap
 		]);
 
 		return E('div', { 'class': 'cbi-map shum-tester-wrap' }, [
@@ -328,7 +470,8 @@ return view.extend({
 			controlCard,
 			topSectionTitle,
 			topGrid,
-			allCard
+			allCard,
+			tgCard
 		]);
 	}
 });

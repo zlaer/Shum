@@ -249,6 +249,7 @@ pub struct WsReader {
 
 pub struct WsWriter {
     inner: WriteHalf<WsStream>,
+    scratch: Vec<u8>,
     closed: bool,
 }
 
@@ -365,6 +366,7 @@ impl RawWebSocket {
         let (read_half, write_half) = tokio::io::split(stream);
         let writer = Arc::new(Mutex::new(WsWriter {
             inner: write_half,
+            scratch: Vec::new(),
             closed: false,
         }));
         let reader = WsReader {
@@ -455,32 +457,32 @@ impl WsWriter {
 
     async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
         let len = payload.len();
-        let mut header = Vec::with_capacity(14);
-        header.push(0x80 | (opcode & 0x0F)); // FIN=1
+        self.scratch.clear();
+        self.scratch.reserve(14 + len);
+        self.scratch.push(0x80 | (opcode & 0x0F)); // FIN=1
 
         if len < 126 {
-            header.push(0x80 | (len as u8));
+            self.scratch.push(0x80 | (len as u8));
         } else if len <= 0xFFFF {
-            header.push(0x80 | 126);
-            header.extend_from_slice(&(len as u16).to_be_bytes());
+            self.scratch.push(0x80 | 126);
+            self.scratch.extend_from_slice(&(len as u16).to_be_bytes());
         } else {
-            header.push(0x80 | 127);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
+            self.scratch.push(0x80 | 127);
+            self.scratch.extend_from_slice(&(len as u64).to_be_bytes());
         }
 
         let mut mask = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut mask);
-        header.extend_from_slice(&mask);
+        self.scratch.extend_from_slice(&mask);
 
-        let mut masked = payload.to_vec();
-        for (i, b) in masked.iter_mut().enumerate() {
+        let base = self.scratch.len();
+        self.scratch.extend_from_slice(payload);
+        for (i, b) in self.scratch[base..].iter_mut().enumerate() {
             *b ^= mask[i & 3];
         }
 
-        self.inner.write_all(&header).await?;
-        if !masked.is_empty() {
-            self.inner.write_all(&masked).await?;
-        }
+        // Write header + masked payload together so one frame becomes one TLS record/syscall.
+        self.inner.write_all(&self.scratch).await?;
         self.inner.flush().await?;
         Ok(())
     }

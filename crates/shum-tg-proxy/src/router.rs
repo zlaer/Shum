@@ -279,8 +279,9 @@ pub async fn handle_transparent_conn(
                         stream,
                         peek_buf,
                         orig_dst,
+                        telegram_dst,
+                        &tm,
                         connector.as_ref(),
-                        tm.cfg().bypass_mark,
                         &metrics,
                     )
                     .await;
@@ -328,8 +329,9 @@ pub async fn handle_transparent_conn(
         stream,
         peek_buf,
         orig_dst,
+        telegram_dst,
+        &tm,
         connector.as_ref(),
-        tm.cfg().bypass_mark,
         &metrics,
     )
     .await;
@@ -349,11 +351,26 @@ async fn passthrough_stream(
     mut client: TcpStream,
     peeked: Vec<u8>,
     orig_dst: SocketAddr,
+    telegram_dst: bool,
+    tm: &TransportManager,
     connector: &dyn OutboundConnector,
-    bypass_mark: u32,
     metrics: &TgProxyMetrics,
 ) {
     metrics.inc_passthrough();
+    if telegram_dst && tm.is_passthrough_in_cooldown(orig_dst) {
+        metrics.inc_errors();
+        metrics.inc_passthrough_error();
+        if metrics.log_throttled("passthrough_cooldown", Duration::from_secs(10)) {
+            metrics.log(
+                LogLevel::Debug,
+                "passthrough",
+                format!("fast-failing passthrough to blackholed Telegram target {orig_dst}"),
+            );
+        }
+        reset_client(client);
+        return;
+    }
+
     metrics.log(
         LogLevel::Debug,
         "passthrough",
@@ -363,9 +380,14 @@ async fn passthrough_stream(
         ),
     );
 
+    let connect_timeout = if telegram_dst {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(10)
+    };
     let mut upstream = match tokio::time::timeout(
-        Duration::from_secs(10),
-        connector.connect(orig_dst, bypass_mark),
+        connect_timeout,
+        connector.connect(orig_dst, tm.cfg().bypass_mark),
     )
     .await
     {
@@ -373,6 +395,9 @@ async fn passthrough_stream(
         Ok(Err(e)) => {
             metrics.inc_errors();
             metrics.inc_passthrough_error();
+            if telegram_dst {
+                tm.mark_passthrough_cooldown(orig_dst);
+            }
             if metrics.log_throttled("passthrough_connect", Duration::from_secs(5)) {
                 metrics.log(
                     LogLevel::Info,
@@ -386,6 +411,9 @@ async fn passthrough_stream(
         Err(_) => {
             metrics.inc_errors();
             metrics.inc_passthrough_error();
+            if telegram_dst {
+                tm.mark_passthrough_cooldown(orig_dst);
+            }
             if metrics.log_throttled("passthrough_connect", Duration::from_secs(5)) {
                 metrics.log(
                     LogLevel::Info,

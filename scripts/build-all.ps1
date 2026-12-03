@@ -13,9 +13,11 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $Version) {
     $Version = (Get-Content -LiteralPath (Join-Path $RepoRoot "VERSION") -Raw).Trim()
 }
-& (Join-Path $PSScriptRoot "build-rust.ps1") -Target $Target -Profile release -Linker $Linker
+$ArchFamily = if ($Arch -like "aarch64*") { "aarch64" } elseif ($Arch -like "x86_64*") { "x86_64" } elseif ($Arch -like "arm*") { "armv7" } else { throw "Unsupported Arch: $Arch" }
+& (Join-Path $PSScriptRoot "build-rust.ps1") -Target $Target -ArchFamily $ArchFamily -Profile release -Linker $Linker
 if ($LASTEXITCODE -ne 0) { throw "Rust build failed" }
-& (Join-Path $PSScriptRoot "build-nfqws2.ps1") -Target $NfqwsTarget
+$dist = Join-Path $RepoRoot "dist\$ArchFamily"
+python (Join-Path $PSScriptRoot "build-nfqws2.py") --target $NfqwsTarget --out-dir $dist
 if ($LASTEXITCODE -ne 0) { throw "nfqws2 build failed" }
 
 $stage = Join-Path $RepoRoot "target\package-root"
@@ -24,7 +26,6 @@ $null = New-Item -ItemType Directory -Path $stage -Force
 foreach ($dir in @("usr\bin", "usr\share\shum", "etc\config", "etc\init.d", "etc\hotplug.d\firewall", "etc\shum\lists")) {
     $null = New-Item -ItemType Directory -Path (Join-Path $stage $dir) -Force
 }
-$dist = Join-Path $RepoRoot "dist\aarch64"
 Copy-Item -LiteralPath (Join-Path $dist "shumd") -Destination (Join-Path $stage "usr\bin\shumd") -Force
 Copy-Item -LiteralPath (Join-Path $dist "shumctl") -Destination (Join-Path $stage "usr\bin\shumctl") -Force
 Copy-Item -LiteralPath (Join-Path $dist "nfqws2") -Destination (Join-Path $stage "usr\bin\nfqws2") -Force
@@ -76,6 +77,6 @@ try {
         $hashes += "$hash  $relative"
     }
     Set-Content -LiteralPath (Join-Path $RepoRoot "dist\SHA256SUMS") -Value $hashes -Encoding ascii
-    Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS") -Value ($hashes | ForEach-Object { $_ -replace '^([0-9a-f]{64})  aarch64/', '$1  ' }) -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS") -Value ($hashes | ForEach-Object { $_ -replace "^([0-9a-f]{64})  $ArchFamily/", '$1  ' }) -Encoding ascii
 } finally { Pop-Location }
 Write-Host "Packages created in $dist"

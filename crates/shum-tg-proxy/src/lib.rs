@@ -29,8 +29,8 @@ use fake_tls::{ReplayCache, probe_appdata_len};
 use mtproto::{ParsedSecret, parse_secret};
 use platform::bind_tcp_listener;
 use router::{ExplicitConnState, handle_explicit_conn, handle_transparent_conn};
-use transport::TransportManager;
-use ws_client::TlsContexts;
+pub use transport::{TgProbeItem, TgTransportReport, TransportManager};
+pub use ws_client::TlsContexts;
 
 #[derive(Debug, Clone, Default)]
 pub struct BoundAddrs {

@@ -18,7 +18,7 @@ use crate::mtproto::{
 };
 use crate::transport::{
     H2_MAX_CHANNEL_BYTES, H2_MAX_CHANNEL_REQUESTS, H2_MAX_LANE_REPLY_BYTES, H2_REQUEST_TIMEOUT,
-    H2Lane, PoolKey, TransportManager,
+    H2Lane, PoolKey, TransportManager, WsOrCf,
 };
 use crate::ws_client::{RawWebSocket, WsReader, WsWriter};
 
@@ -92,13 +92,48 @@ where
         is_test_dc: ctx.dc.is_test_dc,
     };
 
-    // Tier 1: Direct WsPool + Domain Fronting
-    //
-    // A pooled socket can already be dead (Cloudflare/ISP drop idle WS), in
-    // which case the first frame write fails. Retry once with a freshly dialled
-    // connection so the session stays on the fastest tier instead of dropping
-    // to a slower or blocked one, which the client renders as a reconnect blip.
-    let mut ws_attempt = tm.acquire_ws(key).await.map(|(ws, fronted)| (ws, fronted, false));
+    // Tier 1: Direct WsPool + Domain Fronting (with Happy-Eyeballs race to CfWs)
+    let mut cf_ws_raced = false;
+    let mut ws_attempt = match tm.acquire_ws_or_race(key).await {
+        Some(WsOrCf::Direct { ws, fronted }) => Some((ws, fronted, false)),
+        Some(WsOrCf::Cf { ws, host: cf_host }) => {
+            cf_ws_raced = true;
+            let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
+            if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                metrics.inc_cf_ws();
+                metrics.log(
+                    LogLevel::Info,
+                    "bridge",
+                    format!("DC{} bridged via CF WS ({cf_host})", ctx.dc.dc_id),
+                );
+                let proto_tag = ctx.proto_tag;
+                let redial = Some(RedialPlan::new(
+                    tm.clone(),
+                    key,
+                    ctx.dc.dc_id,
+                    ctx.dc.is_test_dc,
+                ));
+                return bridge_ws_session(
+                    ctx,
+                    ws,
+                    tg_enc,
+                    tg_dec,
+                    Some(MsgSplitter::new(proto_tag)),
+                    dc_key,
+                    metrics,
+                    false,
+                    redial,
+                )
+                .await;
+            }
+            ws.close().await;
+            None
+        }
+        None => None,
+    };
     loop {
         let Some((ws, fronted, is_retry)) = ws_attempt.take() else {
             break;
@@ -181,7 +216,7 @@ where
     }
 
     // Tier 3: Cloudflare Proxy WS Balancer
-    if !ctx.dc.is_test_dc {
+    if !ctx.dc.is_test_dc && !cf_ws_raced {
         if let Some((ws, cf_host)) = tm.connect_cf_ws(ctx.dc.dc_id).await {
             let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
             if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
@@ -346,7 +381,7 @@ impl RedialPlan {
     /// Picks the best transport that is currently in rotation: tier-1 WS while
     /// it is not benched, Cloudflare WS afterwards.
     async fn dial(&self) -> Option<(RawWebSocket, bool)> {
-        if !self.tm.ws_tier_benched() {
+        if !self.tm.ws_tier_benched(self.key.is_media) {
             if let Some((ws, fronted)) = self.tm.acquire_ws(self.key).await {
                 return Some((ws, fronted));
             }
@@ -613,7 +648,13 @@ where
                     break;
                 };
                 plan.tm
-                    .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                    .note_ws_session_end(
+                        plan.key.is_media,
+                        up.fronted,
+                        leg_started.elapsed(),
+                        true,
+                        &metrics,
+                    )
                     .await;
                 if reconnects >= MAX_UPSTREAM_REDIALS {
                     end = reason;
@@ -694,7 +735,13 @@ where
                         // lazily, when it actually sends something.
                         if let Some(plan) = redial.as_ref() {
                             plan.tm
-                                .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                                .note_ws_session_end(
+                                    plan.key.is_media,
+                                    up.fronted,
+                                    leg_started.elapsed(),
+                                    true,
+                                    &metrics,
+                                )
                                 .await;
                         }
                         metrics.log(
@@ -715,7 +762,13 @@ where
                     Ok(Err(_)) => {
                         if let Some(plan) = redial.as_ref() {
                             plan.tm
-                                .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                                .note_ws_session_end(
+                                    plan.key.is_media,
+                                    up.fronted,
+                                    leg_started.elapsed(),
+                                    true,
+                                    &metrics,
+                                )
                                 .await;
                         }
                         metrics.log(
@@ -749,7 +802,13 @@ where
                             break;
                         };
                         plan.tm
-                            .note_ws_session_end(up.fronted, leg_started.elapsed(), true, &metrics)
+                            .note_ws_session_end(
+                                plan.key.is_media,
+                                up.fronted,
+                                leg_started.elapsed(),
+                                true,
+                                &metrics,
+                            )
                             .await;
                         if reconnects >= MAX_UPSTREAM_REDIALS {
                             end = reason;
@@ -1319,7 +1378,7 @@ async fn send_h2_post(lane: &H2Lane, payload: &[u8]) -> Result<Vec<u8>> {
 
         let req = Request::builder()
             .method(Method::POST)
-            .uri(format!("https://{}/api", lane.host))
+            .uri(lane.api_uri.clone())
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::ACCEPT_ENCODING, "identity")
             .body(())

@@ -1,0 +1,572 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::Command as StdCommand;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use shum_core::{IpSetMode, ListKind, ListManager, PresetCatalog};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "shumctl",
+    version,
+    about = "Manage Shum services and configuration"
+)]
+struct Cli {
+    #[arg(long, global = true, default_value = "/etc/config/shum")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Apply {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Reload,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Presets {
+        #[arg(long)]
+        json: bool,
+    },
+    Lists {
+        #[command(subcommand)]
+        action: Option<ListAction>,
+        #[arg(long)]
+        json: bool,
+    },
+    Logs {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    NftGen,
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    Version {
+        #[arg(long)]
+        json: bool,
+    },
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    TestPresets {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 3500)]
+        timeout_ms: u64,
+        #[arg(long)]
+        presets: Option<String>,
+        #[arg(long)]
+        target_host: Option<String>,
+    },
+    TestTg {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 3500)]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = 2)]
+        dc: u16,
+    },
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ListAction {
+    Get {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Set {
+        name: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    IpsetMode {
+        mode: String,
+    },
+    Update {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupAction {
+    Export {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub fn run() -> Result<()> {
+    run_from_args(std::env::args_os())
+}
+
+pub fn run_from_args<I, T>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = Cli::parse_from(args);
+    match cli.command {
+        Command::Presets { json: as_json } => {
+            if as_json {
+                let fakes = shum_core::FAKE_BLOBS
+                    .iter()
+                    .map(|b| json!({"name": b.filename, "size": b.bytes.len()}))
+                    .collect::<Vec<_>>();
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &json!({"presets": PresetCatalog::all(), "fakes": fakes})
+                    )?
+                );
+            } else {
+                print!("{}", crate::human_presets());
+            }
+        }
+        Command::Status { json: as_json } => {
+            let cfg = crate::load_config(&cli.config)?;
+            let path = cfg.global.run_dir.join("status.json");
+            let mut value = if path.is_file() {
+                match fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                {
+                    Some(v) => v,
+                    None => json!({"version": crate::VERSION, "running": false, "error": "status.json is malformed"}),
+                }
+            } else {
+                serde_json::to_value(crate::DaemonStatus::stopped(&cfg))?
+            };
+            if let Some(obj) = value.as_object_mut() {
+                obj.entry("version")
+                    .or_insert_with(|| json!(crate::VERSION));
+            }
+            if as_json {
+                println!("{}", serde_json::to_string(&value)?);
+            } else {
+                println!("{}", value);
+            }
+        }
+        Command::Doctor { json: as_json } => {
+            let cfg = crate::load_config(&cli.config)?;
+            let report = crate::doctor(&cfg);
+            if as_json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        }
+        Command::NftGen => {
+            let cfg = crate::load_config(&cli.config)?;
+            print!("{}", crate::render_nft(&cfg)?);
+        }
+        Command::Apply { dry_run } => {
+            let cfg = crate::load_config(&cli.config)?;
+            if dry_run {
+                let (conf_path, nft_path) = crate::prepare_check(&cfg)?;
+                println!(
+                    "configuration valid; generated {} and {}",
+                    conf_path.display(),
+                    nft_path.display()
+                );
+            } else {
+                run_service("reload")?;
+            }
+        }
+        Command::Reload => run_service("reload")?,
+        Command::Lists {
+            action,
+            json: as_json,
+        } => {
+            let cfg = crate::load_config(&cli.config)?;
+            let lm = ListManager::new(&cfg.global.lists_dir);
+            match action {
+                Some(ListAction::Get {
+                    name,
+                    json: as_json,
+                }) => {
+                    lm.ensure_defaults()?;
+                    let content = crate::list_text(&cfg, &name)?;
+                    if as_json {
+                        let line_count = content
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .count();
+                        println!(
+                            "{}",
+                            serde_json::to_string(
+                                &json!({"name": name, "content": content, "line_count": line_count})
+                            )?
+                        );
+                    } else {
+                        print!("{content}");
+                    }
+                }
+                Some(ListAction::Set { name, file }) => {
+                    lm.ensure_defaults()?;
+                    let mut text = String::new();
+                    fs::File::open(&file)?.read_to_string(&mut text)?;
+                    crate::save_list(&cfg, &name, &text)?;
+                    println!("saved {name}");
+                }
+                Some(ListAction::IpsetMode { mode }) => {
+                    let mode = mode.parse::<IpSetMode>()?;
+                    lm.set_ipset_mode(mode)?;
+                    println!("ipset mode set to {mode}");
+                }
+                Some(ListAction::Update { json: update_json }) => {
+                    let summary = crate::update_lists_from_upstream(&cfg)?;
+                    if update_json || as_json {
+                        println!("{}", serde_json::to_string(&summary)?);
+                    } else {
+                        println!("updated {} list(s)", summary["updated"]);
+                    }
+                }
+                None if as_json => {
+                    lm.ensure_defaults()?;
+                    println!("{}", serde_json::to_string(&crate::list_payload(&cfg)?)?)
+                }
+                None => {
+                    lm.ensure_defaults()?;
+                    for kind in ListKind::all() {
+                        println!("{}", kind.filename());
+                    }
+                }
+            }
+        }
+        Command::Logs {
+            json: as_json,
+            limit,
+            source,
+        } => {
+            let cfg = crate::load_config(&cli.config)?;
+            // Clamp instead of rejecting: the LuCI RPC already caps at 10000 and
+            // automation commonly passes an unbounded sentinel value.
+            let limit = limit.min(10_000);
+            let path = cfg.global.run_dir.join("shum.log");
+            let mut lines = if let Ok(output) = StdCommand::new("logread").output() {
+                if output.status.success() {
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .filter(|line| {
+                            line.to_ascii_lowercase().contains("shum")
+                                || line.to_ascii_lowercase().contains("nfqws2")
+                        })
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                } else if path.is_file() {
+                    fs::read_to_string(path)?
+                        .lines()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
+            } else if path.is_file() {
+                fs::read_to_string(path)?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let source = source.as_deref().unwrap_or("all");
+            if !["all", "shumd", "nfqws2", "tg", "logread"].contains(&source) {
+                anyhow::bail!("unknown log source {source:?}");
+            }
+            if source != "all" {
+                lines.retain(|line| match source {
+                    "shumd" => line.contains("shumd"),
+                    "nfqws2" => line.contains("nfqws2"),
+                    "tg" => line.contains("[tg]") || line.contains("tg_proxy"),
+                    "logread" => true,
+                    _ => false,
+                });
+            }
+            if limit < lines.len() {
+                lines = lines.split_off(lines.len() - limit);
+            }
+            if as_json {
+                println!("{}", serde_json::to_string(&json!({"lines": lines}))?);
+            } else {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+        }
+        Command::Version { json: as_json } => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "version": crate::VERSION,
+                        "repository": env!("CARGO_PKG_REPOSITORY"),
+                    }))?
+                );
+            } else {
+                println!("{}", crate::VERSION);
+            }
+        }
+        Command::Update {
+            check,
+            yes,
+            version,
+            json: as_json,
+        } => {
+            run_updater(check, yes, version.as_deref(), as_json)?;
+        }
+        Command::TestPresets {
+            json: as_json,
+            state_file,
+            timeout_ms,
+            presets,
+            target_host,
+        } => {
+            let cfg = crate::load_config(&cli.config)?;
+            let nfqws2_bin = std::env::var_os("SHUM_NFQWS2")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/usr/bin/nfqws2"));
+            let test_run_dir = state_file
+                .as_ref()
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("/var/run/shum-test"));
+            let preset_filter = presets.map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            });
+            let extra_targets = target_host
+                .map(|s| {
+                    s.split(',')
+                        .map(|h| h.trim().to_string())
+                        .filter(|h| !h.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opts = crate::tester::TestPresetsOptions {
+                state_file,
+                timeout_ms,
+                preset_filter,
+                extra_targets,
+                nfqws2_bin,
+                test_run_dir,
+            };
+            let report = crate::tester::run_test_presets(&cfg, &opts)?;
+            if as_json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                for item in &report.top3 {
+                    println!(
+                        "#{} {} ({}) - {}/{} avg {}ms",
+                        item.rank, item.id, item.name, item.passed, item.total, item.avg_latency_ms
+                    );
+                }
+            }
+        }
+        Command::TestTg {
+            json: as_json,
+            state_file,
+            timeout_ms,
+            dc,
+        } => {
+            let cfg = crate::load_config(&cli.config)?;
+            let opts = crate::tester::TgTestOptions {
+                state_file,
+                timeout_ms,
+                dc,
+            };
+            let report = crate::tester::run_test_tg(&cfg, &opts)?;
+            if as_json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!(
+                    "WS: {}  Front: {}  CF H2: {}  CF WS: {}  Best CF: {}",
+                    report.ws_ok,
+                    report.front_ok,
+                    report.cf_h2_ok,
+                    report.cf_ws_ok,
+                    report.best_cf_domain.as_deref().unwrap_or("none")
+                );
+                for item in &report.items {
+                    println!(
+                        "  {:<8} {:<28} {} {}ms {}",
+                        item.tier,
+                        item.target,
+                        if item.ok { "OK" } else { "FAIL" },
+                        item.latency_ms,
+                        item.error.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        Command::Backup { action } => match action {
+            BackupAction::Export { out, json: _ } => {
+                let bundle = crate::backup_export(&cli.config)?;
+                let encoded = serde_json::to_string_pretty(&bundle)?;
+                if let Some(path) = out {
+                    crate::atomic_write(&path, encoded.as_bytes())?;
+                    println!("{}", json!({"ok": true, "path": path}));
+                } else {
+                    println!("{encoded}");
+                }
+            }
+            BackupAction::Import { file, json: as_json } => {
+                let mut raw = String::new();
+                if file.as_os_str() == "-" {
+                    std::io::stdin().read_to_string(&mut raw)?;
+                } else {
+                    fs::File::open(&file)?.read_to_string(&mut raw)?;
+                }
+                let restored = crate::backup_import(&cli.config, &raw)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "ok": true,
+                            "preset": restored.zapret.preset,
+                        }))?
+                    );
+                } else {
+                    println!("restored preset {}", restored.zapret.preset);
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_multicall_and_new_subcommands() {
+        let c1 = Cli::try_parse_from(["shumctl", "test-tg", "--json", "--dc", "4"]).unwrap();
+        assert!(matches!(c1.command, Command::TestTg { json: true, dc: 4, .. }));
+
+        let c2 = Cli::try_parse_from([
+            "shumctl",
+            "test-presets",
+            "--target-host",
+            "rutracker.org",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c2.command,
+            Command::TestPresets { target_host: Some(_), json: true, .. }
+        ));
+
+        let c3 = Cli::try_parse_from(["shumctl", "lists", "update", "--json"]).unwrap();
+        assert!(matches!(
+            c3.command,
+            Command::Lists {
+                action: Some(ListAction::Update { json: true }),
+                ..
+            }
+        ));
+
+        let c4 = Cli::try_parse_from(["shumctl", "backup", "export", "--json"]).unwrap();
+        assert!(matches!(
+            c4.command,
+            Command::Backup {
+                action: BackupAction::Export { .. }
+            }
+        ));
+    }
+}
+
+fn run_updater(
+    check: bool,
+    yes: bool,
+    target_version: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
+    use anyhow::Context;
+
+    let script = std::env::var_os("SHUM_UPDATE_SCRIPT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/shum-update"));
+    let mut cmd = StdCommand::new(&script);
+    if check {
+        cmd.arg("--check");
+    } else if yes {
+        cmd.arg("--yes");
+    }
+    if let Some(ver) = target_version {
+        cmd.arg("--version").arg(ver);
+    }
+    if as_json {
+        cmd.arg("--json");
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("calling {}", script.display()))?;
+    if !status.success() {
+        anyhow::bail!("{} exited with {status}", script.display());
+    }
+    Ok(())
+}
+
+fn run_service(action: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use anyhow::Context;
+
+        let status = StdCommand::new("/etc/init.d/shum")
+            .arg(action)
+            .status()
+            .context("calling /etc/init.d/shum")?;
+        if !status.success() {
+            anyhow::bail!("service command exited with {status}");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = action;
+        anyhow::bail!(
+            "service control is available on OpenWrt only; use --dry-run for offline validation"
+        );
+    }
+}

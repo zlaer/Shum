@@ -4,13 +4,13 @@
     "read": {
       "uci": ["shum"],
       "ubus": {
-        "luci.shum": ["list", "status", "presets", "get_list", "logs", "version", "check_update", "update_status", "test_status"]
+        "luci.shum": ["list", "status", "presets", "get_list", "logs", "version", "check_update", "update_status", "test_status", "tg_test_status", "export_backup"]
       }
     },
     "write": {
       "uci": ["shum"],
       "ubus": {
-        "luci.shum": ["save_list", "action", "update", "uninstall", "test_presets"]
+        "luci.shum": ["save_list", "action", "update", "uninstall", "test_presets", "test_tg", "update_lists", "import_backup"]
       }
     }
   }

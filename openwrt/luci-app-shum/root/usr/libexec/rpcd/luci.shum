@@ -1,7 +1,7 @@
 #!/bin/sh
 # rpcd plugin for LuCI. Inputs are JSON and all external calls use fixed argv.
 
-methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"},"version":{},"check_update":{},"update":{"version":"String"},"update_status":{},"test_presets":{},"test_status":{},"uninstall":{}}'
+methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"},"version":{},"check_update":{},"update":{"version":"String"},"update_status":{},"test_presets":{"extra_host":"String","timeout_ms":"Integer"},"test_status":{},"test_tg":{"dc":"Integer","timeout_ms":"Integer"},"tg_test_status":{},"update_lists":{},"export_backup":{},"import_backup":{"data":"String"},"uninstall":{}}'
 
 case "$1" in
 	list)
@@ -30,10 +30,10 @@ if ! command -v jsonfilter >/dev/null 2>&1; then
 		exit 1
 	}
 	json_get() { printf '%s' "$payload" | "$JSON_PY" -c 'import json,sys; v=json.load(sys.stdin); x=v.get(sys.argv[1], ""); print(x if isinstance(x,(str,int)) else "")' "$1"; }
-	json_content_to_file() { printf '%s' "$payload" | "$JSON_PY" -c 'import json,sys; v=json.load(sys.stdin); x=v.get("content"); sys.exit(2) if not isinstance(x,str) else open(sys.argv[1],"w",encoding="utf-8",newline="").write(x)' "$1"; }
+	json_field_to_file() { printf '%s' "$payload" | "$JSON_PY" -c 'import json,sys; v=json.load(sys.stdin); x=v.get(sys.argv[1]); sys.exit(2) if not isinstance(x,str) else open(sys.argv[2],"w",encoding="utf-8",newline="").write(x)' "$1" "$2"; }
 else
 	json_get() { printf '%s' "$payload" | jsonfilter -e "@.$1" 2>/dev/null; }
-	json_content_to_file() { printf '%s' "$payload" | jsonfilter -e '@.content' 2>/dev/null | sed '$d' >"$1"; }
+	json_field_to_file() { printf '%s' "$payload" | jsonfilter -e "@.$1" 2>/dev/null | sed '$d' >"$2"; }
 fi
 
 # ---------------------------------------------------------------------------
@@ -46,6 +46,7 @@ fi
 # ---------------------------------------------------------------------------
 UPDATE_DIR="${SHUM_UPDATE_RUN_DIR:-/var/run/shum-update}"
 TEST_DIR="${SHUM_TEST_RUN_DIR:-/var/run/shum-test}"
+TG_TEST_DIR="${SHUM_TG_TEST_RUN_DIR:-/var/run/shum-tg-test}"
 CHECK_TTL="${SHUM_UPDATE_CHECK_TTL:-120}"
 CHECK_TIMEOUT="${SHUM_UPDATE_CHECK_TIMEOUT:-12}"
 
@@ -65,6 +66,10 @@ ensure_update_dir() {
 
 ensure_test_dir() {
 	TEST_DIR=$(ensure_dir "$TEST_DIR" "/tmp/shum-test")
+}
+
+ensure_tg_test_dir() {
+	TG_TEST_DIR=$(ensure_dir "$TG_TEST_DIR" "/tmp/shum-tg-test")
 }
 
 pid_alive() {
@@ -126,7 +131,7 @@ case "$method" in
 		esac
 		tmp=$(mktemp) || exit 1
 		trap 'rm -f "$tmp"' EXIT HUP INT TERM
-		json_content_to_file "$tmp" || { printf '{"ok":false,"error":"missing or invalid content"}\n'; exit 1; }
+		json_field_to_file content "$tmp" || { printf '{"ok":false,"error":"missing or invalid content"}\n'; exit 1; }
 		[ "$(wc -c <"$tmp")" -le 262144 ] || { printf '{"ok":false,"error":"list exceeds 256 KiB limit"}\n'; exit 1; }
 		if shumctl lists set "$name" --file "$tmp" >/dev/null 2>&1; then
 			if shumctl apply >/dev/null 2>&1; then
@@ -300,6 +305,15 @@ case "$method" in
 			printf '{"ok":false,"error":"shumctl is not installed"}\n'
 			exit 0
 		fi
+		extra_host=$(json_get extra_host)
+		case "$extra_host" in
+			""|*[!A-Za-z0-9.:,/_-]*)
+				if [ -n "$extra_host" ]; then
+					printf '{"ok":false,"error":"invalid target host"}\n'
+					exit 0
+				fi
+				;;
+		esac
 		ensure_test_dir
 		if test_job_running; then
 			printf '{"ok":false,"state":"running","error":"preset test already in progress"}\n'
@@ -309,10 +323,19 @@ case "$method" in
 		printf '{"state":"starting","ok":true,"completed":0,"total":22,"results":[],"top3":[]}\n' > "$TEST_DIR/state.json.tmp" 2>/dev/null &&
 			mv -f "$TEST_DIR/state.json.tmp" "$TEST_DIR/state.json" 2>/dev/null || true
 		if command -v start-stop-daemon >/dev/null 2>&1; then
-			start-stop-daemon -S -b -m -p "$TEST_DIR/test.pid" -x "$shumctl_bin" -- \
-				test-presets --json --state-file "$TEST_DIR/state.json" >/dev/null 2>&1 || true
+			if [ -n "$extra_host" ]; then
+				start-stop-daemon -S -b -m -p "$TEST_DIR/test.pid" -x "$shumctl_bin" -- \
+					test-presets --json --state-file "$TEST_DIR/state.json" --target-host "$extra_host" >/dev/null 2>&1 || true
+			else
+				start-stop-daemon -S -b -m -p "$TEST_DIR/test.pid" -x "$shumctl_bin" -- \
+					test-presets --json --state-file "$TEST_DIR/state.json" >/dev/null 2>&1 || true
+			fi
 		else
-			( exec "$shumctl_bin" test-presets --json --state-file "$TEST_DIR/state.json" >/dev/null 2>&1 ) &
+			if [ -n "$extra_host" ]; then
+				( exec "$shumctl_bin" test-presets --json --state-file "$TEST_DIR/state.json" --target-host "$extra_host" >/dev/null 2>&1 ) &
+			else
+				( exec "$shumctl_bin" test-presets --json --state-file "$TEST_DIR/state.json" >/dev/null 2>&1 ) &
+			fi
 			echo "$!" > "$TEST_DIR/test.pid"
 		fi
 		if ! test_job_running && ! [ -s "$TEST_DIR/state.json" ]; then
@@ -349,6 +372,99 @@ case "$method" in
 				;;
 		esac
 		with_running_flag "$body" "$run_flag" ""
+		exit 0
+		;;
+	test_tg)
+		shumctl_bin=$(command -v shumctl 2>/dev/null || true)
+		if [ -z "$shumctl_bin" ]; then
+			printf '{"ok":false,"error":"shumctl is not installed"}\n'
+			exit 0
+		fi
+		dc=$(json_get dc)
+		case "$dc" in
+			1|2|3|4|5) ;;
+			*) dc=2 ;;
+		esac
+		timeout_ms=$(json_get timeout_ms)
+		case "$timeout_ms" in
+			""|*[!0-9]*) timeout_ms=3500 ;;
+		esac
+		ensure_tg_test_dir
+		if pid_alive "$TG_TEST_DIR/test.pid"; then
+			printf '{"ok":false,"running":true,"error":"telegram test already in progress"}\n'
+			exit 0
+		fi
+		rm -f "$TG_TEST_DIR/state.json" "$TG_TEST_DIR/test.pid"
+		printf '{"running":true,"dc":%s}\n' "$dc" > "$TG_TEST_DIR/state.json.tmp" 2>/dev/null &&
+			mv -f "$TG_TEST_DIR/state.json.tmp" "$TG_TEST_DIR/state.json" 2>/dev/null || true
+		if command -v start-stop-daemon >/dev/null 2>&1; then
+			start-stop-daemon -S -b -m -p "$TG_TEST_DIR/test.pid" -x "$shumctl_bin" -- \
+				test-tg --json --state-file "$TG_TEST_DIR/state.json" --timeout-ms "$timeout_ms" --dc "$dc" >/dev/null 2>&1 || true
+		else
+			( exec "$shumctl_bin" test-tg --json --state-file "$TG_TEST_DIR/state.json" --timeout-ms "$timeout_ms" --dc "$dc" >/dev/null 2>&1 ) &
+			echo "$!" > "$TG_TEST_DIR/test.pid"
+		fi
+		printf '{"ok":true,"started":true,"dc":%s}\n' "$dc"
+		exit 0
+		;;
+	tg_test_status)
+		ensure_tg_test_dir
+		if pid_alive "$TG_TEST_DIR/test.pid"; then
+			run_flag=true
+		else
+			run_flag=false
+		fi
+		body=$(read_state "$TG_TEST_DIR")
+		if [ -z "$body" ]; then
+			printf '{"ok":true,"running":%s}\n' "$run_flag"
+			exit 0
+		fi
+		if [ "$run_flag" = false ] && ! printf '%s' "$body" | grep -q '"running":[[:space:]]*false'; then
+			printf '{"ok":false,"running":false,"error":"telegram tester exited before reporting a result"}\n'
+			exit 0
+		fi
+		with_running_flag "$body" "$run_flag" ""
+		exit 0
+		;;
+	update_lists)
+		out=$(shumctl lists update --json 2>&1)
+		rc=$?
+		if [ "$rc" -ne 0 ]; then
+			printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$out")"
+			exit 0
+		fi
+		if [ -x /etc/init.d/shum ] && /etc/init.d/shum running >/dev/null 2>&1; then
+			(/etc/init.d/shum reload >/dev/null 2>&1) &
+		fi
+		printf '%s\n' "$out"
+		exit 0
+		;;
+	export_backup)
+		out=$(shumctl backup export --json 2>&1)
+		rc=$?
+		if [ "$rc" -ne 0 ]; then
+			printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$out")"
+			exit 0
+		fi
+		printf '{"ok":true,"bundle":%s}\n' "$out"
+		exit 0
+		;;
+	import_backup)
+		tmp=$(mktemp) || exit 1
+		trap 'rm -f "$tmp"' EXIT HUP INT TERM
+		json_field_to_file data "$tmp" || { printf '{"ok":false,"error":"missing or invalid backup data"}\n'; exit 1; }
+		[ "$(wc -c <"$tmp")" -le 262144 ] || { printf '{"ok":false,"error":"backup exceeds 256 KiB limit"}\n'; exit 1; }
+		out=$(shumctl backup import --file "$tmp" --json 2>&1)
+		rc=$?
+		rm -f "$tmp"
+		if [ "$rc" -ne 0 ]; then
+			printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$out")"
+			exit 0
+		fi
+		if [ -x /etc/init.d/shum ] && /etc/init.d/shum running >/dev/null 2>&1; then
+			(/etc/init.d/shum reload >/dev/null 2>&1) &
+		fi
+		printf '%s\n' "$out"
 		exit 0
 		;;
 	uninstall)

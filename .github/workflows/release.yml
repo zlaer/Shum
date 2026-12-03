@@ -2,7 +2,7 @@ name: release
 
 on:
   push:
-    branches: ["arena/e73f458b-shum"]
+    branches: ["master"]
   workflow_dispatch:
 
 permissions:
@@ -69,13 +69,29 @@ jobs:
     needs: e2e
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64_cortex-a53
+            rust_target: aarch64-unknown-linux-musl
+            zig_target: aarch64-linux-musl
+            family: aarch64
+          - arch: x86_64
+            rust_target: x86_64-unknown-linux-musl
+            zig_target: x86_64-linux-musl
+            family: x86_64
+          - arch: arm_cortex-a7_neon-vfpv4
+            rust_target: armv7-unknown-linux-musleabihf
+            zig_target: arm-linux-musleabihf
+            family: armv7
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ matrix.rust_target }}
 
       - name: Install Go
         uses: actions/setup-go@v5
@@ -96,6 +112,7 @@ jobs:
           cargo fetch --locked 2>&1 | tee -a /tmp/ci.log
 
       - name: Unit tests
+        if: matrix.family == 'aarch64'
         run: |
           set -o pipefail
           cargo test --workspace --locked 2>&1 | tee -a /tmp/ci.log
@@ -113,48 +130,47 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/zigbin
-          # zig does not know Rust's "-unknown-linux-musl" triples, so drop the
-          # explicit --target that cc-rs passes and pin the musl one ourselves.
-          cat > /tmp/zigbin/zigcc <<'WRAP'
+          cat > /tmp/zigbin/zigcc <<WRAP
           #!/bin/bash
           args=()
           skip=0
-          for a in "$@"; do
-            if [ "$skip" = "1" ]; then skip=0; continue; fi
-            case "$a" in
+          for a in "\$@"; do
+            if [ "\$skip" = "1" ]; then skip=0; continue; fi
+            case "\$a" in
               --target=*) continue ;;
               --target) skip=1; continue ;;
               -Wl,--fix-cortex-a53-843419|--fix-cortex-a53-843419) continue ;;
             esac
-            args+=("$a")
+            args+=("\$a")
           done
-          exec zig cc -target aarch64-linux-musl "${args[@]}"
+          exec zig cc -target ${{ matrix.zig_target }} "\${args[@]}"
           WRAP
           sed -i 's/^          //' /tmp/zigbin/zigcc
           chmod +x /tmp/zigbin/zigcc
-          printf '#!/bin/sh\nexec zig ar "$@"\n' > /tmp/zigbin/aarch64-linux-musl-ar
-          chmod +x /tmp/zigbin/aarch64-linux-musl-ar
-          ln -sf /tmp/zigbin/zigcc /tmp/zigbin/aarch64-linux-musl-gcc
-          ln -sf /tmp/zigbin/zigcc /tmp/zigbin/aarch64-unknown-linux-musl-gcc
-          /tmp/zigbin/aarch64-linux-musl-gcc --version
+          printf '#!/bin/sh\nexec zig ar "$@"\n' > "/tmp/zigbin/${{ matrix.zig_target }}-ar"
+          chmod +x "/tmp/zigbin/${{ matrix.zig_target }}-ar"
+          ln -sf /tmp/zigbin/zigcc "/tmp/zigbin/${{ matrix.zig_target }}-gcc"
+          ln -sf /tmp/zigbin/zigcc "/tmp/zigbin/${{ matrix.rust_target }}-gcc"
+          "/tmp/zigbin/${{ matrix.zig_target }}-gcc" --version
 
-      - name: Build aarch64 packages
+      - name: Build packages
         env:
-          TARGET: aarch64-unknown-linux-musl
-          ARCH: aarch64_cortex-a53
-          LINKER: /tmp/zigbin/aarch64-unknown-linux-musl-gcc
-          CC: /tmp/zigbin/aarch64-linux-musl-gcc
-          AR: /tmp/zigbin/aarch64-linux-musl-ar
+          TARGET: ${{ matrix.rust_target }}
+          ARCH: ${{ matrix.arch }}
+          NFQWS_TARGET: ${{ matrix.zig_target }}
+          LINKER: /tmp/zigbin/${{ matrix.rust_target }}-gcc
+          CC: /tmp/zigbin/${{ matrix.zig_target }}-gcc
+          AR: /tmp/zigbin/${{ matrix.zig_target }}-ar
           CFLAGS: -O2
         run: |
           set -o pipefail
-          rm -f dist/aarch64/*.ipk dist/aarch64/*.apk
+          rm -f "dist/${{ matrix.family }}"/*.ipk "dist/${{ matrix.family }}"/*.apk
           ./scripts/build-all.sh 2>&1 | tee -a /tmp/ci.log
 
       - uses: actions/upload-artifact@v4
         with:
-          name: shum-aarch64
-          path: dist/
+          name: shum-${{ matrix.family }}
+          path: dist/${{ matrix.family }}/
           if-no-files-found: error
 
       - name: Report failure log
@@ -172,14 +188,14 @@ jobs:
           git -c user.email=ci@shum -c user.name=ci commit -q -m "[skip ci] failure log"
           git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:refs/heads/ci-failure-log
 
-      - name: Commit dist back
-        if: success()
+      - name: Commit aarch64 dist back
+        if: success() && matrix.family == 'aarch64'
         run: |
           set -euo pipefail
           VERSION=$(tr -d '[:space:]' < VERSION)
           git config user.email ci@shum
           git config user.name ci
-          git add -f dist
+          git add -f dist/aarch64 dist/SHA256SUMS
           if git diff --cached --quiet; then
             echo "dist already up to date"
             exit 0
@@ -187,17 +203,27 @@ jobs:
           git commit -q -m "[skip ci] dist ${VERSION}"
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
-      - name: Publish release
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+      - name: Publish multi-arch release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           VERSION=$(tr -d '[:space:]' < VERSION)
           TAG="v${VERSION}"
+          mkdir -p release-upload
+          find release-artifacts -maxdepth 2 \( -name '*.ipk' -o -name '*.apk' \) -exec cp -f {} release-upload/ \;
+          ( cd release-upload && sha256sum *.ipk *.apk > SHA256SUMS )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "Shum ${VERSION}" --notes-file RELEASE_NOTES.md
-            gh release upload "$TAG" dist/aarch64/SHA256SUMS dist/aarch64/*.ipk dist/aarch64/*.apk --clobber
+            gh release upload "$TAG" release-upload/* --clobber
           else
-            gh release create "$TAG" --target "$(git rev-parse HEAD)" --title "Shum ${VERSION}" --notes-file RELEASE_NOTES.md \
-              dist/aarch64/SHA256SUMS dist/aarch64/*.ipk dist/aarch64/*.apk
+            gh release create "$TAG" --target "$(git rev-parse HEAD)" --title "Shum ${VERSION}" --notes-file RELEASE_NOTES.md release-upload/*
           fi

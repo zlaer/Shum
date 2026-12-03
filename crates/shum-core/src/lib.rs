@@ -17,8 +17,8 @@ pub use compiler::{
     CompiledNfqws2Plan, NftPortSpec, PathLayout, PresetCompiler, MAX_NFQWS2_CONF_BYTES,
 };
 pub use config::{
-    DcRedirect, GameFilterMode, GlobalConfig, IpSetMode, PortRange, ShumConfig, TgProxyConfig,
-    ZapretConfig,
+    DcRedirect, GameFilterMode, GlobalConfig, IpSetMode, PortRange, ShumBackupBundle, ShumConfig,
+    TgProxyConfig, ZapretConfig,
 };
 pub use error::{Result, ShumError};
 pub use lists::{ListKind, ListManager, DEFAULT_TG_CIDRS_V4, DEFAULT_TG_CIDRS_V6};

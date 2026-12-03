@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -7,9 +8,11 @@ use std::str::FromStr;
 use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{find_fake_blob, DEFAULT_DISCORD_UDP_FAKE, DEFAULT_GAME_UDP_FAKE};
+use crate::assets::{
+    atomic_write_bytes, find_fake_blob, DEFAULT_DISCORD_UDP_FAKE, DEFAULT_GAME_UDP_FAKE,
+};
 use crate::error::{Result, ShumError};
-use crate::lists::{DEFAULT_TG_CIDRS_V4, DEFAULT_TG_CIDRS_V6};
+use crate::lists::{ListKind, ListManager, DEFAULT_TG_CIDRS_V4, DEFAULT_TG_CIDRS_V6};
 use crate::presets::PresetCatalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -222,6 +225,9 @@ pub struct ZapretConfig {
     pub bind_fix6: bool,
     pub flow_offload_exempt: bool,
     pub debug: bool,
+    pub block_google_quic: bool,
+    pub watchdog_enabled: bool,
+    pub watchdog_interval_secs: u64,
     pub extra_args: String,
     pub custom_profiles: Vec<String>,
 }
@@ -243,6 +249,9 @@ impl Default for ZapretConfig {
             bind_fix6: false,
             flow_offload_exempt: true,
             debug: false,
+            block_google_quic: true,
+            watchdog_enabled: false,
+            watchdog_interval_secs: 300,
             extra_args: String::new(),
             custom_profiles: Vec::new(),
         }
@@ -565,6 +574,26 @@ impl ShumConfig {
             if self.zapret.debug { "1" } else { "0" }
         ));
         out.push_str(&format!(
+            "\toption block_google_quic '{}'\n",
+            if self.zapret.block_google_quic {
+                "1"
+            } else {
+                "0"
+            }
+        ));
+        out.push_str(&format!(
+            "\toption watchdog_enabled '{}'\n",
+            if self.zapret.watchdog_enabled {
+                "1"
+            } else {
+                "0"
+            }
+        ));
+        out.push_str(&format!(
+            "\toption watchdog_interval_secs '{}'\n",
+            self.zapret.watchdog_interval_secs
+        ));
+        out.push_str(&format!(
             "\toption extra_args '{}'\n",
             escape_uci(&self.zapret.extra_args)
         ));
@@ -712,6 +741,11 @@ impl ShumConfig {
         if self.zapret.fwmark == 0 {
             return Err(ShumError::Validation(
                 "zapret.fwmark cannot be 0".to_string(),
+            ));
+        }
+        if !(60..=3600).contains(&self.zapret.watchdog_interval_secs) {
+            return Err(ShumError::Validation(
+                "zapret.watchdog_interval_secs must be between 60 and 3600".to_string(),
             ));
         }
         if self.tg_proxy.bypass_mark == 0 {
@@ -991,6 +1025,19 @@ fn apply_uci_option(
             cfg.zapret.flow_offload_exempt = parse_bool(val, line_no)?;
         }
         (UciSection::Zapret, "debug") => cfg.zapret.debug = parse_bool(val, line_no)?,
+        (UciSection::Zapret, "block_google_quic") => {
+            cfg.zapret.block_google_quic = parse_bool(val, line_no)?;
+        }
+        (UciSection::Zapret, "watchdog_enabled") => {
+            cfg.zapret.watchdog_enabled = parse_bool(val, line_no)?;
+        }
+        (UciSection::Zapret, "watchdog_interval_secs") => {
+            cfg.zapret.watchdog_interval_secs =
+                val.trim().parse().map_err(|_| ShumError::UciParse {
+                    line: line_no,
+                    message: format!("invalid watchdog_interval_secs '{val}'"),
+                })?;
+        }
         (UciSection::Zapret, "extra_args") => cfg.zapret.extra_args = val.trim().to_string(),
 
         (UciSection::TgProxy, "transparent_enabled") => {
@@ -1067,4 +1114,76 @@ fn is_valid_mtproto_secret(secret: &str) -> bool {
             && rest.bytes().all(|b| b.is_ascii_hexdigit());
     }
     false
+}
+
+const BACKUP_LISTS: &[ListKind] = &[
+    ListKind::ListGeneralUser,
+    ListKind::ListExcludeUser,
+    ListKind::IpsetExcludeUser,
+    ListKind::TgCidrs,
+];
+
+/// Portable JSON snapshot of `/etc/config/shum` and user-editable domain/IP lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShumBackupBundle {
+    pub format_version: u32,
+    pub shum_version: String,
+    pub uci_config: String,
+    pub lists: BTreeMap<String, String>,
+}
+
+impl ShumBackupBundle {
+    pub fn export(uci_path: &Path, lists_dir: &Path, shum_version: &str) -> Result<Self> {
+        let uci_config = fs::read_to_string(uci_path)?;
+        let cfg = ShumConfig::from_uci_str(&uci_config)?;
+        cfg.validate()?;
+
+        let lm = ListManager::new(lists_dir);
+        let mut lists = BTreeMap::new();
+        for kind in BACKUP_LISTS {
+            let path = lm.path_for(*kind);
+            if path.is_file() {
+                lists.insert(kind.filename().to_string(), fs::read_to_string(path)?);
+            }
+        }
+
+        Ok(Self {
+            format_version: 1,
+            shum_version: shum_version.to_string(),
+            uci_config,
+            lists,
+        })
+    }
+
+    pub fn validate(&self) -> Result<ShumConfig> {
+        if self.format_version != 1 {
+            return Err(ShumError::Validation(format!(
+                "unsupported backup format_version {}",
+                self.format_version
+            )));
+        }
+        let cfg = ShumConfig::from_uci_str(&self.uci_config)?;
+        cfg.validate()?;
+        for (name, content) in &self.lists {
+            let kind = ListKind::from_name(name).ok_or_else(|| {
+                ShumError::Validation(format!("unknown backup list name '{name}'"))
+            })?;
+            ListManager::validate_list(kind, content)?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn restore(&self, uci_path: &Path, lists_dir: Option<&Path>) -> Result<ShumConfig> {
+        let cfg = self.validate()?;
+        let target_lists_dir = lists_dir.unwrap_or(&cfg.global.lists_dir);
+        let lm = ListManager::new(target_lists_dir);
+        lm.ensure_defaults()?;
+        for (name, content) in &self.lists {
+            if let Some(kind) = ListKind::from_name(name) {
+                lm.write_list(kind, content)?;
+            }
+        }
+        atomic_write_bytes(uci_path, self.uci_config.as_bytes())?;
+        Ok(cfg)
+    }
 }

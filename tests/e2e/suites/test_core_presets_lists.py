@@ -921,7 +921,7 @@ def test_t1_f03_03_all_22_presets_compile_to_valid_nfqws2_conf(ctx: TestContext)
         assert_not_in("#", conf, f"Preset {pid} emitted forbidden '#'")
         assert_true(len(conf.encode("utf-8")) <= 16381, f"Preset {pid} exceeded 16381 bytes")
         profiles = _extract_profiles(conf)
-        expected_profiles = 4 if pid == "alt5" else 7
+        expected_profiles = 6 if pid == "alt5" else 9
         assert_eq(len(profiles), expected_profiles, f"Preset {pid} profile count mismatch")
 
 
@@ -1005,7 +1005,7 @@ def test_t2_f03_04_custom_profiles_injection_with_and_without_new(ctx: TestConte
     conf = _apply_dry_run_and_read_conf(ctx, shumctl, uci_path, dirs["run_dir"])
     assert_not_in("--new\n--new", conf, "Duplicate --new separator emitted")
     profiles = _extract_profiles(conf)
-    assert_eq(len(profiles), 9, "Expected 7 base + 2 custom profiles")
+    assert_eq(len(profiles), 11, "Expected 9 base + 2 custom profiles")
     assert_in("--filter-tcp=9000", conf)
     assert_in("--filter-tcp=8443", conf)
 
@@ -1036,7 +1036,7 @@ def test_t2_f03_05_blob_magic_and_payload_sanity(ctx: TestContext) -> None:
 
 def test_t1_f04_01_game_filter_four_modes_profiles_and_nft_ports(ctx: TestContext) -> None:
     shumctl = _find_host_bin(ctx, "shumctl")
-    expected_counts = {"disabled": 7, "tcp": 8, "udp": 8, "all": 9}
+    expected_counts = {"disabled": 9, "tcp": 10, "udp": 10, "all": 11}
     for gf, exp_n in expected_counts.items():
         uci_path, dirs = _setup_isolated_env(ctx, f"gf_{gf}", preset="general", game_filter=gf)
         conf = _apply_dry_run_and_read_conf(ctx, shumctl, uci_path, dirs["run_dir"])

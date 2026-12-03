@@ -30,9 +30,19 @@ struct Args {
     tg_proxy_only: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+fn main() -> Result<()> {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(ctl_args) = resolve_ctl_args(&raw_args) {
+        return shumd::ctl::run_from_args(ctl_args);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(raw_args))
+}
+
+async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
+    let args = Args::parse_from(raw_args);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -173,10 +183,22 @@ async fn main() -> Result<()> {
     status.tg_proxy_running = proxy.is_some();
     status.fw4_active = !args.tg_proxy_only && (cfg.zapret.enabled || cfg.tg_proxy.transparent_enabled);
     status.tg_stats = serde_json::to_value(metrics.snapshot()).unwrap_or_default();
-    let mut last_status = serde_json::to_string_pretty(&status)?;
-    shumd::atomic_write(&layout.run_dir.join("status.json"), last_status.as_bytes())?;
-    let mut last_log = String::new();
-    write_recent_logs(&metrics, &layout.run_dir, Some(&mut last_log))?;
+    let mut last_stats_key = (metrics.stats_seq(), nfqws2_pid.load(Ordering::Relaxed));
+    shumd::atomic_write(
+        &layout.run_dir.join("status.json"),
+        serde_json::to_string_pretty(&status)?.as_bytes(),
+    )?;
+    let mut last_log_seq = 0u64;
+    write_recent_logs(&metrics, &layout.run_dir, Some(&mut last_log_seq))?;
+    let watchdog = if cfg.zapret.watchdog_enabled && cfg.zapret.enabled && !args.tg_proxy_only {
+        Some(tokio::spawn(run_watchdog(
+            cfg.clone(),
+            args.config.clone(),
+            cancel.clone(),
+        )))
+    } else {
+        None
+    };
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
     #[cfg(unix)]
     {
@@ -193,8 +215,8 @@ async fn main() -> Result<()> {
                     &metrics,
                     &nfqws2_pid,
                     &layout.run_dir,
-                    &mut last_status,
-                    &mut last_log,
+                    &mut last_stats_key,
+                    &mut last_log_seq,
                 )?,
             }
         }
@@ -211,8 +233,8 @@ async fn main() -> Result<()> {
                 &metrics,
                 &nfqws2_pid,
                 &layout.run_dir,
-                &mut last_status,
-                &mut last_log,
+                &mut last_stats_key,
+                &mut last_log_seq,
             )?,
         }
     }
@@ -224,6 +246,9 @@ async fn main() -> Result<()> {
         if let Err(e) = task.await {
             error!("nfqws2 supervisor task failed: {e}");
         }
+    }
+    if let Some(task) = watchdog {
+        let _ = task.await;
     }
     if !args.tg_proxy_only {
         remove_managed_nft();
@@ -285,10 +310,11 @@ async fn supervise_nfqws2(
         pid.store(child.id().unwrap_or(0), Ordering::Relaxed);
         info!("started nfqws2 pid={}", pid.load(Ordering::Relaxed));
 
-        // Give the process a moment to fail on missing/unreadable config,
-        // hostlists or blobs before any queue rule is installed.
+        // Wait until nfqws2 opens its netfilter queue (or exits early),
+        // rather than sleeping unconditionally for 1.5 s on every start.
+        let expected_qnum = extract_qnum_arg(&args);
         let mut startup_exit = None;
-        for _ in 0..15 {
+        for step in 0..40 {
             if cancel.is_cancelled() {
                 break;
             }
@@ -298,9 +324,16 @@ async fn supervise_nfqws2(
                     break;
                 }
                 Ok(None) => {
+                    if let Some(q) = expected_qnum {
+                        if nfqueue_ready(q) {
+                            break;
+                        }
+                    } else if step >= 2 {
+                        break;
+                    }
                     tokio::select! {
                         _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                     }
                 }
                 Err(e) => {
@@ -385,27 +418,35 @@ fn refresh_status(
     metrics: &TgProxyMetrics,
     pid: &AtomicU32,
     run_dir: &std::path::Path,
-    last_status: &mut String,
-    last_log: &mut String,
+    last_stats_key: &mut (u64, u32),
+    last_log_seq: &mut u64,
 ) -> Result<()> {
-    let pid = pid.load(Ordering::Relaxed);
-    status.nfqws2_running = pid != 0;
-    status.nfqws2_pid = (pid != 0).then_some(pid);
-    status.tg_stats = serde_json::to_value(metrics.snapshot())?;
-    let serialized = serde_json::to_string_pretty(status)?;
-    if serialized != *last_status {
+    let cur_pid = pid.load(Ordering::Relaxed);
+    let stats_key = (metrics.stats_seq(), cur_pid);
+    if stats_key != *last_stats_key {
+        status.nfqws2_running = cur_pid != 0;
+        status.nfqws2_pid = (cur_pid != 0).then_some(cur_pid);
+        status.tg_stats = serde_json::to_value(metrics.snapshot())?;
+        let serialized = serde_json::to_string_pretty(status)?;
         shumd::atomic_write(&run_dir.join("status.json"), serialized.as_bytes())?;
-        *last_status = serialized;
+        *last_stats_key = stats_key;
     }
-    write_recent_logs(metrics, run_dir, Some(last_log))?;
+    write_recent_logs(metrics, run_dir, Some(last_log_seq))?;
     Ok(())
 }
 
 fn write_recent_logs(
     metrics: &TgProxyMetrics,
     run_dir: &std::path::Path,
-    last_log: Option<&mut String>,
+    last_log_seq: Option<&mut u64>,
 ) -> Result<()> {
+    let cur_seq = metrics.log_seq();
+    let log_path = run_dir.join("shum.log");
+    if let Some(prev) = &last_log_seq {
+        if cur_seq == **prev && log_path.is_file() {
+            return Ok(());
+        }
+    }
     let text = metrics
         .recent_logs(1024)
         .into_iter()
@@ -417,13 +458,10 @@ fn write_recent_logs(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    if let Some(prev) = last_log {
-        if text == *prev && run_dir.join("shum.log").is_file() {
-            return Ok(());
-        }
-        *prev = text.clone();
+    if let Some(prev) = last_log_seq {
+        *prev = cur_seq;
     }
-    shumd::atomic_write(&run_dir.join("shum.log"), text.as_bytes())
+    shumd::atomic_write(&log_path, text.as_bytes())
 }
 
 fn apply_nft(path: &std::path::Path) -> Result<()> {
@@ -506,6 +544,170 @@ fn next_restart_backoff(current: Duration, ran_for: Duration) -> Duration {
     }
 }
 
+fn resolve_ctl_args(raw: &[std::ffi::OsString]) -> Option<Vec<std::ffi::OsString>> {
+    let arg0 = raw.first()?;
+    let stem = std::path::Path::new(arg0)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if stem.eq_ignore_ascii_case("shumctl") {
+        return Some(raw.to_vec());
+    }
+    if raw.get(1).and_then(|s| s.to_str()) == Some("ctl") {
+        let mut forwarded = Vec::with_capacity(raw.len().saturating_sub(1));
+        forwarded.push(std::ffi::OsString::from("shumctl"));
+        forwarded.extend(raw.iter().skip(2).cloned());
+        return Some(forwarded);
+    }
+    None
+}
+
+fn extract_qnum_arg(args: &[String]) -> Option<u16> {
+    args.iter()
+        .find_map(|a| a.strip_prefix("--qnum="))
+        .and_then(|v| v.parse::<u16>().ok())
+}
+
+fn parse_nfqueue_has_id(content: &str, qnum: u16) -> bool {
+    content.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .and_then(|tok| tok.parse::<u16>().ok())
+            == Some(qnum)
+    })
+}
+
+fn nfqueue_ready(qnum: u16) -> bool {
+    let Ok(content) = std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue") else {
+        return false;
+    };
+    parse_nfqueue_has_id(&content, qnum)
+}
+
+async fn run_watchdog(
+    cfg: shum_core::ShumConfig,
+    config_path: PathBuf,
+    cancel: CancellationToken,
+) {
+    let interval_secs = cfg.zapret.watchdog_interval_secs.clamp(60, 3600);
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    let mut consecutive_failures = 0u8;
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => {
+                let Ok((passed, total)) = shumd::tester::probe_default_targets_async(3500).await else {
+                    continue;
+                };
+                if passed > 0 || total == 0 {
+                    consecutive_failures = 0;
+                    continue;
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                warn!(
+                    "watchdog: 0/{total} probes succeeded under preset '{}' (streak={consecutive_failures}/2)",
+                    cfg.zapret.preset
+                );
+                if consecutive_failures < 2 {
+                    continue;
+                }
+                let cfg_clone = cfg.clone();
+                let cfg_path_clone = config_path.clone();
+                let switched = tokio::task::spawn_blocking(move || {
+                    watchdog_find_and_switch(&cfg_clone, &cfg_path_clone)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+                if let Some(new_preset) = switched {
+                    info!(
+                        "watchdog switched preset '{}' -> '{}'; reloading service",
+                        cfg.zapret.preset, new_preset
+                    );
+                    let _ = StdCommand::new("/etc/init.d/shum").arg("reload").status();
+                    break;
+                }
+                consecutive_failures = 0;
+            }
+        }
+    }
+}
+
+fn watchdog_find_and_switch(
+    cfg: &shum_core::ShumConfig,
+    config_path: &std::path::Path,
+) -> Result<Option<String>> {
+    let mut candidates = Vec::new();
+    for id in shumd::load_tester_top(cfg)
+        .into_iter()
+        .chain(["alt11", "alt12", "alt6", "general", "alt10"].into_iter().map(str::to_string))
+    {
+        if id != cfg.zapret.preset && !candidates.contains(&id) {
+            candidates.push(id);
+            if candidates.len() >= 5 {
+                break;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let nfqws2_bin = std::env::var_os("SHUM_NFQWS2")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/nfqws2"));
+    let opts = shumd::tester::TestPresetsOptions {
+        state_file: None,
+        timeout_ms: 2500,
+        preset_filter: Some(candidates),
+        extra_targets: Vec::new(),
+        nfqws2_bin,
+        test_run_dir: PathBuf::from("/var/run/shum-watchdog-test"),
+    };
+    let report = shumd::tester::run_test_presets(cfg, &opts)?;
+    if let Some(best) = report
+        .top3
+        .into_iter()
+        .find(|r| r.passed >= 2 && r.id != cfg.zapret.preset)
+    {
+        update_uci_preset(config_path, &best.id)?;
+        return Ok(Some(best.id));
+    }
+    Ok(None)
+}
+
+fn update_uci_preset(config_path: &std::path::Path, preset: &str) -> Result<()> {
+    let raw = std::fs::read_to_string(config_path)?;
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut in_zapret = false;
+    let mut replaced = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("config ") {
+            if in_zapret && !replaced {
+                out.push_str(&format!("\toption preset '{preset}'\n"));
+                replaced = true;
+            }
+            in_zapret = trimmed == "config zapret 'zapret'" || trimmed.starts_with("config zapret ");
+        }
+        if in_zapret && trimmed.starts_with("option preset ") {
+            out.push_str(&format!("\toption preset '{preset}'\n"));
+            replaced = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if in_zapret && !replaced {
+        out.push_str(&format!("\toption preset '{preset}'\n"));
+    }
+    shumd::atomic_write(config_path, out.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +723,49 @@ mod tests {
             next_restart_backoff(b, Duration::from_secs(30)),
             Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn resolve_ctl_args_handles_symlink_and_ctl_subcommand() {
+        let s = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            resolve_ctl_args(&s(&["/usr/bin/shumctl", "status", "--json"])),
+            Some(s(&["/usr/bin/shumctl", "status", "--json"]))
+        );
+        assert_eq!(
+            resolve_ctl_args(&s(&["/usr/bin/shumd", "ctl", "status", "--json"])),
+            Some(s(&["shumctl", "status", "--json"]))
+        );
+        assert_eq!(
+            resolve_ctl_args(&s(&["/usr/bin/shumd", "--config", "/etc/config/shum"])),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_qnum_and_parse_nfqueue_work() {
+        let args = vec!["--qnum=200".to_string(), "--fwmark=0x40000000".to_string()];
+        assert_eq!(extract_qnum_arg(&args), Some(200));
+        let proc_sample = "  200   4123     0 2 65531     0     0        0  1\n";
+        assert!(parse_nfqueue_has_id(proc_sample, 200));
+        assert!(!parse_nfqueue_has_id(proc_sample, 201));
+    }
+
+    #[test]
+    fn update_uci_preset_updates_only_zapret_section() {
+        let dir = std::env::temp_dir().join(format!("shumd_uci_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shum");
+        std::fs::write(
+            &path,
+            "config global 'global'\n\toption log_level 'info'\n\nconfig zapret 'zapret'\n\toption preset 'alt11'\n",
+        )
+        .unwrap();
+        update_uci_preset(&path, "general").unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("option preset 'general'"));
+        assert!(!updated.contains("option preset 'alt11'"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

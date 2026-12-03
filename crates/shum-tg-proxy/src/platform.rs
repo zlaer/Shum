@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -61,22 +62,62 @@ impl OriginalDstResolver for StaticOriginalDstResolver {
     }
 }
 
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 128;
+
 /// Default `socket2`-based non-blocking TCP connector setting `TCP_NODELAY`, buffer sizes,
-/// and Linux `SO_MARK = bypass_mark`.
-#[derive(Debug, Clone, Copy)]
+/// Linux `SO_MARK = bypass_mark`, and a short-lived in-memory DNS cache.
+#[derive(Debug, Clone)]
 pub struct Socket2OutboundConnector {
     pub buffer_size: usize,
+    dns_cache: Arc<Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>>,
 }
 
 impl Default for Socket2OutboundConnector {
     fn default() -> Self {
         Self {
             buffer_size: 256 * 1024,
+            dns_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
 
 impl Socket2OutboundConnector {
+    async fn resolve_cached(&self, host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)> {
+        let now = Instant::now();
+        {
+            let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((addrs, expires_at)) = cache.get(&(host.to_string(), port)) {
+                if now < *expires_at {
+                    return Ok((addrs.clone(), true));
+                }
+            }
+            cache.retain(|_, (_, exp)| now < *exp);
+        }
+        let mut addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("DNS resolution returned no addresses for {host}:{port}"),
+            ));
+        }
+        // Try IPv4 addresses first (matches OpenWrt / dual-stack reliability), then IPv6.
+        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(
+            (host.to_string(), port),
+            (addrs.clone(), Instant::now() + DNS_CACHE_TTL),
+        );
+        Ok((addrs, false))
+    }
+
+    fn invalidate_dns(&self, host: &str, port: u16) {
+        let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.remove(&(host.to_string(), port));
+    }
     async fn connect_one(&self, addr: SocketAddr, bypass_mark: u32) -> io::Result<TcpStream> {
         let domain = Domain::for_address(addr);
         let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
@@ -129,23 +170,22 @@ impl OutboundConnector for Socket2OutboundConnector {
                     .connect_one(SocketAddr::new(ip, port), bypass_mark)
                     .await;
             }
-            let addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
-            if addrs.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("DNS resolution returned no addresses for {host}:{port}"),
-                ));
-            }
+            let (addrs, from_cache) = self.resolve_cached(host, port).await?;
             let mut last_err = None;
-            // Try IPv4 addresses first (matches OpenWrt / dual-stack reliability), then IPv6.
-            for addr in addrs
-                .iter()
-                .filter(|a| a.is_ipv4())
-                .chain(addrs.iter().filter(|a| a.is_ipv6()))
-            {
-                match self.connect_one(*addr, bypass_mark).await {
+            for addr in addrs {
+                match self.connect_one(addr, bypass_mark).await {
                     Ok(stream) => return Ok(stream),
                     Err(e) => last_err = Some(e),
+                }
+            }
+            if from_cache {
+                self.invalidate_dns(host, port);
+                let (fresh_addrs, _) = self.resolve_cached(host, port).await?;
+                for addr in fresh_addrs {
+                    match self.connect_one(addr, bypass_mark).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(e) => last_err = Some(e),
+                    }
                 }
             }
             Err(last_err
@@ -468,5 +508,19 @@ mod tests {
         let v6_addr: SocketAddr = format!("[::1]:{port}").parse().unwrap();
         let l6 = bind_tcp_listener(v6_addr, true).unwrap();
         assert_eq!(l6.local_addr().unwrap().port(), port);
+    }
+
+    #[tokio::test]
+    async fn test_dns_cache_hits_then_invalidates() {
+        let connector = Socket2OutboundConnector::default();
+        let (addrs1, cached1) = connector.resolve_cached("localhost", 443).await.unwrap();
+        assert!(!cached1);
+        assert!(!addrs1.is_empty());
+        let (addrs2, cached2) = connector.resolve_cached("localhost", 443).await.unwrap();
+        assert!(cached2);
+        assert_eq!(addrs1, addrs2);
+        connector.invalidate_dns("localhost", 443);
+        let (_, cached3) = connector.resolve_cached("localhost", 443).await.unwrap();
+        assert!(!cached3);
     }
 }

@@ -1,15 +1,22 @@
 [CmdletBinding()]
 param(
     [string]$Target = "aarch64-unknown-linux-musl",
+    [string]$ArchFamily = "",
     [ValidateSet("debug", "release")][string]$Profile = "release",
     [string]$Linker = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if (-not $ArchFamily) {
+    if ($Target -like "aarch64*") { $ArchFamily = "aarch64" }
+    elseif ($Target -like "x86_64*") { $ArchFamily = "x86_64" }
+    elseif ($Target -like "armv7*") { $ArchFamily = "armv7" }
+    else { throw "Unsupported target: $Target" }
+}
 $cargo = Get-Command cargo -ErrorAction Stop
 $rustup = Get-Command rustup -ErrorAction SilentlyContinue
-& $cargo.Source build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --release
+& $cargo.Source build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --release -p shumd --bins
 if ($LASTEXITCODE -ne 0) { throw "Native host build failed" }
 if ($env:OS -eq "Windows_NT") {
     $hostOut = Join-Path $RepoRoot "dist\host"
@@ -30,7 +37,7 @@ if ($rustup) {
 # C compiler and the linker, and keep zig's caches inside the repository so the
 # build does not depend on a writable %LOCALAPPDATA%\zig.
 $useZigbuild = $false
-if ($env:OS -eq "Windows_NT" -and $Target -like "*linux-musl") {
+if ($env:OS -eq "Windows_NT" -and $Target -like "*linux-musl*") {
     $zigbuild = Get-Command cargo-zigbuild -ErrorAction SilentlyContinue
     $zig = Get-Command zig -ErrorAction SilentlyContinue
     if ($zigbuild -and $zig) {
@@ -45,7 +52,7 @@ if ($env:OS -eq "Windows_NT" -and $Target -like "*linux-musl") {
 }
 
 if ($Linker) { $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = $Linker }
-$cargoArgs = @("build", "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"), "--target", $Target)
+$cargoArgs = @("build", "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"), "--target", $Target, "-p", "shumd", "--bin", "shumd")
 if ($Profile -eq "release") { $cargoArgs += "--release" }
 if ($useZigbuild) {
     $cargoArgs[0] = "zigbuild"
@@ -53,12 +60,11 @@ if ($useZigbuild) {
 & $cargo.Source @cargoArgs
 if ($LASTEXITCODE -ne 0) { throw "Cargo cross-build failed for $Target" }
 
-$outDir = Join-Path $RepoRoot "dist\aarch64"
+$outDir = Join-Path $RepoRoot "dist\$ArchFamily"
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 $profileDir = if ($Profile -eq "release") { "release" } else { "debug" }
-foreach ($name in @("shumd", "shumctl")) {
-    $binary = Join-Path $RepoRoot "target\$Target\$profileDir\$name"
-    if (-not (Test-Path -LiteralPath $binary)) { throw "Expected binary was not produced: $binary" }
-    Copy-Item -LiteralPath $binary -Destination (Join-Path $outDir $name) -Force
-}
-Write-Host "Rust binaries copied to $outDir"
+$binary = Join-Path $RepoRoot "target\$Target\$profileDir\shumd"
+if (-not (Test-Path -LiteralPath $binary)) { throw "Expected binary was not produced: $binary" }
+Copy-Item -LiteralPath $binary -Destination (Join-Path $outDir "shumd") -Force
+[System.IO.File]::WriteAllText((Join-Path $outDir "shumctl"), "#!/bin/sh`nexec /usr/bin/shumd ctl `"`$@`"`n", [System.Text.UTF8Encoding]::new($false))
+Write-Host "Multicall shumd + shumctl wrapper staged in $outDir"

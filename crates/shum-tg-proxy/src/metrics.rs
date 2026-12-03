@@ -126,6 +126,8 @@ pub struct TgProxyMetrics {
     per_dc: Mutex<BTreeMap<i16, std::sync::Arc<AtomicDcCounters>>>,
     logs: Mutex<VecDeque<LogEntry>>,
     max_logs: usize,
+    stats_seq: AtomicU64,
+    log_seq: AtomicU64,
 }
 
 impl Default for TgProxyMetrics {
@@ -169,7 +171,21 @@ impl TgProxyMetrics {
             per_dc: Mutex::new(BTreeMap::new()),
             logs: Mutex::new(VecDeque::with_capacity(cap.min(1024))),
             max_logs: cap,
+            stats_seq: AtomicU64::new(1),
+            log_seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn stats_seq(&self) -> u64 {
+        self.stats_seq.load(Ordering::Relaxed)
+    }
+
+    pub fn log_seq(&self) -> u64 {
+        self.log_seq.load(Ordering::Relaxed)
+    }
+
+    fn bump_stats(&self) {
+        self.stats_seq.fetch_add(1, Ordering::Relaxed);
     }
 
     fn dc_entry(&self, dc_key: i16) -> std::sync::Arc<AtomicDcCounters> {
@@ -182,14 +198,17 @@ impl TgProxyMetrics {
 
     pub fn inc_intercepted(&self) {
         self.intercepted.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_passthrough(&self) {
         self.passthrough.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_active(&self) {
         self.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn dec_active(&self) {
@@ -201,7 +220,10 @@ impl TgProxyMetrics {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break,
+                Ok(_) => {
+                    self.bump_stats();
+                    break;
+                }
                 Err(next) => cur = next,
             }
         }
@@ -209,26 +231,32 @@ impl TgProxyMetrics {
 
     pub fn inc_ws(&self) {
         self.ws_connections.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_front(&self) {
         self.front.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_cf_h2(&self) {
         self.cf_h2.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_cf_ws(&self) {
         self.cf_ws.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_tcp_fallback(&self) {
         self.tcp_fallback.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_masked(&self) {
         self.masked.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_pool_stale(&self) {
@@ -237,23 +265,28 @@ impl TgProxyMetrics {
 
     pub fn inc_pool_stale_by(&self, n: u64) {
         self.pool_stale.fetch_add(n, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_setup_errors(&self) {
         self.setup_errors.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_session_errors(&self) {
         self.session_errors.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_passthrough_error(&self) {
         self.passthrough_errors.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     /// Counts an upstream leg that was replaced without dropping the client.
     pub fn inc_upstream_redial(&self) {
         self.upstream_redials.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     /// Records how a bridged session ended, so field reports can tell a dead
@@ -266,6 +299,7 @@ impl TgProxyMetrics {
             _ => &self.session_close_client_error,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     /// True at most once per `every` for `key`; keeps the 1024-entry ring from
@@ -284,40 +318,49 @@ impl TgProxyMetrics {
 
     pub fn inc_errors(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_pool_hit(&self) {
         self.pool_hits.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_pool_miss(&self) {
         self.pool_misses.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_cf_pool_hit(&self) {
         self.cf_pool_hits.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_cf_pool_miss(&self) {
         self.cf_pool_misses.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_h2_requests(&self) {
         self.h2_requests.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn inc_h2_errors(&self) {
         self.h2_errors.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn record_dc_connection(&self, dc_key: i16) {
         self.dc_entry(dc_key)
             .connections
             .fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn record_dc_error(&self, dc_key: i16) {
         self.dc_entry(dc_key).errors.fetch_add(1, Ordering::Relaxed);
+        self.bump_stats();
     }
 
     pub fn add_bytes_in(&self, dc_key: Option<i16>, n: u64) {
@@ -328,6 +371,7 @@ impl TgProxyMetrics {
         if let Some(dc) = dc_key {
             self.dc_entry(dc).bytes_in.fetch_add(n, Ordering::Relaxed);
         }
+        self.bump_stats();
     }
 
     pub fn add_bytes_out(&self, dc_key: Option<i16>, n: u64) {
@@ -338,6 +382,7 @@ impl TgProxyMetrics {
         if let Some(dc) = dc_key {
             self.dc_entry(dc).bytes_out.fetch_add(n, Ordering::Relaxed);
         }
+        self.bump_stats();
     }
 
     pub fn snapshot(&self) -> TgProxyStats {
@@ -421,6 +466,7 @@ impl TgProxyMetrics {
             guard.pop_front();
         }
         guard.push_back(entry);
+        self.log_seq.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {

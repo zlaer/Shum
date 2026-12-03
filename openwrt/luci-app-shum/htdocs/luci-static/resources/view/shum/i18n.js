@@ -175,7 +175,32 @@ const dicts = {
 		'Active preset': 'Активный',
 		'Rank': 'Место',
 		'ms': 'мс',
-		'timeout': 'таймаут'
+		'timeout': 'таймаут',
+
+		'Custom target host (optional, e.g. rutracker.org)': 'Свой домен для теста (опционально, напр. rutracker.org)',
+		'Telegram Transport Tester': 'Тест транспортов Telegram',
+		'Benchmarks direct WS, domain fronting, Cloudflare H2 and Cloudflare WS to find the best fallback domain.': 'Проверяет Direct WS, Domain Fronting, Cloudflare H2 и Cloudflare WS для выбора лучшего домена.',
+		'Test Telegram transports': 'Проверить транспорты Telegram',
+		'Apply best CF domain': 'Применить лучший CF-домен',
+		'Reset CF auto-rotation (20 domains)': 'Сбросить на авто-ротацию (20 доменов)',
+		'Block Google QUIC (HTTP/3)': 'Блокировать QUIC для Google/YouTube',
+		'Drops QUIC to Google/YouTube so browsers fall back to TCP TLS where zapret2 desync works reliably.': 'Блокирует QUIC для Google/YouTube, чтобы браузеры шли по TCP TLS через desync zapret2.',
+		'Auto-failover Watchdog': 'Автопереключение пресета (Watchdog)',
+		'Periodically probes targets and switches to a working preset if DPI bypass stops working twice in a row.': 'Периодически проверяет доступность целей и переключает пресет при 2 сбоях подряд.',
+		'Watchdog interval (seconds)': 'Интервал проверки Watchdog (сек)',
+		'Recommended: 4': 'Рекомендуется: 4',
+		'Recommended: leave empty for auto-rotation of 20 domains': 'Рекомендуется: оставить пустым для авто-ротации 20 доменов',
+		'Apply Telegram recommendations': 'Применить рекомендации Telegram',
+		'Telegram recommendations applied (pool_size=4, auto-rotation)': 'Рекомендации применены (pool_size=4, авто-ротация)',
+		'Backup & Restore': 'Резервное копирование и восстановление',
+		'Export or restore /etc/config/shum and all custom lists as one JSON file.': 'Экспорт и восстановление /etc/config/shum и всех пользовательских списков одним JSON-файлом.',
+		'Export backup (JSON)': 'Экспорт бэкапа (JSON)',
+		'Import backup': 'Импортировать бэкап',
+		'Backup restored, reloading...': 'Бэкап восстановлен, перезапуск...',
+		'Select a .json backup file first.': 'Сначала выберите .json файл бэкапа.',
+		'Update lists & tg-cidrs': 'Обновить списки и tg-cidrs',
+		'Updating lists from upstream...': 'Обновление списков из upstream...',
+		'Lists updated: ': 'Списков обновлено: '
 	},
 	en: {}
 };

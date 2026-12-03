@@ -3,7 +3,7 @@
 set -eu
 
 REPO="${SHUM_REPO:-zlaer/Shum}"
-ARCH="${SHUM_ARCH:-aarch64_cortex-a53}"
+ARCH="${SHUM_ARCH:-}"
 API_BASE="${SHUM_API_BASE:-https://api.github.com/repos/$REPO/releases}"
 DL_BASE="${SHUM_DL_BASE:-https://github.com/$REPO/releases/download}"
 RAW_BASE="${SHUM_RAW_BASE:-https://raw.githubusercontent.com/$REPO}"
@@ -38,10 +38,23 @@ if [ -r /etc/openwrt_release ]; then
 	# shellcheck disable=SC1091
 	. /etc/openwrt_release
 	log "Detected ${DISTRIB_DESCRIPTION:-OpenWrt} (${DISTRIB_ARCH:-unknown})"
-	if [ -n "${DISTRIB_ARCH:-}" ] && [ "$DISTRIB_ARCH" != "$ARCH" ]; then
-		die "unsupported architecture '$DISTRIB_ARCH' (prebuilt packages are for $ARCH; override with SHUM_ARCH=...)"
-	fi
+	[ -n "$ARCH" ] || ARCH="${DISTRIB_ARCH:-}"
 fi
+if [ -z "$ARCH" ]; then
+	case "$(uname -m 2>/dev/null || true)" in
+		aarch64) ARCH="aarch64_cortex-a53" ;;
+		x86_64)  ARCH="x86_64" ;;
+		armv7*)  ARCH="arm_cortex-a7_neon-vfpv4" ;;
+	esac
+fi
+case "$ARCH" in
+	aarch64_cortex-a53|x86_64|arm_cortex-a7_neon-vfpv4)
+		log "Using target architecture: $ARCH"
+		;;
+	*)
+		die "unsupported architecture '${ARCH:-unknown}' (supported: aarch64_cortex-a53, x86_64, arm_cortex-a7_neon-vfpv4)"
+		;;
+esac
 
 PKG_MGR=""
 if command -v apk >/dev/null 2>&1; then
@@ -103,7 +116,7 @@ fetch_asset "SHA256SUMS" "$SUMS_FILE" || die "failed to download SHA256SUMS for 
 verify_sha256() {
 	fname="$1"
 	fpath="$2"
-	expected=$(awk -v f="$fname" '$2 == f || $2 == ("*" f) || $2 == ("aarch64/" f) || $2 == ("*aarch64/" f) { print tolower($1); exit }' "$SUMS_FILE")
+	expected=$(awk -v f="$fname" '$2 == f || $2 == ("*" f) || $2 ~ ("/" f "$") || $2 ~ ("\\*" ".*/" f "$") { print tolower($1); exit }' "$SUMS_FILE")
 	[ -n "$expected" ] || die "checksum for $fname missing in SHA256SUMS"
 	actual=$(sha256sum "$fpath" | awk '{print tolower($1)}')
 	[ "$actual" = "$expected" ] || die "SHA-256 mismatch for $fname"

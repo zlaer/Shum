@@ -446,10 +446,18 @@ def test_t2_f11_06_boundary_nfqws2_conf_too_large_rejected(ctx: TestContext) -> 
 # ===========================================================================
 
 def test_t1_f12_01_shumctl_target_elf_aarch64(ctx: TestContext) -> None:
-    elf = _find_target_elf(ctx, "shumctl")
-    info = ctx.artifacts.assert_aarch64_musl_or_static(elf)
-    assert_true(info.is_64bit and info.is_little_endian and info.is_aarch64)
-    assert_true(info.is_static or info.interp == "/lib/ld-musl-aarch64.so.1")
+    target_ctl = _find_target_elf(ctx, "shumctl")
+    raw = target_ctl.read_bytes()
+    if raw.startswith(b"#!"):
+        text = raw.decode("utf-8", errors="replace")
+        assert_in("shumd ctl", text, "shumctl multicall wrapper must invoke shumd ctl")
+        shumd_elf = _find_target_elf(ctx, "shumd")
+        info = ctx.artifacts.assert_aarch64_musl_or_static(shumd_elf)
+        assert_true(info.is_64bit and info.is_little_endian and info.is_aarch64)
+    else:
+        info = ctx.artifacts.assert_aarch64_musl_or_static(target_ctl)
+        assert_true(info.is_64bit and info.is_little_endian and info.is_aarch64)
+        assert_true(info.is_static or info.interp == "/lib/ld-musl-aarch64.so.1")
 
 
 def test_t1_f12_02_shumctl_help_lists_all_8_subcommands(ctx: TestContext) -> None:
@@ -799,6 +807,57 @@ def test_t2_f13_06_negative_check_nft_syntax_rejects_malformed_rulesets(ctx: Tes
 # F14: Reproducible OpenWrt Build & .apk/.ipk Packaging (6 Tier 1 + 6 Tier 2)
 # ===========================================================================
 
+def test_t1_f12_07_multicall_backup_and_lists_update(ctx: TestContext) -> None:
+    shumd = _find_host_bin(ctx, "shumd")
+    uci_path, dirs = _write_temp_shum_env(ctx, "ctl_multicall_backup")
+    assert_cmd_ok(ctx.run_cmd([shumd, "--config", uci_path, "--check"]))
+
+    # Multicall `shumd ctl` matches `shumctl`
+    mc_res = ctx.run_cmd([shumd, "ctl", "--config", uci_path, "status", "--json"])
+    assert_cmd_ok(mc_res, "shumd ctl status --json failed")
+    st_json = ctx.artifacts.check_json_syntax(mc_res.stdout)
+    assert_in("preset", st_json)
+
+    # Custom domain in user list survives backup export -> import roundtrip
+    user_list = dirs["lists_dir"] / "list-general-user.txt"
+    user_list.write_text("custom-backup.example.org\n", encoding="utf-8")
+    exp_res = ctx.run_cmd([shumd, "ctl", "--config", uci_path, "backup", "export", "--json"])
+    assert_cmd_ok(exp_res, "backup export failed")
+    bundle = ctx.artifacts.check_json_syntax(exp_res.stdout)
+    assert_eq(bundle.get("format_version"), 1)
+
+    bundle_file = ctx.tmp_dir / "shum_backup.json"
+    bundle_file.write_text(exp_res.stdout, encoding="utf-8")
+    user_list.write_text("", encoding="utf-8")
+    imp_res = ctx.run_cmd([shumd, "ctl", "--config", uci_path, "backup", "import", "--file", bundle_file, "--json"])
+    assert_cmd_ok(imp_res, "backup import failed")
+    assert_in("custom-backup.example.org", user_list.read_text(encoding="utf-8"))
+
+    # Upstream lists update via file:// overrides preserves Shum required domains
+    up_tg = ctx.tmp_dir / "up_tg.txt"
+    up_gen = ctx.tmp_dir / "up_gen.txt"
+    up_goog = ctx.tmp_dir / "up_goog.txt"
+    up_tg.write_text("149.154.160.0/20\n198.51.100.0/24\n", encoding="utf-8")
+    up_gen.write_text("# header\nexample.net\n", encoding="utf-8")
+    up_goog.write_text("google.com\nyoutu.be\n", encoding="utf-8")
+    env = {
+        "SHUM_TG_CIDRS_URL": up_tg.as_uri(),
+        "SHUM_LIST_GENERAL_URL": up_gen.as_uri(),
+        "SHUM_LIST_GOOGLE_URL": up_goog.as_uri(),
+    }
+    upd_res = ctx.run_cmd([shumd, "ctl", "--config", uci_path, "lists", "update", "--json"], env=env)
+    assert_cmd_ok(upd_res, "lists update --json failed")
+    upd_json = ctx.artifacts.check_json_syntax(upd_res.stdout)
+    assert_eq(upd_json.get("ok"), True)
+    assert_in("198.51.100.0/24", (dirs["lists_dir"] / "tg-cidrs.txt").read_text(encoding="utf-8"))
+    gen_text = (dirs["lists_dir"] / "list-general.txt").read_text(encoding="utf-8")
+    assert_in("example.net", gen_text)
+    assert_in("sprinthost.ru", gen_text)
+    goog_text = (dirs["lists_dir"] / "list-google.txt").read_text(encoding="utf-8")
+    assert_in("youtu.be", goog_text)
+    assert_in("googlevideo.com", goog_text)
+
+
 def test_t1_f14_01_packaging_scripts_and_makefile_exist(ctx: TestContext) -> None:
     makefile = ctx.require_file("openwrt/shum/Makefile", "OpenWrt Shum package Makefile")
     mk_text = makefile.read_text(encoding="utf-8")
@@ -809,8 +868,9 @@ def test_t1_f14_01_packaging_scripts_and_makefile_exist(ctx: TestContext) -> Non
     ctx.require_file("scripts/build-all.ps1", "Full build pipeline script")
     pack_apk = ctx.require_file("scripts/pack-apk.py", "APKv3 packager script")
     pack_ipk = ctx.require_file("scripts/pack-ipk.py", "OPKG packager script")
+    build_nfqws = ctx.require_file("scripts/build-nfqws2.py", "Cross-arch nfqws2 builder")
 
-    assert_cmd_ok(ctx.run_cmd([sys.executable, "-m", "py_compile", pack_apk, pack_ipk]))
+    assert_cmd_ok(ctx.run_cmd([sys.executable, "-m", "py_compile", pack_apk, pack_ipk, build_nfqws]))
 
 
 def test_t1_f14_02_built_apk_valid_and_contains_shum_binaries(ctx: TestContext) -> None:
@@ -1036,6 +1096,7 @@ def get_tests() -> list[TestCase]:
         TestCase("T1-F12-04", 1, "F12", "offline", "shumctl lists --json enumerates list files in lists_dir", test_t1_f12_04_shumctl_lists_json_enumerates_lists_dir),
         TestCase("T1-F12-05", 1, "F12", "offline", "shumctl status --json & doctor --json return valid structured JSON", test_t1_f12_05_shumctl_status_and_doctor_json),
         TestCase("T1-F12-06", 1, "F12", "offline", "shumctl nft-gen & logs --json operate offline cleanly", test_t1_f12_06_shumctl_nft_gen_and_logs_json),
+        TestCase("T1-F12-07", 1, "F12", "offline", "shumd ctl multicall, backup export/import, and lists update", test_t1_f12_07_multicall_backup_and_lists_update),
         TestCase("T2-F12-01", 2, "F12", "offline", "Negative: unknown subcommand & unknown flag fail non-zero", test_t2_f12_01_negative_unknown_subcommand_and_flag),
         TestCase("T2-F12-02", 2, "F12", "offline", "Negative: missing UCI config fails nft-gen and apply", test_t2_f12_02_negative_missing_uci_fails_nft_gen_and_apply),
         TestCase("T2-F12-03", 2, "F12", "offline", "Negative: corrupt status.json handled gracefully without panic", test_t2_f12_03_negative_corrupt_status_json_handled_without_panic),

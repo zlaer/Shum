@@ -24,7 +24,12 @@ export SOURCE_DATE_EPOCH
 DIST="$REPO_ROOT/dist"
 # Release assets live in dist/<family>, matching the historical layout and
 # the raw.githubusercontent.com URLs used by shum-update.
-DIST_FAMILY="${ARCH%%_*}"
+case "$ARCH" in
+    aarch64*) DIST_FAMILY="aarch64" ;;
+    x86_64*)  DIST_FAMILY="x86_64" ;;
+    arm*)     DIST_FAMILY="armv7" ;;
+    *)        DIST_FAMILY="${ARCH%%_*}" ;;
+esac
 DIST_ARCH="$DIST/$DIST_FAMILY"
 STAGE="$REPO_ROOT/target/package-root"
 LUCI_STAGE="$REPO_ROOT/target/package-root-luci"
@@ -38,7 +43,11 @@ fi
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "==> cargo build --release --target $TARGET"
-    cargo_args=(build --release --offline --target "$TARGET" -p shumd --bins)
+    export CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}"
+    export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
+    export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}"
+    cargo_args=(build --release --offline --target "$TARGET" -p shumd --bin shumd)
     if [[ -n "${LINKER:-}" ]]; then
         export "CARGO_TARGET_${TARGET_ENV}_LINKER=$LINKER"
         # A foreign linker already provides musl crt objects and libc; letting
@@ -60,30 +69,23 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
 fi
 
 # The C cross toolchain must not leak into host tooling (Go's APK packager
-# builds host binaries and would otherwise be handed the aarch64 compiler).
+# builds host binaries and would otherwise be handed the cross compiler).
 unset CC AR CFLAGS CXX 2>/dev/null || true
 
-for bin in shumd shumctl; do
-    if [[ ! -f "$BUILD_DIR/$bin" ]]; then
-        echo "build-all.sh: error: missing $BUILD_DIR/$bin" >&2
-        exit 1
-    fi
-done
-mkdir -p "$DIST_ARCH"
-install -m 0755 "$BUILD_DIR/shumd" "$DIST_ARCH/shumd"
-install -m 0755 "$BUILD_DIR/shumctl" "$DIST_ARCH/shumctl"
-
-if [[ ! -f "$DIST_ARCH/nfqws2" ]]; then
-    echo "build-all.sh: error: missing prebuilt $DIST_ARCH/nfqws2 (run scripts/build-nfqws2.ps1)" >&2
+if [[ ! -f "$BUILD_DIR/shumd" ]]; then
+    echo "build-all.sh: error: missing $BUILD_DIR/shumd" >&2
     exit 1
 fi
-for asset in bin lua; do
-    if [[ ! -d "$DIST_ARCH/$asset" ]]; then
-        echo "build-all.sh: error: missing prebuilt $DIST_ARCH/$asset" >&2
-        exit 1
-    fi
-done
+mkdir -p "$DIST_ARCH"
+install -m 0755 "$BUILD_DIR/shumd" "$DIST_ARCH/shumd"
+printf '#!/bin/sh\nexec /usr/bin/shumd ctl "$@"\n' > "$DIST_ARCH/shumctl"
+chmod 0755 "$DIST_ARCH/shumctl"
+
 : "${NFQWS_TARGET:=aarch64-linux-musl}"
+if [[ ! -f "$DIST_ARCH/nfqws2" || ! -d "$DIST_ARCH/bin" || ! -d "$DIST_ARCH/lua" ]]; then
+    echo "==> building static nfqws2 for $NFQWS_TARGET"
+    python3 "$REPO_ROOT/scripts/build-nfqws2.py" --target "$NFQWS_TARGET" --out-dir "$DIST_ARCH"
+fi
 
 echo "==> staging shum package root"
 rm -rf "$STAGE" "$LUCI_STAGE"

@@ -76,8 +76,106 @@ pub struct TestPresetsOptions {
     pub state_file: Option<PathBuf>,
     pub timeout_ms: u64,
     pub preset_filter: Option<Vec<String>>,
+    pub extra_targets: Vec<String>,
     pub nfqws2_bin: PathBuf,
     pub test_run_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct TgTestOptions {
+    pub state_file: Option<PathBuf>,
+    pub timeout_ms: u64,
+    pub dc: u16,
+}
+
+pub fn parse_extra_target(raw: &str) -> Result<ProbeTargetSpec> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let (host_part, path_part) = match trimmed.split_once('/') {
+        Some((h, p)) => (h.trim(), format!("/{}", p.trim_start_matches('/'))),
+        None => (trimmed.trim(), "/".to_string()),
+    };
+    let host = host_part.split(':').next().unwrap_or("").trim();
+    if host.is_empty()
+        || !host.contains('.')
+        || host.chars().any(char::is_whitespace)
+        || host.len() > 253
+    {
+        anyhow::bail!("invalid target host {raw:?}");
+    }
+    Ok(ProbeTargetSpec {
+        id: format!("custom-{host}"),
+        label: host.to_string(),
+        host: host.to_string(),
+        path: path_part,
+    })
+}
+
+pub async fn probe_default_targets_async(timeout_ms: u64) -> Result<(usize, usize)> {
+    let connector = Arc::new(make_tls_connector()?);
+    let targets = default_targets();
+    let total = targets.len();
+    let timeout = Duration::from_millis(timeout_ms.max(1000));
+    let mut set = JoinSet::new();
+    for tgt in targets {
+        let c = connector.clone();
+        set.spawn(async move {
+            let (r, _) = probe_https(&c, &tgt, None, timeout).await;
+            r.ok
+        });
+    }
+    let mut ok_count = 0usize;
+    while let Some(joined) = set.join_next().await {
+        if matches!(joined, Ok(true)) {
+            ok_count += 1;
+        }
+    }
+    Ok((ok_count, total))
+}
+
+pub fn run_test_tg(cfg: &ShumConfig, opts: &TgTestOptions) -> Result<shum_tg_proxy::TgTransportReport> {
+    if let Some(ref state_path) = opts.state_file {
+        if let Some(parent) = state_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let initial = serde_json::json!({
+            "running": true,
+            "dc": opts.dc,
+        });
+        let _ = crate::atomic_write(state_path, serde_json::to_string(&initial)?.as_bytes());
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let report = rt.block_on(async {
+        let connector = Arc::new(shum_tg_proxy::Socket2OutboundConnector::default());
+        let tls = shum_tg_proxy::TlsContexts::new(&[])?;
+        let metrics = Arc::new(shum_tg_proxy::TgProxyMetrics::new(64));
+        let tm = shum_tg_proxy::TransportManager::new(
+            cfg.tg_proxy.clone(),
+            shum_tg_proxy::TgProxyRuntimeOverrides::default(),
+            connector,
+            tls,
+            metrics,
+        );
+        Ok::<_, anyhow::Error>(
+            tm.probe_tg_transports(opts.dc, Duration::from_millis(opts.timeout_ms))
+                .await,
+        )
+    })?;
+
+    if let Some(ref state_path) = opts.state_file {
+        let finished = serde_json::json!({
+            "running": false,
+            "dc": opts.dc,
+            "report": &report,
+        });
+        crate::atomic_write(state_path, serde_json::to_string(&finished)?.as_bytes())?;
+    }
+    Ok(report)
 }
 
 pub fn default_targets() -> Vec<ProbeTargetSpec> {
@@ -303,22 +401,58 @@ async fn probe_https(
             target.path, target.host
         );
         tls.write_all(req.as_bytes()).await.context("HTTP write failed")?;
-        let max_buf = if target.path.starts_with("/watch") { 262_144 } else { 4096 };
-        let mut buf = vec![0u8; max_buf];
+        let is_watch = target.path.starts_with("/watch");
+        if is_watch {
+            // Stream watch HTML in a bounded rolling window (YouTube embeds CDN URLs ~860KB+ in).
+            let mut chunk = [0u8; 32_768];
+            let mut head = String::new();
+            let mut rolling = String::new();
+            let mut total = 0usize;
+            while total < 2_097_152 {
+                match tls.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n;
+                        let piece = String::from_utf8_lossy(&chunk[..n]);
+                        if head.len() < 4096 {
+                            let need = (4096 - head.len()).min(piece.len());
+                            head.push_str(&piece[..need]);
+                        }
+                        rolling.push_str(&piece);
+                        if let Some(cdn) = extract_googlevideo_host(&rolling) {
+                            let status_line = head.lines().next().unwrap_or("HTTP/1.1 200 OK");
+                            let code = parse_status_code(status_line).unwrap_or(200);
+                            return Ok::<(u16, String), anyhow::Error>((code, format!("https://{cdn}")));
+                        }
+                        if rolling.len() > 256 {
+                            let keep_from = rolling.len() - 256;
+                            let aligned = rolling
+                                .char_indices()
+                                .find(|(i, _)| *i >= keep_from)
+                                .map(|(i, _)| i)
+                                .unwrap_or(rolling.len());
+                            rolling.drain(..aligned);
+                        }
+                    }
+                    Err(e) if !head.is_empty() => {
+                        let _ = e;
+                        break;
+                    }
+                    Err(e) => return Err(e).context("HTTP read failed"),
+                }
+            }
+            let code = parse_status_code(&head).context("missing HTTP status line")?;
+            return Ok::<(u16, String), anyhow::Error>((code, head));
+        }
+
+        let mut buf = vec![0u8; 4096];
         let mut total = 0usize;
         while total < buf.len() {
             match tls.read(&mut buf[total..]).await {
                 Ok(0) => break,
                 Ok(n) => {
                     total += n;
-                    if !target.path.starts_with("/watch")
-                        && buf[..total].windows(4).any(|w| w == b"\r\n\r\n")
-                    {
-                        break;
-                    }
-                    if target.path.starts_with("/watch")
-                        && extract_googlevideo_host(&String::from_utf8_lossy(&buf[..total])).is_some()
-                    {
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
                         break;
                     }
                 }
@@ -515,6 +649,12 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
         .build()?;
     let connector = Arc::new(make_tls_connector()?);
     let mut targets = default_targets();
+    for raw in &opts.extra_targets {
+        let extra = parse_extra_target(raw)?;
+        if !targets.iter().any(|t| t.host == extra.host && t.path == extra.path) {
+            targets.push(extra);
+        }
+    }
 
     let mut report = TestRunReport {
         state: "running".to_string(),
@@ -538,10 +678,17 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
         }
         report.targets = targets.clone();
 
-        // Pre-resolve target IPs once so every preset tests identical endpoints cleanly.
-        let mut resolved_addrs: Vec<Option<SocketAddr>> = Vec::with_capacity(targets.len());
-        for t in &targets {
-            resolved_addrs.push(resolve_v4_or_any(&t.host).await.ok());
+        // Pre-resolve target IPs in parallel once so every preset tests identical endpoints cleanly.
+        let mut resolved_addrs: Vec<Option<SocketAddr>> = vec![None; targets.len()];
+        let mut dns_set = JoinSet::new();
+        for (idx, t) in targets.iter().enumerate() {
+            let host = t.host.clone();
+            dns_set.spawn(async move { (idx, resolve_v4_or_any(&host).await.ok()) });
+        }
+        while let Some(joined) = dns_set.join_next().await {
+            if let Ok((idx, addr)) = joined {
+                resolved_addrs[idx] = addr;
+            }
         }
 
         let probe_timeout = Duration::from_millis(opts.timeout_ms.max(1000));
@@ -619,6 +766,11 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
         }
     });
 
+    let top_ids: Vec<String> = report.top3.iter().map(|r| r.id.clone()).collect();
+    if !top_ids.is_empty() {
+        let _ = crate::save_tester_top(cfg, &top_ids);
+    }
+
     report.state = "done".to_string();
     report.current_preset = None;
     write_state(opts.state_file.as_deref(), &report);
@@ -686,5 +838,19 @@ mod tests {
         assert_eq!(test_cfg.zapret.qnum, 201);
         assert_eq!(test_cfg.zapret.game_filter, GameFilterMode::Disabled);
         assert!(!test_cfg.tg_proxy.transparent_enabled);
+    }
+
+    #[test]
+    fn parse_extra_target_strips_scheme_and_validates() {
+        let spec = parse_extra_target("https://rutracker.org/forum").unwrap();
+        assert_eq!(spec.host, "rutracker.org");
+        assert_eq!(spec.path, "/forum");
+
+        let with_port = parse_extra_target("example.org:8443").unwrap();
+        assert_eq!(with_port.host, "example.org");
+        assert_eq!(with_port.path, "/");
+
+        assert!(parse_extra_target("invalid").is_err());
+        assert!(parse_extra_target("bad host.com").is_err());
     }
 }

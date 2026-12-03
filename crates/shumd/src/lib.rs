@@ -10,6 +10,7 @@ use shum_core::{
     PresetCompiler, ShumConfig,
 };
 
+pub mod ctl;
 pub mod tester;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -111,6 +112,12 @@ pub fn render_nft(cfg: &ShumConfig) -> Result<String> {
                     cfg.zapret.fwmark
                 ));
             }
+            out.push_str(&format!(
+                "    meta mark 0x{:08x} tcp dport {{ {} }} queue num {} bypass\n",
+                tester::TEST_PROBE_MARK,
+                fmt_ports(&plan.nft_ports.tcp_ports, &plan.nft_ports.tcp_ranges),
+                cfg.zapret.qnum
+            ));
             out.push_str(&format!(
                 "    meta mark 0x{:08x} tcp dport {{ {} }} queue num {} bypass\n",
                 cfg.tg_proxy.bypass_mark,
@@ -434,6 +441,186 @@ pub fn game_filter_name(value: GameFilterMode) -> &'static str {
     }
 }
 
+pub fn tester_top_path(cfg: &ShumConfig) -> std::path::PathBuf {
+    cfg.global
+        .lists_dir
+        .parent()
+        .unwrap_or(&cfg.global.lists_dir)
+        .join("tester-top.json")
+}
+
+pub fn save_tester_top(cfg: &ShumConfig, presets: &[String]) -> Result<()> {
+    let path = tester_top_path(cfg);
+    let payload = serde_json::json!({ "presets": presets });
+    atomic_write(&path, serde_json::to_string_pretty(&payload)?.as_bytes())
+}
+
+pub fn load_tester_top(cfg: &ShumConfig) -> Vec<String> {
+    let path = tester_top_path(cfg);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    val.get("presets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn backup_export(config_path: &Path) -> Result<shum_core::ShumBackupBundle> {
+    let cfg = load_config(config_path)?;
+    Ok(shum_core::ShumBackupBundle::export(
+        config_path,
+        &cfg.global.lists_dir,
+        VERSION,
+    )?)
+}
+
+pub fn backup_import(config_path: &Path, json_str: &str) -> Result<ShumConfig> {
+    let bundle: shum_core::ShumBackupBundle =
+        serde_json::from_str(json_str).context("invalid backup JSON")?;
+    let validated = bundle.validate()?;
+    Ok(bundle.restore(config_path, Some(&validated.global.lists_dir))?)
+}
+
+pub fn normalize_upstream_list(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';'))
+        .collect();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
+fn fetch_url_text(url: &str) -> Result<String> {
+    if let Some(file_path) = url.strip_prefix("file://") {
+        let local = if cfg!(windows) {
+            file_path.trim_start_matches('/')
+        } else {
+            file_path
+        };
+        return fs::read_to_string(local).with_context(|| format!("reading {local}"));
+    }
+
+    let attempts: &[(&str, &[&str])] = &[
+        ("uclient-fetch", &["-qO", "-", "-T", "15", url]),
+        ("curl", &["-fsSL", "--max-time", "15", url]),
+    ];
+    let mut last_err = None;
+    for (bin, args) in attempts {
+        match std::process::Command::new(bin).args(*args).output() {
+            Ok(out) if out.status.success() => {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                last_err = Some(anyhow::anyhow!("{bin} failed ({}): {err}", out.status));
+            }
+            Err(e) => {
+                last_err = Some(anyhow::anyhow!("{bin}: {e}"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to fetch {url}")))
+}
+
+pub fn update_lists_from_upstream(cfg: &ShumConfig) -> Result<serde_json::Value> {
+    let lm = ListManager::new(&cfg.global.lists_dir);
+    lm.ensure_defaults()?;
+
+    let tg_url = std::env::var("SHUM_TG_CIDRS_URL")
+        .unwrap_or_else(|_| "https://core.telegram.org/resources/cidr.txt".to_string());
+    let general_url = std::env::var("SHUM_LIST_GENERAL_URL").unwrap_or_else(|_| {
+        "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/lists/list-general.txt"
+            .to_string()
+    });
+    let google_url = std::env::var("SHUM_LIST_GOOGLE_URL").unwrap_or_else(|_| {
+        "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/lists/list-google.txt"
+            .to_string()
+    });
+
+    let sources = [
+        ("tg-cidrs", ListKind::TgCidrs, tg_url),
+        ("list-general", ListKind::ListGeneral, general_url),
+        ("list-google", ListKind::ListGoogle, google_url),
+    ];
+
+    let mut results = Vec::new();
+    let mut updated_count = 0usize;
+    for (name, kind, url) in sources {
+        match fetch_url_text(&url) {
+            Ok(raw) => {
+                let mut normalized = normalize_upstream_list(&raw);
+                if normalized.trim().is_empty() {
+                    results.push(serde_json::json!({
+                        "name": name,
+                        "ok": false,
+                        "error": "empty list from upstream"
+                    }));
+                    continue;
+                }
+                if kind == ListKind::ListGoogle {
+                    for required in ["youtube.com", "googlevideo.com", "ytimg.com", "ggpht.com"] {
+                        if !normalized.lines().any(|l| l.eq_ignore_ascii_case(required)) {
+                            normalized.push_str(required);
+                            normalized.push('\n');
+                        }
+                    }
+                }
+                match lm.write_list(kind, &normalized) {
+                    Ok(()) => {
+                        let entries = lm
+                            .read_list(kind)
+                            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                            .unwrap_or(0);
+                        updated_count += 1;
+                        results.push(serde_json::json!({
+                            "name": name,
+                            "ok": true,
+                            "entries": entries
+                        }));
+                    }
+                    Err(e) => {
+                        results.push(serde_json::json!({
+                            "name": name,
+                            "ok": false,
+                            "error": e.to_string()
+                        }));
+                    }
+                }
+            }
+            Err(e) => {
+                results.push(serde_json::json!({
+                    "name": name,
+                    "ok": false,
+                    "error": e.to_string()
+                }));
+            }
+        }
+    }
+
+    lm.ensure_defaults()?;
+    if updated_count == 0 {
+        anyhow::bail!("failed to update any list: {:?}", results);
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "updated": updated_count,
+        "results": results
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,11 +642,31 @@ mod tests {
         assert!(nft.contains("chain local_out"));
         assert!(nft.contains("type filter hook postrouting priority mangle; policy accept;"));
         assert!(nft.contains("meta mark 0x08000000 tcp dport"));
+        assert!(nft.contains("meta mark 0x10000000 tcp dport"));
         // Standalone shum_tg nat + stale non-DNAT TCP reset guard + port 8443 + tg-cidrs.txt sync
         assert!(nft.contains("table inet shum_tg"));
         assert!(nft.contains("tcp dport { 80, 443, 5222, 8443 }"));
         assert!(nft.contains("ct status != dnat reject with tcp reset"));
         assert!(nft.contains("203.0.113.0/24"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_tester_top_and_normalize_upstream_list() {
+        let tmp = std::env::temp_dir().join(format!("shumd_top_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("lists")).unwrap();
+
+        let mut cfg = ShumConfig::default();
+        cfg.global.lists_dir = tmp.join("lists");
+
+        let top = vec!["alt11".to_string(), "alt6".to_string(), "general".to_string()];
+        save_tester_top(&cfg, &top).unwrap();
+        assert_eq!(load_tester_top(&cfg), top);
+
+        let cleaned = normalize_upstream_list("# comment\r\n\nyoutube.com\r\n; note\ndiscord.com \n");
+        assert_eq!(cleaned, "youtube.com\ndiscord.com\n");
 
         let _ = fs::remove_dir_all(&tmp);
     }

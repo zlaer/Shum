@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use h2::client::SendRequest;
-use http::{Method, Request, StatusCode};
+use http::{Method, Request, StatusCode, Uri};
 use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use shum_core::TgProxyConfig;
 
@@ -30,8 +32,7 @@ const WS_TARGET_FIRST_COOLDOWN: Duration = Duration::from_secs(5);
 /// discarded and re-dialled, which is far cheaper than a leg that dies 0.1 s
 /// into the session with the app's first requests inside it.
 const WS_POOL_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
-/// A socket that a session returned moments ago is handed out without a round
-/// trip: upgrades die after seconds of idleness, not milliseconds.
+/// A socket returned or pre-warmed moments ago is handed out without a round trip.
 const WS_POOL_FRESH_WINDOW: Duration = Duration::from_secs(1);
 /// Sessions that die this soon never served the client: the dial path itself is
 /// being reset by the DPI, not the app.
@@ -44,7 +45,37 @@ const WS_TIER_SKIP: Duration = Duration::from_secs(60);
 const WS_TIER_COOLDOWN_MAX: Duration = Duration::from_secs(1800);
 /// Repeated timeouts on the same target IP mean a real blackhole.
 const WS_TARGET_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(30);
+const PASSTHROUGH_COOLDOWN: Duration = Duration::from_secs(30);
 const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TgProbeItem {
+    pub tier: String,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TgTransportReport {
+    pub ws_ok: bool,
+    pub front_ok: bool,
+    pub cf_h2_ok: bool,
+    pub cf_ws_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_cf_domain: Option<String>,
+    pub items: Vec<TgProbeItem>,
+}
+
+pub enum WsOrCf {
+    Direct { ws: RawWebSocket, fronted: bool },
+    Cf { ws: RawWebSocket, host: String },
+}
 
 pub const H2_SETUP_TIMEOUT: Duration = Duration::from_secs(4);
 pub const H2_MAX_DIAL_TIMEOUTS: usize = 2;
@@ -52,9 +83,9 @@ pub const H2_REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 pub const H2_DOMAIN_COOLDOWN: Duration = Duration::from_secs(30);
 pub const H2_MAX_CHANNEL_REQUESTS: usize = 8;
 pub const H2_MAX_CHANNEL_BYTES: usize = 8 * 1024 * 1024;
-pub const H2_MAX_LANE_REQUESTS: usize = 64;
-pub const H2_MAX_LANE_BYTES: usize = 32 * 1024 * 1024;
-pub const H2_MAX_LANE_REPLY_BYTES: usize = 32 * 1024 * 1024;
+pub const H2_MAX_LANE_REQUESTS: usize = 256;
+pub const H2_MAX_LANE_BYTES: usize = 128 * 1024 * 1024;
+pub const H2_MAX_LANE_REPLY_BYTES: usize = 128 * 1024 * 1024;
 
 /// 20 XOR/Caesar-encoded default Cloudflare proxy domains from `Flowseal/tg-ws-proxy`.
 const ENCODED_CFPROXY_DOMAINS: &[&str] = &[
@@ -176,6 +207,7 @@ struct WsPoolEntry {
 #[derive(Clone)]
 pub struct H2Lane {
     pub host: String,
+    pub api_uri: Uri,
     pub sender: SendRequest<Bytes>,
     pub closed: Arc<AtomicBool>,
     pub request_count: Arc<AtomicUsize>,
@@ -207,12 +239,14 @@ pub struct TransportManager {
     metrics: Arc<TgProxyMetrics>,
 
     // Tier 1: WsPool + fronting state + shared redirect-IP blackhole cooldown
+    // Tier-1 health is tracked independently for [control=0, media=1] so
+    // short-lived media WS rejections do not bench control DCs.
     ws_pool: Mutex<HashMap<PoolKey, WsPoolEntry>>,
     ws_ip_cooldowns: StdMutex<HashMap<IpAddr, WsIpCooldown>>,
-    try_fronting_first: AtomicBool,
-    ws_early_death_direct: AtomicU32,
-    ws_early_death_fronted: AtomicU32,
-    ws_tier_until: StdMutex<Option<Instant>>,
+    try_fronting_first: [AtomicBool; 2],
+    ws_early_death_direct: [AtomicU32; 2],
+    ws_early_death_fronted: [AtomicU32; 2],
+    ws_tier_until: [StdMutex<Option<Instant>>; 2],
 
     // Tier 2 & 3: CfH2 + CfWs balancer & cooldowns
     cf_domains: Vec<String>,
@@ -222,6 +256,10 @@ pub struct TransportManager {
     cf_plain_wins: AtomicU64,
     h2_lanes: Mutex<HashMap<String, H2Lane>>,
     h2_cooldowns: Mutex<HashMap<String, Instant>>,
+    h2_validated: StdMutex<HashSet<String>>,
+
+    // Passthrough blackhole cooldown for dead Telegram IP:port endpoints
+    passthrough_cooldowns: StdMutex<HashMap<SocketAddr, Instant>>,
 
     // Tier 4: TcpFallback single-flight + exponential backoff (std::sync::Mutex, never held across .await)
     tcp_state: StdMutex<HashMap<SocketAddr, TcpBackoffState>>,
@@ -285,10 +323,10 @@ impl TransportManager {
             metrics,
             ws_pool: Mutex::new(HashMap::new()),
             ws_ip_cooldowns: StdMutex::new(HashMap::new()),
-            try_fronting_first: AtomicBool::new(false),
-            ws_early_death_direct: AtomicU32::new(0),
-            ws_early_death_fronted: AtomicU32::new(0),
-            ws_tier_until: StdMutex::new(None),
+            try_fronting_first: [AtomicBool::new(false), AtomicBool::new(false)],
+            ws_early_death_direct: [AtomicU32::new(0), AtomicU32::new(0)],
+            ws_early_death_fronted: [AtomicU32::new(0), AtomicU32::new(0)],
+            ws_tier_until: [StdMutex::new(None), StdMutex::new(None)],
             cf_domains,
             cf_sticky_dc: Mutex::new(sticky),
             cf_ws_cooldowns: Mutex::new(HashMap::new()),
@@ -296,6 +334,8 @@ impl TransportManager {
             cf_plain_wins: AtomicU64::new(0),
             h2_lanes: Mutex::new(HashMap::new()),
             h2_cooldowns: Mutex::new(HashMap::new()),
+            h2_validated: StdMutex::new(HashSet::new()),
+            passthrough_cooldowns: StdMutex::new(HashMap::new()),
             tcp_state: StdMutex::new(HashMap::new()),
         })
     }
@@ -345,17 +385,47 @@ impl TransportManager {
     // -----------------------------------------------------------------------
     // Tier 1: Direct WsPool + Domain Fronting
     // -----------------------------------------------------------------------
+    fn class_idx(is_media: bool) -> usize {
+        usize::from(is_media)
+    }
+
     pub async fn acquire_ws(self: &Arc<Self>, key: PoolKey) -> Option<(RawWebSocket, bool)> {
+        let (verified, in_backoff) = self.take_pooled_ws_inner(key).await?;
+        if let Some((ws, fronted)) = verified {
+            self.metrics.inc_pool_hit();
+            self.schedule_ws_refill(key);
+            return Some((ws, fronted));
+        }
+
+        self.metrics.inc_pool_miss();
+
+        // Explicit H2 media test / override: let media DC route directly to CfH2Pool
+        if key.is_media && !key.is_test_dc && self.overrides.cf_h2_endpoint.is_some() {
+            return None;
+        }
+
+        let has_override = self.overrides.wss_endpoint.is_some();
+        let has_redirect = self.redirect_ip_for_dc(key.dc).is_some();
+        if (!has_override && !has_redirect) || in_backoff {
+            return None;
+        }
+
+        self.dial_ws_with_backoff(key).await
+    }
+
+    async fn take_pooled_ws_inner(
+        self: &Arc<Self>,
+        key: PoolKey,
+    ) -> Option<(Option<(RawWebSocket, bool)>, bool)> {
         // After repeated early session deaths direct WS is taken out of rotation
-        // so the Cloudflare tiers, which survive this DPI, carry the session.
-        if self.ws_tier_in_cooldown() {
+        // for this traffic class so Cloudflare tiers carry it without benching other classes.
+        if self.ws_tier_in_cooldown(key.is_media) {
             self.metrics.inc_pool_miss();
             return None;
         }
         let max_age = Duration::from_secs(self.cfg.max_age_secs.max(10));
         let now = Instant::now();
 
-        // Drop entries that outlived max_age before handing anything out.
         let in_backoff = {
             let mut guard = self.ws_pool.lock().await;
             let entry = guard.entry(key).or_default();
@@ -372,9 +442,6 @@ impl TransportManager {
             entry.backoff_until.map(|t| now < t).unwrap_or(false)
         };
 
-        // A pooled socket may have been reaped while idle (ISP/CF edge, mobile
-        // NAT rebind). Handing it to a session costs the client ~1 s of
-        // "connecting", so verify it before use and fall back to a redial.
         let mut verified: Option<(RawWebSocket, bool)> = None;
         let mut stale = 0u64;
         while verified.is_none() {
@@ -405,28 +472,10 @@ impl TransportManager {
             );
         }
 
-        if let Some((ws, fronted)) = verified {
-            self.metrics.inc_pool_hit();
-            self.schedule_ws_refill(key);
-            return Some((ws, fronted));
-        }
+        Some((verified, in_backoff))
+    }
 
-        self.metrics.inc_pool_miss();
-
-        // Explicit H2 media test / override: let media DC route directly to CfH2Pool
-        if key.is_media && !key.is_test_dc && self.overrides.cf_h2_endpoint.is_some() {
-            return None;
-        }
-
-        let has_override = self.overrides.wss_endpoint.is_some();
-        let has_redirect = self.redirect_ip_for_dc(key.dc).is_some();
-        if !has_override && !has_redirect {
-            return None;
-        }
-        if in_backoff {
-            return None;
-        }
-
+    async fn dial_ws_with_backoff(self: &Arc<Self>, key: PoolKey) -> Option<(RawWebSocket, bool)> {
         match self.connect_ws_one(key).await {
             Ok((ws, fronted)) => {
                 {
@@ -463,6 +512,93 @@ impl TransportManager {
         }
     }
 
+    /// Acquires direct WS from pool/dial, or races CfWs after `HAPPY_EYEBALLS_DELAY`
+    /// when a cold control-DC WS handshake stalls.
+    pub async fn acquire_ws_or_race(self: &Arc<Self>, key: PoolKey) -> Option<WsOrCf> {
+        let cf_eligible = !key.is_media
+            && !key.is_test_dc
+            && (self.cfg.fallback_cfproxy || self.overrides.cf_ws_endpoint.is_some());
+
+        let (verified, in_backoff) = match self.take_pooled_ws_inner(key).await {
+            Some(pair) => pair,
+            None => {
+                return if cf_eligible {
+                    self.connect_cf_ws(key.dc)
+                        .await
+                        .map(|(ws, host)| WsOrCf::Cf { ws, host })
+                } else {
+                    None
+                };
+            }
+        };
+
+        if let Some((ws, fronted)) = verified {
+            self.metrics.inc_pool_hit();
+            self.schedule_ws_refill(key);
+            return Some(WsOrCf::Direct { ws, fronted });
+        }
+
+        self.metrics.inc_pool_miss();
+
+        if key.is_media && !key.is_test_dc && self.overrides.cf_h2_endpoint.is_some() {
+            return None;
+        }
+
+        let has_override = self.overrides.wss_endpoint.is_some();
+        let has_redirect = self.redirect_ip_for_dc(key.dc).is_some();
+        let direct_eligible = (has_override || has_redirect) && !in_backoff;
+
+        if !direct_eligible {
+            return if cf_eligible {
+                self.connect_cf_ws(key.dc)
+                    .await
+                    .map(|(ws, host)| WsOrCf::Cf { ws, host })
+            } else {
+                None
+            };
+        }
+
+        if !cf_eligible {
+            return self
+                .dial_ws_with_backoff(key)
+                .await
+                .map(|(ws, fronted)| WsOrCf::Direct { ws, fronted });
+        }
+
+        let delay = self
+            .overrides
+            .connect_timeout_override
+            .map(|t| (t / 4).min(HAPPY_EYEBALLS_DELAY).max(Duration::from_millis(50)))
+            .unwrap_or(HAPPY_EYEBALLS_DELAY);
+        let dial_direct = self.dial_ws_with_backoff(key);
+        let dial_cf = async {
+            tokio::time::sleep(delay).await;
+            self.connect_cf_ws(key.dc).await
+        };
+        tokio::pin!(dial_direct);
+        tokio::pin!(dial_cf);
+
+        tokio::select! {
+            res = &mut dial_direct => {
+                if let Some((ws, fronted)) = res {
+                    Some(WsOrCf::Direct { ws, fronted })
+                } else {
+                    dial_cf.await.map(|(ws, host)| WsOrCf::Cf { ws, host })
+                }
+            }
+            res = &mut dial_cf => {
+                if let Some((ws, host)) = res {
+                    if let Some(target_ip) = self.redirect_ip_for_dc(key.dc) {
+                        self.mark_ws_ip_cooldown(target_ip);
+                    }
+                    Some(WsOrCf::Cf { ws, host })
+                } else {
+                    dial_direct.await.map(|(ws, fronted)| WsOrCf::Direct { ws, fronted })
+                }
+            }
+        }
+    }
+
     /// Dials a brand-new direct WS connection, bypassing the idle pool.
     ///
     /// A pooled socket may already be dead (Cloudflare or the ISP drops idle
@@ -475,7 +611,7 @@ impl TransportManager {
     }
 
     fn schedule_ws_refill(self: &Arc<Self>, key: PoolKey) {
-        if self.cfg.pool_size == 0 || self.ws_tier_in_cooldown() {
+        if self.cfg.pool_size == 0 || self.ws_tier_in_cooldown(key.is_media) {
             return;
         }
         let this = Arc::clone(self);
@@ -589,7 +725,8 @@ impl TransportManager {
         }
         let target_host = target_ip.to_string();
 
-        let first_fronted = self.try_fronting_first.load(Ordering::Relaxed);
+        let cls = Self::class_idx(key.is_media);
+        let first_fronted = self.try_fronting_first[cls].load(Ordering::Relaxed);
         let order = if first_fronted {
             [true, false]
         } else {
@@ -628,7 +765,7 @@ impl TransportManager {
                 {
                     Ok(ws) => {
                         self.clear_ws_ip_cooldown(target_ip);
-                        self.try_fronting_first.store(fronted, Ordering::Relaxed);
+                        self.try_fronting_first[cls].store(fronted, Ordering::Relaxed);
                         return Ok((ws, fronted));
                     }
                     Err(e) => {
@@ -683,39 +820,39 @@ impl TransportManager {
         );
     }
 
-    /// True while tier-1 direct WS is benched after early session deaths.
-    pub fn ws_tier_benched(&self) -> bool {
-        self.ws_tier_in_cooldown()
+    /// True while tier-1 direct WS is benched for `is_media` after early session deaths.
+    pub fn ws_tier_benched(&self, is_media: bool) -> bool {
+        self.ws_tier_in_cooldown(is_media)
     }
 
-    fn ws_tier_in_cooldown(&self) -> bool {
-        let guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
+    fn ws_tier_in_cooldown(&self, is_media: bool) -> bool {
+        let cls = Self::class_idx(is_media);
+        let guard = self.ws_tier_until[cls]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         guard.is_some_and(|until| Instant::now() < until)
     }
 
     /// Feeds a finished tier-1 session back into transport selection.
     ///
-    /// A session that dies right after the handshake means the dial variant
-    /// (direct or fronted SNI) is being reset upstream — something a dial-time
-    /// failure never reveals, so without this feedback the proxy keeps handing
-    /// sessions to a path that the DPI kills 200 ms later.
-    ///
-    /// `upstream_end` is true when the *upstream* half ended the session. A DPI
-    /// kill arrives as a plain EOF with no TLS close_notify, which is reported
-    /// as a clean `UpstreamClosed` rather than an error, so both count as
-    /// evidence; only client-initiated hangs-up are ignored.
+    /// Scoped per traffic class (`control` vs `media`) so short-lived media WS
+    /// resets never bench healthy direct WS control sessions.
     pub async fn note_ws_session_end(
         self: &Arc<Self>,
+        is_media: bool,
         fronted: bool,
         alive: Duration,
         upstream_end: bool,
         metrics: &TgProxyMetrics,
     ) {
+        let cls = Self::class_idx(is_media);
         if alive >= WS_HEALTHY_SESSION {
             // A session that survived proves the current path; forget the past.
-            self.ws_early_death_direct.store(0, Ordering::Relaxed);
-            self.ws_early_death_fronted.store(0, Ordering::Relaxed);
-            let mut guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
+            self.ws_early_death_direct[cls].store(0, Ordering::Relaxed);
+            self.ws_early_death_fronted[cls].store(0, Ordering::Relaxed);
+            let mut guard = self.ws_tier_until[cls]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             *guard = None;
             return;
         }
@@ -724,9 +861,9 @@ impl TransportManager {
         }
 
         let counter = if fronted {
-            &self.ws_early_death_fronted
+            &self.ws_early_death_fronted[cls]
         } else {
-            &self.ws_early_death_direct
+            &self.ws_early_death_direct[cls]
         };
         let strikes = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
 
@@ -735,7 +872,9 @@ impl TransportManager {
         let factor = 1u64 << (strikes.saturating_sub(1)).min(5);
         let window = (WS_TIER_SKIP.saturating_mul(factor as u32)).min(WS_TIER_COOLDOWN_MAX);
         {
-            let mut guard = self.ws_tier_until.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.ws_tier_until[cls]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let until = Instant::now() + window;
             if guard.is_none_or(|current| current < until) {
                 *guard = Some(until);
@@ -744,25 +883,27 @@ impl TransportManager {
 
         // Second strike on the plain variant: hide the blocked name behind a
         // fronting SNI before giving up on tier-1 entirely.
-        if !fronted && strikes == 2 && !self.try_fronting_first.load(Ordering::Relaxed) {
-            self.try_fronting_first.store(true, Ordering::Relaxed);
-            self.drop_idle_ws_pool().await;
+        if !fronted && strikes == 2 && !self.try_fronting_first[cls].load(Ordering::Relaxed) {
+            self.try_fronting_first[cls].store(true, Ordering::Relaxed);
+            self.drop_idle_ws_pool(is_media).await;
             metrics.log(
                 LogLevel::Info,
                 "ws_pool",
                 format!(
-                    "direct WS sessions die after {:.0} ms; switching to domain fronting",
+                    "direct{} WS sessions die after {:.0} ms; switching to domain fronting",
+                    if is_media { " media" } else { "" },
                     alive.as_millis()
                 ),
             );
         }
 
-        self.drop_idle_ws_pool().await;
+        self.drop_idle_ws_pool(is_media).await;
         metrics.log(
             LogLevel::Info,
             "ws_pool",
             format!(
-                "tier-1 WS session died after {:.0} ms ({}); routing to Cloudflare tiers for {} s",
+                "tier-1{} WS session died after {:.0} ms ({}); routing to Cloudflare tiers for {} s",
+                if is_media { " media" } else { "" },
                 alive.as_millis(),
                 if fronted { "fronted" } else { "direct" },
                 window.as_secs()
@@ -770,15 +911,16 @@ impl TransportManager {
         );
     }
 
-    /// Closes idle pooled sockets after a dial-variant switch, so refills use
-    /// the new variant instead of handing out sockets from the old one.
-    async fn drop_idle_ws_pool(&self) {
+    /// Closes idle pooled sockets for the affected traffic class after a dial-variant switch.
+    async fn drop_idle_ws_pool(&self, is_media: bool) {
         let drained: Vec<RawWebSocket> = {
             let mut guard = self.ws_pool.lock().await;
             let mut out = Vec::new();
-            for entry in guard.values_mut() {
-                while let Some((ws, _, _)) = entry.idle.pop_front() {
-                    out.push(ws);
+            for (k, entry) in guard.iter_mut() {
+                if k.is_media == is_media {
+                    while let Some((ws, _, _)) = entry.idle.pop_front() {
+                        out.push(ws);
+                    }
                 }
             }
             out
@@ -786,6 +928,29 @@ impl TransportManager {
         for ws in drained {
             tokio::spawn(async move { ws.close().await });
         }
+    }
+
+    pub fn is_passthrough_in_cooldown(&self, dst: SocketAddr) -> bool {
+        let guard = self
+            .passthrough_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(&dst).is_some_and(|&until| Instant::now() < until)
+    }
+
+    pub fn mark_passthrough_cooldown(&self, dst: SocketAddr) {
+        let now = Instant::now();
+        let mut guard = self
+            .passthrough_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= 256 {
+            guard.retain(|_, &mut until| now < until);
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+        }
+        guard.insert(dst, now + PASSTHROUGH_COOLDOWN);
     }
 
     fn clear_ws_ip_cooldown(&self, ip: IpAddr) {
@@ -889,6 +1054,10 @@ impl TransportManager {
             lanes.remove(authority);
         }
         if cooldown {
+            {
+                let mut v = self.h2_validated.lock().unwrap_or_else(|p| p.into_inner());
+                v.remove(authority);
+            }
             self.mark_h2_cooldown(authority).await;
         }
     }
@@ -933,8 +1102,8 @@ impl TransportManager {
             let mut builder = h2::client::Builder::new();
             builder
                 .enable_push(false)
-                .initial_window_size(262_144)
-                .initial_connection_window_size(4 * 1024 * 1024);
+                .initial_window_size(1_048_576)
+                .initial_connection_window_size(8 * 1024 * 1024);
 
             let (sender, conn) = builder
                 .handshake(tls_stream)
@@ -956,39 +1125,57 @@ impl TransportManager {
                 closed_bg.store(true, Ordering::Relaxed);
             });
 
-            let mut ready_sender = sender
-                .clone()
-                .ready()
-                .await
-                .map_err(|e| TgProxyError::H2(format!("h2 sender not ready: {e}")))?;
+            let api_uri: Uri = format!("https://{authority}/api")
+                .parse()
+                .map_err(|e| TgProxyError::H2(format!("invalid H2 URI: {e}")))?;
 
-            // Preflight HEAD /api
-            let req = Request::builder()
-                .method(Method::HEAD)
-                .uri(format!("https://{authority}/api"))
-                .body(())
-                .map_err(|e| TgProxyError::H2(e.to_string()))?;
+            let already_validated = {
+                let v = self.h2_validated.lock().unwrap_or_else(|p| p.into_inner());
+                v.contains(authority)
+            };
 
-            let (resp_fut, _) = ready_sender
-                .send_request(req, true)
-                .map_err(|e| TgProxyError::H2(format!("H2 preflight send failed: {e}")))?;
-            let resp = resp_fut
-                .await
-                .map_err(|e| TgProxyError::H2(format!("H2 preflight response failed: {e}")))?;
+            if !already_validated {
+                let mut ready_sender = sender
+                    .clone()
+                    .ready()
+                    .await
+                    .map_err(|e| TgProxyError::H2(format!("h2 sender not ready: {e}")))?;
 
-            let status = resp.status();
-            if !status.is_success()
-                && status != StatusCode::METHOD_NOT_ALLOWED
-                && status != StatusCode::NOT_IMPLEMENTED
-            {
-                return Err(TgProxyError::H2(format!(
-                    "H2 preflight rejected with status {}",
-                    status.as_u16()
-                )));
+                // Preflight HEAD /api once per authority so subsequent redials skip an RTT.
+                let req = Request::builder()
+                    .method(Method::HEAD)
+                    .uri(api_uri.clone())
+                    .body(())
+                    .map_err(|e| TgProxyError::H2(e.to_string()))?;
+
+                let (resp_fut, _) = ready_sender
+                    .send_request(req, true)
+                    .map_err(|e| TgProxyError::H2(format!("H2 preflight send failed: {e}")))?;
+                let resp = resp_fut
+                    .await
+                    .map_err(|e| TgProxyError::H2(format!("H2 preflight response failed: {e}")))?;
+
+                let status = resp.status();
+                if !status.is_success()
+                    && status != StatusCode::METHOD_NOT_ALLOWED
+                    && status != StatusCode::NOT_IMPLEMENTED
+                {
+                    return Err(TgProxyError::H2(format!(
+                        "H2 preflight rejected with status {}",
+                        status.as_u16()
+                    )));
+                }
+
+                let mut v = self.h2_validated.lock().unwrap_or_else(|p| p.into_inner());
+                if v.len() >= 256 {
+                    v.clear();
+                }
+                v.insert(authority.to_string());
             }
 
             Ok(H2Lane {
                 host: authority.to_string(),
+                api_uri,
                 sender,
                 closed,
                 request_count: Arc::new(AtomicUsize::new(0)),
@@ -1123,6 +1310,219 @@ impl TransportManager {
         }
 
         None
+    }
+
+    /// Benchmarks Tier-1 (direct & fronted WSS) and Cloudflare H2/WS candidate domains.
+    pub async fn probe_tg_transports(self: &Arc<Self>, dc: u16, timeout: Duration) -> TgTransportReport {
+        let mut items = Vec::new();
+        let target_ip = self
+            .redirect_ip_for_dc(dc)
+            .or_else(|| dc_default_ip(dc, false).map(IpAddr::V4))
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::new(149, 154, 167, 220)));
+
+        let (wss_target, wss_port, wss_secure, wss_check_host) =
+            if let Some(ref ep_str) = self.overrides.wss_endpoint {
+                if let Ok(ep) = ParsedEndpoint::parse(ep_str, 443, true) {
+                    (ep.host, ep.port, ep.secure, false)
+                } else {
+                    (target_ip.to_string(), 443, true, true)
+                }
+            } else {
+                (target_ip.to_string(), 443, true, true)
+            };
+
+        let host_hdr = format!("kws{dc}.web.telegram.org");
+        for (tier, sni, check_hostname) in [
+            ("direct_ws", host_hdr.as_str(), wss_check_host),
+            ("front_ws", "sprinthost.ru", false),
+        ] {
+            let started = Instant::now();
+            let res = RawWebSocket::connect(
+                self.connector.as_ref(),
+                &self.tls,
+                WsConnectParams {
+                    target_host: &wss_target,
+                    target_port: wss_port,
+                    host_header: &host_hdr,
+                    path: "/apiws",
+                    sni: Some(sni),
+                    secure: wss_secure,
+                    check_hostname,
+                    bypass_mark: self.cfg.bypass_mark,
+                    timeout,
+                },
+            )
+            .await;
+            let lat = started.elapsed().as_millis() as u64;
+            match res {
+                Ok(ws) => {
+                    tokio::spawn(async move { ws.close().await });
+                    items.push(TgProbeItem {
+                        tier: tier.to_string(),
+                        target: format!("{wss_target} ({sni})"),
+                        domain: None,
+                        ok: true,
+                        latency_ms: lat,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    items.push(TgProbeItem {
+                        tier: tier.to_string(),
+                        target: format!("{wss_target} ({sni})"),
+                        domain: None,
+                        ok: false,
+                        latency_ms: lat,
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        }
+
+        // Probe user domains first, then up to 8 built-in balancer domains concurrently.
+        let mut cf_candidates = coerce_domain_list(&self.cfg.cf_proxy_domain);
+        for d in default_cf_domains() {
+            if !cf_candidates.iter().any(|existing| existing == &d) {
+                cf_candidates.push(d);
+            }
+            if cf_candidates.len() >= 8 {
+                break;
+            }
+        }
+
+        let mut set = JoinSet::new();
+        for domain in cf_candidates {
+            let this = Arc::clone(self);
+            set.spawn(async move {
+                let authority = format!("kws{dc}.{domain}");
+                let (h2_host, h2_port, h2_check) = if let Some(ref ep_str) = this.overrides.cf_h2_endpoint {
+                    if let Ok(ep) = ParsedEndpoint::parse(ep_str, 443, true) {
+                        (ep.host, ep.port, false)
+                    } else {
+                        (authority.clone(), 443, true)
+                    }
+                } else {
+                    (authority.clone(), 443, true)
+                };
+
+                let t0 = Instant::now();
+                let h2_res = tokio::time::timeout(
+                    timeout,
+                    this.dial_h2_lane(&authority, &h2_host, h2_port, h2_check),
+                )
+                .await;
+                let h2_lat = t0.elapsed().as_millis() as u64;
+                let h2_item = match h2_res {
+                    Ok(Ok(_lane)) => TgProbeItem {
+                        tier: "cf_h2".to_string(),
+                        target: authority.clone(),
+                        domain: Some(domain.clone()),
+                        ok: true,
+                        latency_ms: h2_lat,
+                        error: None,
+                    },
+                    Ok(Err(e)) => TgProbeItem {
+                        tier: "cf_h2".to_string(),
+                        target: authority.clone(),
+                        domain: Some(domain.clone()),
+                        ok: false,
+                        latency_ms: h2_lat,
+                        error: Some(e.to_string()),
+                    },
+                    Err(_) => TgProbeItem {
+                        tier: "cf_h2".to_string(),
+                        target: authority.clone(),
+                        domain: Some(domain.clone()),
+                        ok: false,
+                        latency_ms: h2_lat,
+                        error: Some("timeout".to_string()),
+                    },
+                };
+
+                let (ws_host, ws_port, ws_sec, ws_check) = if let Some(ref ep_str) = this.overrides.cf_ws_endpoint {
+                    if let Ok(ep) = ParsedEndpoint::parse(ep_str, 443, true) {
+                        (ep.host, ep.port, ep.secure, false)
+                    } else {
+                        (authority.clone(), 443, true, true)
+                    }
+                } else {
+                    (authority.clone(), 443, true, true)
+                };
+
+                let t1 = Instant::now();
+                let ws_res = RawWebSocket::connect(
+                    this.connector.as_ref(),
+                    &this.tls,
+                    WsConnectParams {
+                        target_host: &ws_host,
+                        target_port: ws_port,
+                        host_header: &authority,
+                        path: "/apiws",
+                        sni: ws_sec.then_some(authority.as_str()),
+                        secure: ws_sec,
+                        check_hostname: ws_check,
+                        bypass_mark: this.cfg.bypass_mark,
+                        timeout,
+                    },
+                )
+                .await;
+                let ws_lat = t1.elapsed().as_millis() as u64;
+                let ws_item = match ws_res {
+                    Ok(ws) => {
+                        tokio::spawn(async move { ws.close().await });
+                        TgProbeItem {
+                            tier: "cf_ws".to_string(),
+                            target: authority,
+                            domain: Some(domain),
+                            ok: true,
+                            latency_ms: ws_lat,
+                            error: None,
+                        }
+                    }
+                    Err(e) => TgProbeItem {
+                        tier: "cf_ws".to_string(),
+                        target: authority,
+                        domain: Some(domain),
+                        ok: false,
+                        latency_ms: ws_lat,
+                        error: Some(e.to_string()),
+                    },
+                };
+                (h2_item, ws_item)
+            });
+        }
+
+        let mut cf_items = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((h2_item, ws_item)) = joined {
+                cf_items.push(h2_item);
+                cf_items.push(ws_item);
+            }
+        }
+        cf_items.sort_by(|a, b| {
+            b.ok.cmp(&a.ok)
+                .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+
+        let best_cf_domain = cf_items
+            .iter()
+            .find(|i| i.ok)
+            .and_then(|i| i.domain.clone());
+        let ws_ok = items.iter().any(|i| i.tier == "direct_ws" && i.ok);
+        let front_ok = items.iter().any(|i| i.tier == "front_ws" && i.ok);
+        let cf_h2_ok = cf_items.iter().any(|i| i.tier == "cf_h2" && i.ok);
+        let cf_ws_ok = cf_items.iter().any(|i| i.tier == "cf_ws" && i.ok);
+        items.extend(cf_items);
+
+        TgTransportReport {
+            ws_ok,
+            front_ok,
+            cf_h2_ok,
+            cf_ws_ok,
+            best_cf_domain,
+            items,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1460,6 +1860,159 @@ mod tests {
             ]
         );
         ws.close().await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn test_media_early_death_does_not_bench_control_ws() {
+        let tm = TransportManager::new(
+            TgProxyConfig::default(),
+            TgProxyRuntimeOverrides::default(),
+            Arc::new(crate::platform::Socket2OutboundConnector::default()),
+            TlsContexts::new(&[]).unwrap(),
+            Arc::new(TgProxyMetrics::new(16)),
+        );
+        let metrics = TgProxyMetrics::new(16);
+
+        assert!(!tm.ws_tier_benched(false));
+        assert!(!tm.ws_tier_benched(true));
+
+        tm.note_ws_session_end(true, false, Duration::from_millis(120), true, &metrics)
+            .await;
+        assert!(tm.ws_tier_benched(true), "media tier should be benched");
+        assert!(
+            !tm.ws_tier_benched(false),
+            "control tier must stay unbenched after media early death"
+        );
+    }
+
+    #[test]
+    fn test_passthrough_cooldown_marks_and_tracks_addr() {
+        let tm = TransportManager::new(
+            TgProxyConfig::default(),
+            TgProxyRuntimeOverrides::default(),
+            Arc::new(crate::platform::Socket2OutboundConnector::default()),
+            TlsContexts::new(&[]).unwrap(),
+            Arc::new(TgProxyMetrics::new(16)),
+        );
+        let addr: SocketAddr = "149.154.167.151:80".parse().unwrap();
+        assert!(!tm.is_passthrough_in_cooldown(addr));
+        tm.mark_passthrough_cooldown(addr);
+        assert!(tm.is_passthrough_in_cooldown(addr));
+    }
+
+    #[tokio::test]
+    async fn test_happy_eyeballs_race_prefers_fast_cf_when_direct_stalls() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use sha1::{Digest as _, Sha1};
+        use std::future::Future;
+        use std::pin::Pin;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct StallWssFastCfConnector {
+            cf_addr: SocketAddr,
+        }
+
+        impl OutboundConnector for StallWssFastCfConnector {
+            fn connect<'a>(
+                &'a self,
+                _addr: SocketAddr,
+                _bypass_mark: u32,
+            ) -> Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>> {
+                Box::pin(async { Err(std::io::Error::other("unused")) })
+            }
+
+            fn connect_host<'a>(
+                &'a self,
+                host: &'a str,
+                _port: u16,
+                _bypass_mark: u32,
+            ) -> Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>> {
+                let cf_addr = self.cf_addr;
+                let is_cf = host == "cf.local";
+                Box::pin(async move {
+                    if is_cf {
+                        TcpStream::connect(cf_addr).await
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "simulated direct WS stall",
+                        ))
+                    }
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cf_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let req = String::from_utf8_lossy(&buf);
+            let ws_key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let mut sha1 = Sha1::new();
+            sha1.update(ws_key.as_bytes());
+            sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = BASE64.encode(sha1.finalize());
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let tm = TransportManager::new(
+            TgProxyConfig {
+                cf_proxy_domain: "solo.co.uk".to_string(),
+                fallback_cfproxy: true,
+                ..TgProxyConfig::default()
+            },
+            TgProxyRuntimeOverrides {
+                wss_endpoint: Some("https://stall.local:443".to_string()),
+                cf_ws_endpoint: Some("ws://cf.local".to_string()),
+                connect_timeout_override: Some(Duration::from_millis(800)),
+                ..TgProxyRuntimeOverrides::default()
+            },
+            Arc::new(StallWssFastCfConnector { cf_addr }),
+            TlsContexts::new(&[]).unwrap(),
+            Arc::new(TgProxyMetrics::new(16)),
+        );
+
+        let key = PoolKey {
+            dc: 2,
+            is_media: false,
+            is_test_dc: false,
+        };
+        let t0 = Instant::now();
+        match tm.acquire_ws_or_race(key).await {
+            Some(WsOrCf::Cf { ws, host }) => {
+                assert_eq!(host, "kws2.solo.co.uk");
+                assert!(
+                    t0.elapsed() < Duration::from_secs(1),
+                    "Happy Eyeballs should beat direct stall quickly"
+                );
+                ws.close().await;
+            }
+            Some(WsOrCf::Direct { .. }) => panic!("expected CF to win race"),
+            None => panic!("expected CF winner, got None"),
+        }
         let _ = srv.await;
     }
 }

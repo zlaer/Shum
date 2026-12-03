@@ -2,8 +2,24 @@
 # Router version checker and GitHub Release updater for Shum (OpenWrt apk / opkg).
 set -eu
 
+detect_arch() {
+	val=""
+	if [ -r /etc/openwrt_release ]; then
+		val=$(sed -n "s/^DISTRIB_ARCH=['\"]\([^'\"]*\)['\"].*/\1/p" /etc/openwrt_release | sed -n '1p')
+	fi
+	if [ -z "$val" ]; then
+		case "$(uname -m 2>/dev/null || true)" in
+			aarch64) val="aarch64_cortex-a53" ;;
+			x86_64)  val="x86_64" ;;
+			armv7*)  val="arm_cortex-a7_neon-vfpv4" ;;
+			*)       val="aarch64_cortex-a53" ;;
+		esac
+	fi
+	printf '%s' "$val"
+}
+
 REPO="${SHUM_UPDATE_REPO:-zlaer/Shum}"
-ARCH="${SHUM_UPDATE_ARCH:-aarch64_cortex-a53}"
+ARCH="${SHUM_UPDATE_ARCH:-$(detect_arch)}"
 API_BASE="${SHUM_UPDATE_API_BASE:-https://api.github.com/repos/$REPO/releases}"
 DL_BASE="${SHUM_UPDATE_DL_BASE:-https://github.com/$REPO/releases/download}"
 RAW_BASE="${SHUM_UPDATE_RAW_BASE:-https://raw.githubusercontent.com/$REPO}"

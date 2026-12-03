@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=shum
-PKG_VERSION:=0.4.1
+PKG_VERSION:=0.4.2
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
@@ -36,7 +36,8 @@ endef
 define Package/shum/install
 	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/config $(1)/etc/init.d $(1)/etc/hotplug.d/firewall $(1)/usr/share/shum
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/shumd $(1)/usr/bin/shumd
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/shumctl $(1)/usr/bin/shumctl
+	printf '#!/bin/sh\nexec /usr/bin/shumd ctl "$$@"\n' > $(1)/usr/bin/shumctl
+	chmod 0755 $(1)/usr/bin/shumctl
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/dist/$(RUST_ARCH)/nfqws2 $(1)/usr/bin/nfqws2
 	$(INSTALL_BIN) ./files/shum-update $(1)/usr/bin/shum-update
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/VERSION $(1)/usr/share/shum/VERSION
