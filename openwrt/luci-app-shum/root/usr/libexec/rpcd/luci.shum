@@ -1,7 +1,7 @@
 #!/bin/sh
 # rpcd plugin for LuCI. Inputs are JSON and all external calls use fixed argv.
 
-methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"},"version":{},"check_update":{},"update":{"version":"String"},"update_status":{},"uninstall":{}}'
+methods='{"status":{},"presets":{},"get_list":{"name":"String"},"save_list":{"name":"String","content":"String"},"action":{"op":"String"},"logs":{"source":"String","limit":"Integer"},"version":{},"check_update":{},"update":{"version":"String"},"update_status":{},"test_presets":{},"test_status":{},"uninstall":{}}'
 
 case "$1" in
 	list)
@@ -45,6 +45,7 @@ fi
 # view polls update_status instead of waiting on a blocking call.
 # ---------------------------------------------------------------------------
 UPDATE_DIR="${SHUM_UPDATE_RUN_DIR:-/var/run/shum-update}"
+TEST_DIR="${SHUM_TEST_RUN_DIR:-/var/run/shum-test}"
 CHECK_TTL="${SHUM_UPDATE_CHECK_TTL:-120}"
 CHECK_TIMEOUT="${SHUM_UPDATE_CHECK_TIMEOUT:-12}"
 
@@ -52,22 +53,38 @@ json_escape() {
 	printf '%s' "${1-}" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
-ensure_update_dir() {
-	mkdir -p "$UPDATE_DIR" 2>/dev/null && [ -w "$UPDATE_DIR" ] && return 0
-	UPDATE_DIR="/tmp/shum-update"
-	mkdir -p "$UPDATE_DIR" 2>/dev/null || true
+ensure_dir() {
+	mkdir -p "$1" 2>/dev/null && [ -w "$1" ] && { printf '%s\n' "$1"; return 0; }
+	mkdir -p "$2" 2>/dev/null || true
+	printf '%s\n' "$2"
 }
 
-job_running() {
-	[ -f "$UPDATE_DIR/update.pid" ] || return 1
-	job_pid=$(tr -dc '0-9' < "$UPDATE_DIR/update.pid" 2>/dev/null)
+ensure_update_dir() {
+	UPDATE_DIR=$(ensure_dir "$UPDATE_DIR" "/tmp/shum-update")
+}
+
+ensure_test_dir() {
+	TEST_DIR=$(ensure_dir "$TEST_DIR" "/tmp/shum-test")
+}
+
+pid_alive() {
+	[ -f "$1" ] || return 1
+	job_pid=$(tr -dc '0-9' < "$1" 2>/dev/null)
 	[ -n "$job_pid" ] || return 1
 	kill -0 "$job_pid" 2>/dev/null
 }
 
+job_running() {
+	pid_alive "$UPDATE_DIR/update.pid"
+}
+
+test_job_running() {
+	pid_alive "$TEST_DIR/test.pid"
+}
+
 read_state() {
-	[ -s "$UPDATE_DIR/state.json" ] || return 0
-	tr -d '\n' < "$UPDATE_DIR/state.json"
+	[ -s "${1:-$UPDATE_DIR}/state.json" ] || return 0
+	tr -d '\n' < "${1:-$UPDATE_DIR}/state.json"
 }
 
 with_running_flag() {
@@ -275,6 +292,63 @@ case "$method" in
 				;;
 		esac
 		with_running_flag "$body" "$run_flag" "$log_tail"
+		exit 0
+		;;
+	test_presets)
+		shumctl_bin=$(command -v shumctl 2>/dev/null || true)
+		if [ -z "$shumctl_bin" ]; then
+			printf '{"ok":false,"error":"shumctl is not installed"}\n'
+			exit 0
+		fi
+		ensure_test_dir
+		if test_job_running; then
+			printf '{"ok":false,"state":"running","error":"preset test already in progress"}\n'
+			exit 0
+		fi
+		rm -f "$TEST_DIR/state.json" "$TEST_DIR/test.pid"
+		printf '{"state":"starting","ok":true,"completed":0,"total":22,"results":[],"top3":[]}\n' > "$TEST_DIR/state.json.tmp" 2>/dev/null &&
+			mv -f "$TEST_DIR/state.json.tmp" "$TEST_DIR/state.json" 2>/dev/null || true
+		if command -v start-stop-daemon >/dev/null 2>&1; then
+			start-stop-daemon -S -b -m -p "$TEST_DIR/test.pid" -x "$shumctl_bin" -- \
+				test-presets --json --state-file "$TEST_DIR/state.json" >/dev/null 2>&1 || true
+		else
+			( exec "$shumctl_bin" test-presets --json --state-file "$TEST_DIR/state.json" >/dev/null 2>&1 ) &
+			echo "$!" > "$TEST_DIR/test.pid"
+		fi
+		if ! test_job_running && ! [ -s "$TEST_DIR/state.json" ]; then
+			printf '{"ok":false,"error":"could not start preset test job"}\n'
+			exit 0
+		fi
+		printf '{"ok":true,"started":true,"state":"starting"}\n'
+		exit 0
+		;;
+	test_status)
+		ensure_test_dir
+		if test_job_running; then
+			run_flag=true
+		else
+			run_flag=false
+		fi
+		body=$(read_state "$TEST_DIR")
+		if [ -z "$body" ]; then
+			if [ "$run_flag" = true ]; then
+				printf '{"ok":true,"state":"starting","running":true,"completed":0,"total":22,"results":[],"top3":[]}\n'
+			else
+				printf '{"ok":true,"state":"idle","running":false,"completed":0,"total":0,"results":[],"top3":[]}\n'
+			fi
+			exit 0
+		fi
+		state_name=$(printf '%s' "$body" | sed -n 's/.*"state":"\([^"]*\)".*/\1/p' | sed -n '1p')
+		case "$state_name" in
+			done|failed|idle)
+				;;
+			*)
+				if [ "$run_flag" = false ]; then
+					body='{"ok":false,"state":"failed","error":"preset tester exited before reporting a result"'
+				fi
+				;;
+		esac
+		with_running_flag "$body" "$run_flag" ""
 		exit 0
 		;;
 	uninstall)

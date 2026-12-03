@@ -69,6 +69,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    TestPresets {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 3500)]
+        timeout_ms: u64,
+        #[arg(long)]
+        presets: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -290,6 +300,45 @@ fn main() -> Result<()> {
             json: as_json,
         } => {
             run_updater(check, yes, version.as_deref(), as_json)?;
+        }
+        Command::TestPresets {
+            json: as_json,
+            state_file,
+            timeout_ms,
+            presets,
+        } => {
+            let cfg = shumd::load_config(&cli.config)?;
+            let nfqws2_bin = std::env::var_os("SHUM_NFQWS2")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/usr/bin/nfqws2"));
+            let test_run_dir = state_file
+                .as_ref()
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("/var/run/shum-test"));
+            let preset_filter = presets.map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            });
+            let opts = shumd::tester::TestPresetsOptions {
+                state_file,
+                timeout_ms,
+                preset_filter,
+                nfqws2_bin,
+                test_run_dir,
+            };
+            let report = shumd::tester::run_test_presets(&cfg, &opts)?;
+            if as_json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                for item in &report.top3 {
+                    println!(
+                        "#{} {} ({}) - {}/{} avg {}ms",
+                        item.rank, item.id, item.name, item.passed, item.total, item.avg_latency_ms
+                    );
+                }
+            }
         }
     }
     Ok(())

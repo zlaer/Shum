@@ -744,14 +744,20 @@ dependencies = [
  "anyhow",
  "clap",
  "ipnet",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "shum-core",
  "shum-tg-proxy",
+ "socket2",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]

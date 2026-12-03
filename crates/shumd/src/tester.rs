@@ -1,0 +1,690 @@
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as StdCommand, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use shum_core::{GameFilterMode, ListManager, PathLayout, PresetCatalog, PresetCompiler, ShumConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpSocket;
+use tokio::task::JoinSet;
+use tokio_rustls::TlsConnector;
+
+use crate::{atomic_write, validate_config};
+
+pub const TEST_PROBE_MARK: u32 = 0x1000_0000;
+const TEST_TABLE_NAME: &str = "shum_test";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeTargetSpec {
+    pub id: String,
+    pub label: String,
+    pub host: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetProbeResult {
+    pub id: String,
+    pub label: String,
+    pub host: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetTestResult {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub rank: usize,
+    pub passed: usize,
+    pub total: usize,
+    pub avg_latency_ms: u64,
+    pub targets: Vec<TargetProbeResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestRunReport {
+    pub state: String,
+    pub ok: bool,
+    pub completed: usize,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_preset: Option<String>,
+    pub current_active_preset: String,
+    pub targets: Vec<ProbeTargetSpec>,
+    pub top3: Vec<PresetTestResult>,
+    pub results: Vec<PresetTestResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TestPresetsOptions {
+    pub state_file: Option<PathBuf>,
+    pub timeout_ms: u64,
+    pub preset_filter: Option<Vec<String>>,
+    pub nfqws2_bin: PathBuf,
+    pub test_run_dir: PathBuf,
+}
+
+pub fn default_targets() -> Vec<ProbeTargetSpec> {
+    vec![
+        ProbeTargetSpec {
+            id: "youtube".to_string(),
+            label: "YouTube".to_string(),
+            host: "www.youtube.com".to_string(),
+            path: "/generate_204".to_string(),
+        },
+        ProbeTargetSpec {
+            id: "youtubei".to_string(),
+            label: "YT API".to_string(),
+            host: "youtubei.googleapis.com".to_string(),
+            path: "/generate_204".to_string(),
+        },
+        ProbeTargetSpec {
+            id: "ytimg".to_string(),
+            label: "YT Player".to_string(),
+            host: "i.ytimg.com".to_string(),
+            path: "/generate_204".to_string(),
+        },
+        ProbeTargetSpec {
+            id: "ggpht".to_string(),
+            label: "YT Media".to_string(),
+            host: "yt3.ggpht.com".to_string(),
+            path: "/generate_204".to_string(),
+        },
+        ProbeTargetSpec {
+            id: "googlevideo".to_string(),
+            label: "Video CDN".to_string(),
+            host: "r1---sn-4g5ednsl.googlevideo.com".to_string(),
+            path: "/generate_204".to_string(),
+        },
+        ProbeTargetSpec {
+            id: "discord".to_string(),
+            label: "Discord".to_string(),
+            host: "discord.com".to_string(),
+            path: "/api/v10/gateway".to_string(),
+        },
+    ]
+}
+
+pub fn render_test_nft(qnum: u16, fwmark: u32, probe_mark: u32) -> String {
+    format!(
+        "table inet {TEST_TABLE_NAME} {{\n  chain out {{\n    type filter hook postrouting priority mangle - 5; policy accept;\n    meta mark & 0x{fwmark:08x} == 0x{fwmark:08x} return\n    meta mark & 0x{probe_mark:08x} == 0x{probe_mark:08x} tcp dport {{ 80, 443, 8443 }} queue num {qnum} bypass\n  }}\n}}\n"
+    )
+}
+
+pub fn build_isolated_test_config(base: &ShumConfig, preset_id: &str, test_qnum: u16, test_run_dir: &Path) -> ShumConfig {
+    let mut cfg = base.clone();
+    cfg.global.enabled = true;
+    cfg.global.run_dir = test_run_dir.to_path_buf();
+    cfg.zapret.enabled = true;
+    cfg.zapret.preset = preset_id.to_string();
+    cfg.zapret.qnum = test_qnum;
+    cfg.zapret.game_filter = GameFilterMode::Disabled;
+    cfg.tg_proxy.transparent_enabled = false;
+    cfg.tg_proxy.explicit_enabled = false;
+    cfg
+}
+
+pub fn rank_results(results: &mut [PresetTestResult], current_preset: &str) -> Vec<PresetTestResult> {
+    results.sort_by(|a, b| {
+        b.passed
+            .cmp(&a.passed)
+            .then_with(|| {
+                let a_lat = if a.passed == 0 { u64::MAX } else { a.avg_latency_ms };
+                let b_lat = if b.passed == 0 { u64::MAX } else { b.avg_latency_ms };
+                a_lat.cmp(&b_lat)
+            })
+            .then_with(|| {
+                let a_cur = a.id == current_preset;
+                let b_cur = b.id == current_preset;
+                b_cur.cmp(&a_cur)
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for (idx, item) in results.iter_mut().enumerate() {
+        item.rank = idx + 1;
+    }
+    results.iter().take(3).cloned().collect()
+}
+
+pub fn extract_googlevideo_host(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(pos) = rest.find(".googlevideo.com") {
+        let prefix = &rest[..pos];
+        if let Some(start) = prefix.rfind("https://") {
+            let candidate = &rest[start + "https://".len()..pos + ".googlevideo.com".len()];
+            if candidate.starts_with("rr")
+                && candidate.len() <= 128
+                && candidate
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            {
+                return Some(candidate.to_string());
+            }
+        }
+        rest = &rest[pos + ".googlevideo.com".len()..];
+    }
+    None
+}
+
+struct NftGuard;
+
+impl NftGuard {
+    fn install(nft_rules: &str, rules_path: &Path) -> Result<Self> {
+        cleanup_test_nft();
+        atomic_write(rules_path, nft_rules.as_bytes())?;
+        let status = StdCommand::new("nft")
+            .arg("-f")
+            .arg(rules_path)
+            .status()
+            .context("applying shum_test nftables table")?;
+        if !status.success() {
+            anyhow::bail!("nft -f {} failed with {status}", rules_path.display());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for NftGuard {
+    fn drop(&mut self) {
+        cleanup_test_nft();
+    }
+}
+
+fn cleanup_test_nft() {
+    let _ = StdCommand::new("nft")
+        .args(["delete", "table", "inet", TEST_TABLE_NAME])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn make_tls_connector() -> Result<TlsConnector> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsConnector::from(Arc::new(tls_cfg)))
+}
+
+async fn resolve_v4_or_any(host: &str) -> Result<SocketAddr> {
+    let mut fallback = None;
+    for addr in tokio::net::lookup_host((host, 443)).await? {
+        if addr.is_ipv4() {
+            return Ok(addr);
+        }
+        if fallback.is_none() {
+            fallback = Some(addr);
+        }
+    }
+    fallback.with_context(|| format!("DNS returned no addresses for {host}"))
+}
+
+async fn connect_marked(addr: SocketAddr, timeout: Duration) -> Result<tokio::net::TcpStream> {
+    let sock = match addr.ip() {
+        IpAddr::V4(_) => TcpSocket::new_v4()?,
+        IpAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    #[cfg(target_os = "linux")]
+    socket2::SockRef::from(&sock)
+        .set_mark(TEST_PROBE_MARK)
+        .context("setting SO_MARK on probe socket")?;
+    let stream = tokio::time::timeout(timeout, sock.connect(addr))
+        .await
+        .context("TCP connect timed out")?
+        .context("TCP connect failed")?;
+    Ok(stream)
+}
+
+fn parse_status_code(head: &str) -> Option<u16> {
+    let line = head.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+async fn probe_https(
+    connector: &TlsConnector,
+    target: &ProbeTargetSpec,
+    addr: Option<SocketAddr>,
+    timeout: Duration,
+) -> (TargetProbeResult, Option<String>) {
+    let started = Instant::now();
+    let res = tokio::time::timeout(timeout, async {
+        let resolved = match addr {
+            Some(a) => a,
+            None => resolve_v4_or_any(&target.host).await?,
+        };
+        let tcp = connect_marked(resolved, timeout).await?;
+        let sni = ServerName::try_from(target.host.clone())
+            .map_err(|_| anyhow::anyhow!("invalid SNI {}", target.host))?;
+        let mut tls = connector.connect(sni, tcp).await.context("TLS handshake failed")?;
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            target.path, target.host
+        );
+        tls.write_all(req.as_bytes()).await.context("HTTP write failed")?;
+        let max_buf = if target.path.starts_with("/watch") { 262_144 } else { 4096 };
+        let mut buf = vec![0u8; max_buf];
+        let mut total = 0usize;
+        while total < buf.len() {
+            match tls.read(&mut buf[total..]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if !target.path.starts_with("/watch")
+                        && buf[..total].windows(4).any(|w| w == b"\r\n\r\n")
+                    {
+                        break;
+                    }
+                    if target.path.starts_with("/watch")
+                        && extract_googlevideo_host(&String::from_utf8_lossy(&buf[..total])).is_some()
+                    {
+                        break;
+                    }
+                }
+                Err(e) if total > 0 => {
+                    let _ = e;
+                    break;
+                }
+                Err(e) => return Err(e).context("HTTP read failed"),
+            }
+        }
+        let text = String::from_utf8_lossy(&buf[..total]).into_owned();
+        let code = parse_status_code(&text).context("missing HTTP status line")?;
+        Ok::<(u16, String), anyhow::Error>((code, text))
+    })
+    .await;
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok(Ok((code, body))) if (200..500).contains(&code) => (
+            TargetProbeResult {
+                id: target.id.clone(),
+                label: target.label.clone(),
+                host: target.host.clone(),
+                ok: true,
+                status_code: Some(code),
+                latency_ms,
+                error: None,
+            },
+            Some(body),
+        ),
+        Ok(Ok((code, _))) => (
+            TargetProbeResult {
+                id: target.id.clone(),
+                label: target.label.clone(),
+                host: target.host.clone(),
+                ok: false,
+                status_code: Some(code),
+                latency_ms,
+                error: Some(format!("HTTP {code}")),
+            },
+            None,
+        ),
+        Ok(Err(e)) => (
+            TargetProbeResult {
+                id: target.id.clone(),
+                label: target.label.clone(),
+                host: target.host.clone(),
+                ok: false,
+                status_code: None,
+                latency_ms,
+                error: Some(e.to_string()),
+            },
+            None,
+        ),
+        Err(_) => (
+            TargetProbeResult {
+                id: target.id.clone(),
+                label: target.label.clone(),
+                host: target.host.clone(),
+                ok: false,
+                status_code: None,
+                latency_ms,
+                error: Some("timeout".to_string()),
+            },
+            None,
+        ),
+    }
+}
+
+fn wait_for_nfqueue(qnum: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let needle = qnum.to_string();
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string("/proc/net/netfilter/nfnetlink_queue") {
+            if text
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(needle.as_str()))
+            {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+fn write_state(path: Option<&Path>, report: &TestRunReport) {
+    if let Some(p) = path {
+        if let Ok(bytes) = serde_json::to_vec(report) {
+            let _ = atomic_write(p, &bytes);
+        }
+    }
+}
+
+fn spawn_nfqws2(bin: &Path, conf_path: &Path, qnum: u16) -> Result<ChildGuard> {
+    let conf_arg = format!("@{}", conf_path.display());
+    let mut command = StdCommand::new(bin);
+    command
+        .arg(&conf_arg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = command
+        .spawn()
+        .with_context(|| format!("spawning {}", bin.display()))?;
+    let mut guard = ChildGuard(Some(child));
+    if !wait_for_nfqueue(qnum, Duration::from_millis(1500)) {
+        if let Some(ch) = guard.0.as_mut() {
+            if let Ok(Some(st)) = ch.try_wait() {
+                anyhow::bail!("nfqws2 exited prematurely with {st}");
+            }
+        }
+    }
+    Ok(guard)
+}
+
+async fn discover_live_cdn(
+    connector: &TlsConnector,
+    cfg: &ShumConfig,
+    test_qnum: u16,
+    opts: &TestPresetsOptions,
+    layout_base: &PathLayout,
+) -> Option<String> {
+    for preset_id in [cfg.zapret.preset.as_str(), "alt12", "general", "alt11"] {
+        let tcfg = build_isolated_test_config(cfg, preset_id, test_qnum, &opts.test_run_dir);
+        let Ok(plan) = PresetCompiler::compile(&tcfg, layout_base) else {
+            continue;
+        };
+        let conf_path = opts.test_run_dir.join("nfqws2.conf");
+        if atomic_write(&conf_path, plan.conf_content.as_bytes()).is_err() {
+            continue;
+        }
+        let Ok(_proc) = spawn_nfqws2(&opts.nfqws2_bin, &conf_path, test_qnum) else {
+            continue;
+        };
+        let watch_target = ProbeTargetSpec {
+            id: "yt-watch".to_string(),
+            label: "Watch".to_string(),
+            host: "www.youtube.com".to_string(),
+            path: "/watch?v=dQw4w9WgXcQ".to_string(),
+        };
+        let (res, body) = probe_https(connector, &watch_target, None, Duration::from_millis(4500)).await;
+        if res.ok {
+            if let Some(html) = body {
+                if let Some(cdn) = extract_googlevideo_host(&html) {
+                    return Some(cdn);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<TestRunReport> {
+    validate_config(cfg)?;
+    fs::create_dir_all(&opts.test_run_dir)?;
+    let layout = PathLayout::from_config(&cfg.global);
+    ListManager::new(&layout.lists_dir).ensure_defaults()?;
+    shum_core::ensure_bin_assets(
+        &layout.bin_dir,
+        &cfg.zapret.discord_udp_fake,
+        &cfg.zapret.game_udp_fake,
+    )?;
+
+    let test_qnum = if cfg.zapret.qnum == 201 { 202 } else { 201 };
+    let nft_rules = render_test_nft(test_qnum, cfg.zapret.fwmark, TEST_PROBE_MARK);
+    let _nft_guard = NftGuard::install(&nft_rules, &opts.test_run_dir.join("shum_test.nft"))?;
+
+    let all_presets = PresetCatalog::all();
+    let presets: Vec<_> = match &opts.preset_filter {
+        Some(filter) => all_presets
+            .iter()
+            .filter(|p| filter.iter().any(|f| f.eq_ignore_ascii_case(p.id)))
+            .collect(),
+        None => all_presets.iter().collect(),
+    };
+    if presets.is_empty() {
+        anyhow::bail!("no matching presets selected for testing");
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let connector = Arc::new(make_tls_connector()?);
+    let mut targets = default_targets();
+
+    let mut report = TestRunReport {
+        state: "running".to_string(),
+        ok: true,
+        completed: 0,
+        total: presets.len(),
+        current_preset: Some("discovering CDN".to_string()),
+        current_active_preset: cfg.zapret.preset.clone(),
+        targets: targets.clone(),
+        top3: Vec::new(),
+        results: Vec::new(),
+        error: None,
+    };
+    write_state(opts.state_file.as_deref(), &report);
+
+    rt.block_on(async {
+        if let Some(cdn) = discover_live_cdn(&connector, cfg, test_qnum, opts, &layout).await {
+            if let Some(slot) = targets.iter_mut().find(|t| t.id == "googlevideo") {
+                slot.host = cdn;
+            }
+        }
+        report.targets = targets.clone();
+
+        // Pre-resolve target IPs once so every preset tests identical endpoints cleanly.
+        let mut resolved_addrs: Vec<Option<SocketAddr>> = Vec::with_capacity(targets.len());
+        for t in &targets {
+            resolved_addrs.push(resolve_v4_or_any(&t.host).await.ok());
+        }
+
+        let probe_timeout = Duration::from_millis(opts.timeout_ms.max(1000));
+        let mut results: Vec<PresetTestResult> = Vec::with_capacity(presets.len());
+
+        for preset in &presets {
+            report.current_preset = Some(preset.id.to_string());
+            write_state(opts.state_file.as_deref(), &report);
+
+            let tcfg = build_isolated_test_config(cfg, preset.id, test_qnum, &opts.test_run_dir);
+            let mut target_results = Vec::new();
+            let mut preset_err = None;
+
+            match PresetCompiler::compile(&tcfg, &layout) {
+                Ok(plan) => {
+                    let conf_path = opts.test_run_dir.join("nfqws2.conf");
+                    if let Err(e) = atomic_write(&conf_path, plan.conf_content.as_bytes()) {
+                        preset_err = Some(e.to_string());
+                    } else {
+                        match spawn_nfqws2(&opts.nfqws2_bin, &conf_path, test_qnum) {
+                            Ok(_proc_guard) => {
+                                let mut set = JoinSet::new();
+                                for (idx, (tgt, addr)) in targets.iter().zip(resolved_addrs.iter()).enumerate() {
+                                    let c = connector.clone();
+                                    let t = tgt.clone();
+                                    let a = *addr;
+                                    set.spawn(async move {
+                                        let (r, _) = probe_https(&c, &t, a, probe_timeout).await;
+                                        (idx, r)
+                                    });
+                                }
+                                let mut ordered: Vec<Option<TargetProbeResult>> = vec![None; targets.len()];
+                                while let Some(joined) = set.join_next().await {
+                                    if let Ok((idx, r)) = joined {
+                                        ordered[idx] = Some(r);
+                                    }
+                                }
+                                for item in ordered.into_iter().flatten() {
+                                    target_results.push(item);
+                                }
+                            }
+                            Err(e) => preset_err = Some(e.to_string()),
+                        }
+                    }
+                }
+                Err(e) => preset_err = Some(e.to_string()),
+            }
+
+            let passed = target_results.iter().filter(|r| r.ok).count();
+            let sum_lat: u64 = target_results
+                .iter()
+                .filter(|r| r.ok)
+                .map(|r| r.latency_ms)
+                .sum();
+            let avg_latency_ms = if passed > 0 { sum_lat / (passed as u64) } else { 0 };
+
+            results.push(PresetTestResult {
+                id: preset.id.to_string(),
+                name: preset.name.to_string(),
+                description: preset.description.to_string(),
+                rank: 0,
+                passed,
+                total: targets.len(),
+                avg_latency_ms,
+                targets: target_results,
+                error: preset_err,
+            });
+
+            let mut sorted = results.clone();
+            let top3 = rank_results(&mut sorted, &cfg.zapret.preset);
+            report.completed = results.len();
+            report.results = sorted;
+            report.top3 = top3;
+            write_state(opts.state_file.as_deref(), &report);
+        }
+    });
+
+    report.state = "done".to_string();
+    report.current_preset = None;
+    write_state(opts.state_file.as_deref(), &report);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_results_prefers_higher_passed_then_lower_latency() {
+        let make = |id: &str, passed: usize, lat: u64| PresetTestResult {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            rank: 0,
+            passed,
+            total: 6,
+            avg_latency_ms: lat,
+            targets: Vec::new(),
+            error: None,
+        };
+        let mut list = vec![
+            make("alt11", 4, 150),
+            make("alt12", 6, 420),
+            make("general", 6, 180),
+            make("exp", 5, 110),
+            make("alt13", 0, 0),
+        ];
+        let top3 = rank_results(&mut list, "alt11");
+        assert_eq!(top3.len(), 3);
+        assert_eq!(top3[0].id, "general");
+        assert_eq!(top3[0].rank, 1);
+        assert_eq!(top3[1].id, "alt12");
+        assert_eq!(top3[1].rank, 2);
+        assert_eq!(top3[2].id, "exp");
+        assert_eq!(top3[2].rank, 3);
+    }
+
+    #[test]
+    fn extract_googlevideo_host_finds_rr_cdn() {
+        let html = r#"foo "url":"https://rr4---sn-jvhnu5g-n8ve7.googlevideo.com/videoplayback?expire=1""#;
+        assert_eq!(
+            extract_googlevideo_host(html).as_deref(),
+            Some("rr4---sn-jvhnu5g-n8ve7.googlevideo.com")
+        );
+        assert_eq!(extract_googlevideo_host("no cdn here"), None);
+    }
+
+    #[test]
+    fn render_test_nft_uses_isolated_queue_and_bypass_mark() {
+        let nft = render_test_nft(201, 0x4000_0000, TEST_PROBE_MARK);
+        assert!(nft.contains("table inet shum_test"));
+        assert!(nft.contains("queue num 201 bypass"));
+        assert!(nft.contains("0x40000000"));
+        assert!(nft.contains("0x10000000"));
+    }
+
+    #[test]
+    fn build_isolated_test_config_overrides_qnum_and_disables_game_filter() {
+        let cfg = ShumConfig::default();
+        let test_cfg = build_isolated_test_config(&cfg, "alt12", 201, Path::new("/var/run/shum-test"));
+        assert_eq!(test_cfg.zapret.preset, "alt12");
+        assert_eq!(test_cfg.zapret.qnum, 201);
+        assert_eq!(test_cfg.zapret.game_filter, GameFilterMode::Disabled);
+        assert!(!test_cfg.tg_proxy.transparent_enabled);
+    }
+}

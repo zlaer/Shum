@@ -59,6 +59,17 @@ async fn main() -> Result<()> {
 
     let layout = shumd::layout_for(&cfg);
     let cancel = CancellationToken::new();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    #[cfg(unix)]
+    let (mut terminate, mut hangup) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::terminate()).context("register SIGTERM handler")?,
+            signal(SignalKind::hangup()).context("register SIGHUP handler")?,
+        )
+    };
+
     let metrics = Arc::new(TgProxyMetrics::default());
     let proxy = if cfg.tg_proxy.transparent_enabled || cfg.tg_proxy.explicit_enabled {
         Some(
@@ -72,6 +83,7 @@ async fn main() -> Result<()> {
 
     let nfqws2_pid = Arc::new(AtomicU32::new(0));
     let mut supervisor = None;
+    let mut shutting_down = false;
     if cfg.zapret.enabled && !args.tg_proxy_only {
         let plan = shumd::compile_plan(&cfg)?;
         let executable = std::env::var_os("SHUM_NFQWS2")
@@ -88,20 +100,58 @@ async fn main() -> Result<()> {
         // Do not install queue rules until nfqws2 is demonstrably running:
         // a queued packet without a live queue handler is dropped by nftables,
         // which would take the whole LAN offline.
-        match tokio::time::timeout(Duration::from_secs(8), ready_rx).await {
-            Ok(Ok(())) => {}
-            _ => {
-                warn!("nfqws2 did not become healthy; removing firewall rules");
-                cancel.cancel();
-                if let Some(handle) = proxy {
-                    handle.join().await;
+        let deadline = tokio::time::sleep(Duration::from_secs(8));
+        tokio::pin!(deadline);
+        tokio::pin!(ready_rx);
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                res = &mut ready_rx => {
+                    if res.is_err() {
+                        warn!("nfqws2 supervisor closed before becoming healthy");
+                        shutting_down = true;
+                    }
                 }
-                if let Some(task) = supervisor {
-                    let _ = task.await;
+                _ = &mut deadline => {
+                    warn!("nfqws2 did not become healthy; removing firewall rules");
+                    shutting_down = true;
                 }
-                remove_managed_nft();
-                anyhow::bail!("nfqws2 failed to start; firewall rules were not applied");
+                _ = &mut ctrl_c => { shutting_down = true; }
+                _ = terminate.recv() => { info!("received SIGTERM during startup; shutting down"); shutting_down = true; }
+                _ = hangup.recv() => { info!("received SIGHUP during startup; shutting down"); shutting_down = true; }
             }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                res = &mut ready_rx => {
+                    if res.is_err() {
+                        warn!("nfqws2 supervisor closed before becoming healthy");
+                        shutting_down = true;
+                    }
+                }
+                _ = &mut deadline => {
+                    warn!("nfqws2 did not become healthy; removing firewall rules");
+                    shutting_down = true;
+                }
+                _ = &mut ctrl_c => { shutting_down = true; }
+            }
+        }
+        if shutting_down {
+            cancel.cancel();
+            if let Some(handle) = proxy {
+                handle.join().await;
+            }
+            if let Some(task) = supervisor {
+                let _ = task.await;
+            }
+            remove_managed_nft();
+            let stopped = shumd::DaemonStatus::stopped(&cfg);
+            let _ = shumd::atomic_write(
+                &layout.run_dir.join("status.json"),
+                serde_json::to_string_pretty(&stopped)?.as_bytes(),
+            );
+            anyhow::bail!("nfqws2 startup aborted or failed; firewall rules were not applied");
         }
     } else if !args.tg_proxy_only {
         if let Err(error) = apply_nft(&nft_path) {
@@ -128,13 +178,8 @@ async fn main() -> Result<()> {
     let mut last_log = String::new();
     write_recent_logs(&metrics, &layout.run_dir, Some(&mut last_log))?;
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate()).context("register SIGTERM handler")?;
-        let mut hangup = signal(SignalKind::hangup()).context("register SIGHUP handler")?;
         loop {
             tokio::select! {
                 result = &mut ctrl_c => {
@@ -214,6 +259,15 @@ async fn supervise_nfqws2(
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {

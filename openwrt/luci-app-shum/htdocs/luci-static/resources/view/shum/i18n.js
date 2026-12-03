@@ -77,7 +77,6 @@ const dicts = {
 		'update is taking too long, check the Logs tab': 'обновление слишком долгое, проверьте вкладку «Логи»',
 
 		'Uninstall Shum': 'Удалить Shum',
-		'Danger zone': 'Опасная зона',
 		'Completely remove shum, luci-app-shum, firewall rules, lists, and /etc/config/shum.': 'Полное удаление shum, luci-app-shum, правил файрвола, списков и /etc/config/shum.',
 		'Confirm full removal? This deletes shum, luci-app-shum, firewall rules, custom lists, and /etc/config/shum.': 'Подтвердить полное удаление? Будут удалены пакеты, правила файрвола, списки и /etc/config/shum.',
 		'Confirm uninstall': 'Подтвердить удаление',
@@ -149,7 +148,34 @@ const dicts = {
 		'Log output': 'Журнал',
 		'lines': 'строк',
 		'No log entries': 'Записей нет',
-		'Loading...': 'Загрузка...'
+		'Loading...': 'Загрузка...',
+
+		'Preset Auto-Tester': 'Автотест пресетов',
+		'Tests all 22 nfqws2 strategies in an isolated queue without breaking active connections and ranks the top 3 configs.': 'Тестирует все 22 стратегии nfqws2 в изолированной очереди без обрыва текущих соединений и выбирает 3 лучших конфига.',
+		'Current preset: ': 'Текущий пресет: ',
+		'Ready': 'Готов',
+		'Testing': 'Тестируется',
+		'Failed': 'Ошибка',
+		'Start test': 'Запустить тест',
+		'Testing...': 'Тестирование...',
+		'Starting test...': 'Запуск теста...',
+		'Click Start test to benchmark all presets against YouTube, Video CDN, and Discord.': 'Нажмите «Запустить тест» для проверки всех пресетов на YouTube, видео-CDN и Discord.',
+		'Discovering CDN...': 'Поиск узла видео-CDN...',
+		'Testing preset ': 'Тестируется пресет ',
+		'Test completed: ': 'Тест завершён: ',
+		' presets checked': ' пресетов проверено',
+		'Top 3 Best Configs': 'Топ-3 лучших конфига',
+		'All Tested Presets': 'Все проверенные пресеты',
+		'Average latency': 'Средний отклик',
+		'Score': 'Доступность',
+		'Targets': 'Цели',
+		'Apply preset': 'Применить',
+		'Applied': 'Применён',
+		'Applying...': 'Применение...',
+		'Active preset': 'Активный',
+		'Rank': 'Место',
+		'ms': 'мс',
+		'timeout': 'таймаут'
 	},
 	en: {}
 };

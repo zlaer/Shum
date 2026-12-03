@@ -34,5 +34,11 @@
     "order": 50,
     "action": { "type": "view", "path": "shum/logs" },
     "depends": { "acl": ["luci-app-shum"] }
+  },
+  "admin/services/shum/tester": {
+    "title": "Tester",
+    "order": 60,
+    "action": { "type": "view", "path": "shum/tester" },
+    "depends": { "acl": ["luci-app-shum"] }
   }
 }

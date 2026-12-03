@@ -46,7 +46,7 @@ from lib.framework import (
 # Authoritative Contracts & Constants
 # ---------------------------------------------------------------------------
 
-LUCI_VIEWS: tuple[str, ...] = ("overview.js", "status.js", "settings.js", "lists.js", "logs.js")
+LUCI_VIEWS: tuple[str, ...] = ("overview.js", "status.js", "settings.js", "lists.js", "logs.js", "tester.js")
 
 RPCD_METHODS: tuple[str, ...] = (
     "list",
@@ -60,10 +60,12 @@ RPCD_METHODS: tuple[str, ...] = (
     "check_update",
     "update",
     "update_status",
+    "test_presets",
+    "test_status",
 )
 
-RPCD_READ_METHODS: tuple[str, ...] = ("status", "presets", "get_list", "logs", "version", "check_update", "update_status")
-RPCD_WRITE_METHODS: tuple[str, ...] = ("save_list", "action", "update")
+RPCD_READ_METHODS: tuple[str, ...] = ("status", "presets", "get_list", "logs", "version", "check_update", "update_status", "test_status")
+RPCD_WRITE_METHODS: tuple[str, ...] = ("save_list", "action", "update", "test_presets")
 RPCD_ACTION_OPS: tuple[str, ...] = ("start", "stop", "restart", "reload", "apply")
 
 VALID_LIST_NAMES: tuple[str, ...] = (
@@ -566,6 +568,28 @@ def _handle_ubus_call(rpc_state: dict[str, Any], payload: Any) -> dict[str, Any]
             }
             rpc_state["update_state"] = done
             rpc_state.pop("update_job", None)
+            return {"jsonrpc": "2.0", "id": req_id, "result": [0, done]}
+        if fn == "test_presets":
+            rpc_state["test_job"] = {"polls": 0}
+            return {"jsonrpc": "2.0", "id": req_id, "result": [0, {"ok": True, "started": True, "state": "starting"}]}
+        if fn == "test_status":
+            job = rpc_state.get("test_job")
+            if not job:
+                st = rpc_state.get("test_state")
+                if st:
+                    return {"jsonrpc": "2.0", "id": req_id, "result": [0, dict(st, running=False)]}
+                return {"jsonrpc": "2.0", "id": req_id, "result": [0, {"ok": True, "state": "idle", "running": False, "completed": 0, "total": 0, "top3": [], "results": []}]}
+            job["polls"] += 1
+            sample_top = [
+                {"id": "alt12", "name": "general (ALT12)", "rank": 1, "passed": 6, "total": 6, "avg_latency_ms": 110, "targets": [{"id": "youtube", "label": "YouTube", "host": "www.youtube.com", "ok": True, "status_code": 204, "latency_ms": 95}]},
+                {"id": "general", "name": "general", "rank": 2, "passed": 5, "total": 6, "avg_latency_ms": 150, "targets": []},
+                {"id": "alt11", "name": "general (ALT11)", "rank": 3, "passed": 4, "total": 6, "avg_latency_ms": 240, "targets": []},
+            ]
+            if job["polls"] < 2:
+                return {"jsonrpc": "2.0", "id": req_id, "result": [0, {"ok": True, "state": "running", "running": True, "completed": 1, "total": 3, "current_preset": "alt12", "top3": sample_top[:1], "results": sample_top[:1]}]}
+            done = {"ok": True, "state": "done", "running": False, "completed": 3, "total": 3, "current_active_preset": "alt11", "top3": sample_top, "results": sample_top}
+            rpc_state["test_state"] = done
+            rpc_state.pop("test_job", None)
             return {"jsonrpc": "2.0", "id": req_id, "result": [0, done]}
 
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method {obj}.{fn} not found"}}

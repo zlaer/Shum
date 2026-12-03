@@ -10,6 +10,8 @@ use shum_core::{
     PresetCompiler, ShumConfig,
 };
 
+pub mod tester;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn default_version() -> String {

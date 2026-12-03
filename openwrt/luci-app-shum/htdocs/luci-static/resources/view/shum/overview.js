@@ -426,8 +426,7 @@ return view.extend({
 		const uninstallCard = E('div', { 'class': 'shum-card shum-card-danger' }, [
 			E('div', {}, [
 				E('div', { 'class': 'shum-card-head' }, [
-					E('h4', { 'class': 'shum-card-title' }, tr('Uninstall Shum')),
-					E('span', { 'class': 'shum-pill shum-pill-off' }, tr('Danger zone'))
+					E('h4', { 'class': 'shum-card-title' }, tr('Uninstall Shum'))
 				]),
 				E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.5rem;' }, tr('Completely remove shum, luci-app-shum, firewall rules, lists, and /etc/config/shum.'))
 			]),

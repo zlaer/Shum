@@ -83,6 +83,18 @@ dist/SHA256SUMS
 
 ## Установка на роутер
 
+### Быстрая установка одной командой по SSH
+
+Выполните на роутере OpenWrt (`aarch64_cortex-a53`):
+
+```sh
+wget -qO- https://raw.githubusercontent.com/zlaer/Shum/master/scripts/install.sh | sh
+```
+
+Скрипт [scripts/install.sh](scripts/install.sh) сам определяет `apk` / `opkg`, ставит зависимости (`nftables`, `kmod-nft-queue`, `kmod-nft-nat`), скачивает последний релиз с GitHub, проверяет `SHA256SUMS`, ставит `shum` + `luci-app-shum` (при наличии LuCI) и сохраняет существующий конфиг `/etc/config/shum`. Для конкретной версии добавьте `SHUM_VERSION=0.4.0 sh` (через загрузку файла или `export SHUM_VERSION=0.4.0`).
+
+### Ручная установка
+
 Готовые `.apk` и `.ipk` файлы прикреплены в [GitHub Releases](https://github.com/zlaer/Shum/releases). Скачайте пакеты для `aarch64_cortex-a53` и сверьте контрольные суммы по `SHA256SUMS`.
 
 **OpenWrt 25.12+ (`apk`):**
