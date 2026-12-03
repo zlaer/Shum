@@ -9,6 +9,16 @@ Shum — сервис управления обходом DPI в стиле [zap
 
 Telegram-прокси принимает raw obfuscated2 и обычный MTProto от клиентов в LAN (включая медиа-DC) и пускает трафик через 4-уровневую цепочку транспортов без внешних воркеров: прямой пул WebSocket с domain fronting (`sprinthost.ru`), мультиплексирование Cloudflare HTTP/2 `/api`, балансировщик Cloudflare WebSocket (`*.co.uk`) и прямой TCP-резерв. Сокеты в пуле проверяются перед переиспользованием и поддерживаются пингами WebSocket, а при простое переподключение откладывается до следующих клиентских данных. Также поддерживается явный режим MTProto (`dd` и Fake-TLS `ee`).
 
+### Быстрая установка одной командой по SSH
+
+Выполните на роутере OpenWrt (`aarch64_cortex-a53`):
+
+```sh
+wget -qO- https://raw.githubusercontent.com/zlaer/Shum/master/scripts/install.sh | sh
+```
+
+Скрипт [scripts/install.sh](scripts/install.sh) сам определяет `apk` / `opkg`, ставит зависимости (`nftables`, `kmod-nft-queue`, `kmod-nft-nat`), скачивает последний релиз с GitHub, проверяет `SHA256SUMS`, ставит `shum` + `luci-app-shum` (при наличии LuCI) и сохраняет существующий конфиг `/etc/config/shum`. Для конкретной версии добавьте `SHUM_VERSION=0.4.1 sh` (через загрузку файла или `export SHUM_VERSION=0.4.1`).
+
 ## Возможности
 
 - **22 стратегии обхода DPI**, портированные из [flowseal/zapret-discord-youtube](https://github.com/flowseal/zapret-discord-youtube) (`general`, `ALT` … `ALT13`, `EXP`, Fake-TLS AUTO, SIMPLE FAKE).
@@ -82,16 +92,6 @@ dist/SHA256SUMS
 На Linux те же пакеты можно собрать через `scripts/build-all.sh` либо OpenWrt SDK с `openwrt/shum/Makefile` и `openwrt/luci-app-shum/Makefile`.
 
 ## Установка на роутер
-
-### Быстрая установка одной командой по SSH
-
-Выполните на роутере OpenWrt (`aarch64_cortex-a53`):
-
-```sh
-wget -qO- https://raw.githubusercontent.com/zlaer/Shum/master/scripts/install.sh | sh
-```
-
-Скрипт [scripts/install.sh](scripts/install.sh) сам определяет `apk` / `opkg`, ставит зависимости (`nftables`, `kmod-nft-queue`, `kmod-nft-nat`), скачивает последний релиз с GitHub, проверяет `SHA256SUMS`, ставит `shum` + `luci-app-shum` (при наличии LuCI) и сохраняет существующий конфиг `/etc/config/shum`. Для конкретной версии добавьте `SHUM_VERSION=0.4.1 sh` (через загрузку файла или `export SHUM_VERSION=0.4.1`).
 
 ### Ручная установка
 
