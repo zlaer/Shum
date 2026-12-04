@@ -100,16 +100,16 @@ dist/SHA256SUMS
 **OpenWrt 25.12+ (`apk`):**
 
 ```sh
-scp dist/aarch64/shum-0.4.2-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
-scp dist/aarch64/luci-app-shum-0.4.2-all.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/shum-0.4.3-aarch64_cortex-a53.apk root@192.168.1.1:/tmp/
+scp dist/aarch64/luci-app-shum-0.4.3-all.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
-apk add --allow-untrusted /tmp/shum-0.4.2-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.4.2-all.apk
+apk add --allow-untrusted /tmp/shum-0.4.3-aarch64_cortex-a53.apk /tmp/luci-app-shum-0.4.3-all.apk
 ```
 
 **OpenWrt с `opkg` (`.ipk`):**
 
 ```sh
-opkg install shum-0.4.2-aarch64_cortex-a53.ipk luci-app-shum-0.4.2-aarch64_cortex-a53.ipk
+opkg install shum-0.4.3-aarch64_cortex-a53.ipk luci-app-shum-0.4.3-aarch64_cortex-a53.ipk
 ```
 
 Пакеты **не подписаны** (`--allow-untrusted`). Поддерживаются архитектуры `aarch64_cortex-a53`, `x86_64` и `arm_cortex-a7_neon-vfpv4` (скрипт установки и `shum-update` определяют архитектуру автоматически). `/usr/bin/shumctl` работает как multicall-обёртка над `/usr/bin/shumd ctl` для экономии flash-памяти роутера.

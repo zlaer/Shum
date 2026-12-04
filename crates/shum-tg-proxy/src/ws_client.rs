@@ -125,23 +125,25 @@ impl TlsContexts {
         let roots = Arc::new(roots);
         let provider = Arc::new(rustls::crypto::ring::default_provider());
 
-        let ws_verified = ClientConfig::builder_with_provider(provider.clone())
+        let mut ws_verified = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| TgProxyError::Tls(e.to_string()))?
             .with_root_certificates((*roots).clone())
             .with_no_client_auth();
+        ws_verified.resumption = rustls::client::Resumption::in_memory_sessions(512);
 
         let no_host_verifier = Arc::new(NoHostnameCheckVerifier {
             roots: roots.clone(),
             provider: provider.clone(),
         });
 
-        let ws_no_hostname = ClientConfig::builder_with_provider(provider.clone())
+        let mut ws_no_hostname = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| TgProxyError::Tls(e.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(no_host_verifier.clone())
             .with_no_client_auth();
+        ws_no_hostname.resumption = rustls::client::Resumption::in_memory_sessions(512);
 
         let mut h2_verified = ws_verified.clone();
         h2_verified.alpn_protocols = vec![b"h2".to_vec()];
@@ -428,6 +430,17 @@ impl WsWriter {
         self.send_frame(OP_BINARY, data).await
     }
 
+    pub async fn send_binary_batch(&mut self, frames: &[Vec<u8>]) -> Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        for frame in frames {
+            self.write_frame_buffered(OP_BINARY, frame).await?;
+        }
+        self.inner.flush().await?;
+        Ok(())
+    }
+
     pub async fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
         self.send_frame(OP_PONG, payload).await
     }
@@ -455,7 +468,7 @@ impl WsWriter {
         let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.inner.shutdown()).await;
     }
 
-    async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+    async fn write_frame_buffered(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
         let len = payload.len();
         self.scratch.clear();
         self.scratch.reserve(14 + len);
@@ -477,12 +490,23 @@ impl WsWriter {
 
         let base = self.scratch.len();
         self.scratch.extend_from_slice(payload);
-        for (i, b) in self.scratch[base..].iter_mut().enumerate() {
-            *b ^= mask[i & 3];
+        let mask_u32 = u32::from_ne_bytes(mask);
+        let mut chunks = self.scratch[base..].chunks_exact_mut(4);
+        for chunk in chunks.by_ref() {
+            let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ mask_u32;
+            chunk.copy_from_slice(&word.to_ne_bytes());
+        }
+        for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+            *b ^= mask[i];
         }
 
-        // Write header + masked payload together so one frame becomes one TLS record/syscall.
+        // Write header + masked payload together so one frame becomes one record/write.
         self.inner.write_all(&self.scratch).await?;
+        Ok(())
+    }
+
+    async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+        self.write_frame_buffered(opcode, payload).await?;
         self.inner.flush().await?;
         Ok(())
     }
@@ -922,5 +946,74 @@ mod tests {
             }
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_send_binary_batch_masks_multiple_frames_including_tail_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let mut total = 0;
+            loop {
+                let n = sock.read(&mut req[total..]).await.unwrap();
+                total += n;
+                if req[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let mut hdr = [0u8; 6];
+                sock.read_exact(&mut hdr).await.unwrap();
+                let len = (hdr[1] & 0x7F) as usize;
+                let mask = [hdr[2], hdr[3], hdr[4], hdr[5]];
+                let mut payload = vec![0u8; len];
+                sock.read_exact(&mut payload).await.unwrap();
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i & 3];
+                }
+                received.push(payload);
+            }
+            received
+        });
+
+        let connector = Socket2OutboundConnector::default();
+        let tls = TlsContexts::new(&[]).unwrap();
+        let ws = RawWebSocket::connect(
+            &connector,
+            &tls,
+            WsConnectParams {
+                target_host: "127.0.0.1",
+                target_port: addr.port(),
+                host_header: "kws2.web.telegram.org",
+                path: "/apiws",
+                sni: None,
+                secure: false,
+                check_hostname: false,
+                bypass_mark: 0,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (_, writer) = ws.split();
+        {
+            let mut w = writer.lock().await;
+            w.send_binary_batch(&[b"1234567".to_vec(), b"ab".to_vec()])
+                .await
+                .unwrap();
+        }
+        let got = srv.await.unwrap();
+        assert_eq!(got, vec![b"1234567".to_vec(), b"ab".to_vec()]);
     }
 }

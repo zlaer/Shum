@@ -35,7 +35,11 @@ fn main() -> Result<()> {
     if let Some(ctl_args) = resolve_ctl_args(&raw_args) {
         return shumd::ctl::run_from_args(ctl_args);
     }
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()?
         .block_on(async_main(raw_args))
@@ -159,7 +163,7 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
             let stopped = shumd::DaemonStatus::stopped(&cfg);
             let _ = shumd::atomic_write(
                 &layout.run_dir.join("status.json"),
-                serde_json::to_string_pretty(&stopped)?.as_bytes(),
+                serde_json::to_string(&stopped)?.as_bytes(),
             );
             anyhow::bail!("nfqws2 startup aborted or failed; firewall rules were not applied");
         }
@@ -186,7 +190,7 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
     let mut last_stats_key = (metrics.stats_seq(), nfqws2_pid.load(Ordering::Relaxed));
     shumd::atomic_write(
         &layout.run_dir.join("status.json"),
-        serde_json::to_string_pretty(&status)?.as_bytes(),
+        serde_json::to_string(&status)?.as_bytes(),
     )?;
     let mut last_log_seq = 0u64;
     write_recent_logs(&metrics, &layout.run_dir, Some(&mut last_log_seq))?;
@@ -257,7 +261,7 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
     let stopped = shumd::DaemonStatus::stopped(&cfg);
     shumd::atomic_write(
         &layout.run_dir.join("status.json"),
-        serde_json::to_string_pretty(&stopped)?.as_bytes(),
+        serde_json::to_string(&stopped)?.as_bytes(),
     )?;
     write_recent_logs(&metrics, &layout.run_dir, None)?;
     Ok(())
@@ -427,7 +431,7 @@ fn refresh_status(
         status.nfqws2_running = cur_pid != 0;
         status.nfqws2_pid = (cur_pid != 0).then_some(cur_pid);
         status.tg_stats = serde_json::to_value(metrics.snapshot())?;
-        let serialized = serde_json::to_string_pretty(status)?;
+        let serialized = serde_json::to_string(status)?;
         shumd::atomic_write(&run_dir.join("status.json"), serialized.as_bytes())?;
         *last_stats_key = stats_key;
     }
@@ -447,17 +451,19 @@ fn write_recent_logs(
             return Ok(());
         }
     }
-    let text = metrics
-        .recent_logs(1024)
-        .into_iter()
-        .map(|entry| {
-            format!(
-                "{} {} [{}] {}",
-                entry.timestamp_ms, entry.level, entry.target, entry.message
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let entries = metrics.recent_logs(1024);
+    let mut text = String::with_capacity(entries.len() * 64);
+    for (idx, entry) in entries.iter().enumerate() {
+        use std::fmt::Write as _;
+        if idx > 0 {
+            text.push('\n');
+        }
+        let _ = write!(
+            text,
+            "{} {} [{}] {}",
+            entry.timestamp_ms, entry.level, entry.target, entry.message
+        );
+    }
     if let Some(prev) = last_log_seq {
         *prev = cur_seq;
     }

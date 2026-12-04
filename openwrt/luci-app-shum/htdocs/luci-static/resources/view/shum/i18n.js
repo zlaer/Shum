@@ -200,7 +200,12 @@ const dicts = {
 		'Select a .json backup file first.': 'Сначала выберите .json файл бэкапа.',
 		'Update lists & tg-cidrs': 'Обновить списки и tg-cidrs',
 		'Updating lists from upstream...': 'Обновление списков из upstream...',
-		'Lists updated: ': 'Списков обновлено: '
+		'Lists updated: ': 'Списков обновлено: ',
+		'Media boost mode': 'Ускорение загрузки медиа Telegram',
+		'Controls parallel HTTP/2 media lanes, pipelining depth, and socket buffers for Telegram downloads.': 'Управляет числом параллельных H2-каналов, глубиной пайплайна и размером буферов для скачивания медиа в Telegram.',
+		'Economy (low RAM)': 'Экономный (минимум RAM)',
+		'Balanced (recommended)': 'Сбалансированный (рекомендуется)',
+		'Extreme (max speed)': 'Экстремальный (максимум скорости)'
 	},
 	en: {}
 };

@@ -85,6 +85,12 @@ pub fn render_nft(cfg: &ShumConfig) -> Result<String> {
                 cfg.zapret.fwmark
             ));
         }
+        if cfg.zapret.nfq_packet_cutoff > 0 {
+            out.push_str(&format!(
+                "    ct original packets > {} return comment \"skip userspace queue for established flows\"\n",
+                cfg.zapret.nfq_packet_cutoff
+            ));
+        }
         if !plan.nft_ports.tcp_ports.is_empty() {
             out.push_str(&format!(
                 "    meta mark != 0x{:08x} tcp dport {{ {} }} queue num {} bypass\n",
@@ -110,6 +116,17 @@ pub fn render_nft(cfg: &ShumConfig) -> Result<String> {
                 out.push_str(&format!(
                     "    meta mark 0x{:08x} return comment \"flow offload exemption\"\n",
                     cfg.zapret.fwmark
+                ));
+            }
+            out.push_str(&format!(
+                "    meta mark != {{ 0x{:08x}, 0x{:08x} }} return comment \"fast-path non-shum local traffic\"\n",
+                tester::TEST_PROBE_MARK,
+                cfg.tg_proxy.bypass_mark
+            ));
+            if cfg.zapret.nfq_packet_cutoff > 0 {
+                out.push_str(&format!(
+                    "    ct original packets > {} return comment \"skip userspace queue for established flows\"\n",
+                    cfg.zapret.nfq_packet_cutoff
                 ));
             }
             out.push_str(&format!(
@@ -643,6 +660,12 @@ mod tests {
         assert!(nft.contains("type filter hook postrouting priority mangle; policy accept;"));
         assert!(nft.contains("meta mark 0x08000000 tcp dport"));
         assert!(nft.contains("meta mark 0x10000000 tcp dport"));
+        assert!(nft.contains("meta mark != { 0x10000000, 0x08000000 } return"));
+        assert!(nft.contains("ct original packets > 20 return"));
+
+        cfg.zapret.nfq_packet_cutoff = 0;
+        let nft_uncapped = render_nft(&cfg).unwrap();
+        assert!(!nft_uncapped.contains("ct original packets >"));
         // Standalone shum_tg nat + stale non-DNAT TCP reset guard + port 8443 + tg-cidrs.txt sync
         assert!(nft.contains("table inet shum_tg"));
         assert!(nft.contains("tcp dport { 80, 443, 5222, 8443 }"));

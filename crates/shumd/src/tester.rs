@@ -18,7 +18,16 @@ use tokio_rustls::TlsConnector;
 use crate::{atomic_write, validate_config};
 
 pub const TEST_PROBE_MARK: u32 = 0x1000_0000;
+const TEST_PROBE_MARK_ALT: u32 = 0x2000_0000;
 const TEST_TABLE_NAME: &str = "shum_test";
+const CDN_CACHE_TTL_SECS: u64 = 600;
+const MAX_TESTER_WORKERS: usize = 2;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CdnCacheEntry {
+    host: String,
+    ts_epoch_s: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeTargetSpec {
@@ -122,7 +131,7 @@ pub async fn probe_default_targets_async(timeout_ms: u64) -> Result<(usize, usiz
     for tgt in targets {
         let c = connector.clone();
         set.spawn(async move {
-            let (r, _) = probe_https(&c, &tgt, None, timeout).await;
+            let (r, _) = probe_https(&c, &tgt, None, 0, timeout).await;
             r.ok
         });
     }
@@ -219,10 +228,20 @@ pub fn default_targets() -> Vec<ProbeTargetSpec> {
     ]
 }
 
-pub fn render_test_nft(qnum: u16, fwmark: u32, probe_mark: u32) -> String {
+pub fn render_test_nft_workers(fwmark: u32, workers: &[(u16, u32)]) -> String {
+    let mut worker_rules = String::new();
+    for &(qnum, probe_mark) in workers {
+        worker_rules.push_str(&format!(
+            "    meta mark & 0x{probe_mark:08x} == 0x{probe_mark:08x} tcp dport {{ 80, 443, 8443 }} queue num {qnum} bypass\n"
+        ));
+    }
     format!(
-        "table inet {TEST_TABLE_NAME} {{\n  chain out {{\n    type filter hook postrouting priority mangle - 5; policy accept;\n    meta mark & 0x{fwmark:08x} == 0x{fwmark:08x} return\n    meta mark & 0x{probe_mark:08x} == 0x{probe_mark:08x} tcp dport {{ 80, 443, 8443 }} queue num {qnum} bypass\n  }}\n}}\n"
+        "table inet {TEST_TABLE_NAME} {{\n  chain out {{\n    type filter hook postrouting priority mangle - 5; policy accept;\n    meta mark & 0x{fwmark:08x} == 0x{fwmark:08x} return\n{worker_rules}  }}\n}}\n"
     )
+}
+
+pub fn render_test_nft(qnum: u16, fwmark: u32, probe_mark: u32) -> String {
+    render_test_nft_workers(fwmark, &[(qnum, probe_mark)])
 }
 
 pub fn build_isolated_test_config(base: &ShumConfig, preset_id: &str, test_qnum: u16, test_run_dir: &Path) -> ShumConfig {
@@ -354,15 +373,22 @@ async fn resolve_v4_or_any(host: &str) -> Result<SocketAddr> {
     fallback.with_context(|| format!("DNS returned no addresses for {host}"))
 }
 
-async fn connect_marked(addr: SocketAddr, timeout: Duration) -> Result<tokio::net::TcpStream> {
+async fn connect_marked(
+    addr: SocketAddr,
+    probe_mark: u32,
+    timeout: Duration,
+) -> Result<tokio::net::TcpStream> {
+    let _ = probe_mark;
     let sock = match addr.ip() {
         IpAddr::V4(_) => TcpSocket::new_v4()?,
         IpAddr::V6(_) => TcpSocket::new_v6()?,
     };
     #[cfg(target_os = "linux")]
-    socket2::SockRef::from(&sock)
-        .set_mark(TEST_PROBE_MARK)
-        .context("setting SO_MARK on probe socket")?;
+    if probe_mark != 0 {
+        socket2::SockRef::from(&sock)
+            .set_mark(probe_mark)
+            .context("setting SO_MARK on probe socket")?;
+    }
     let stream = tokio::time::timeout(timeout, sock.connect(addr))
         .await
         .context("TCP connect timed out")?
@@ -384,6 +410,7 @@ async fn probe_https(
     connector: &TlsConnector,
     target: &ProbeTargetSpec,
     addr: Option<SocketAddr>,
+    probe_mark: u32,
     timeout: Duration,
 ) -> (TargetProbeResult, Option<String>) {
     let started = Instant::now();
@@ -392,7 +419,7 @@ async fn probe_https(
             Some(a) => a,
             None => resolve_v4_or_any(&target.host).await?,
         };
-        let tcp = connect_marked(resolved, timeout).await?;
+        let tcp = connect_marked(resolved, probe_mark, timeout).await?;
         let sni = ServerName::try_from(target.host.clone())
             .map_err(|_| anyhow::anyhow!("invalid SNI {}", target.host))?;
         let mut tls = connector.connect(sni, tcp).await.context("TLS handshake failed")?;
@@ -580,19 +607,157 @@ fn spawn_nfqws2(bin: &Path, conf_path: &Path, qnum: u16) -> Result<ChildGuard> {
     Ok(guard)
 }
 
+fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_cached_cdn_at(path: &Path, now_epoch_s: u64) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let entry: CdnCacheEntry = serde_json::from_str(&raw).ok()?;
+    if entry.host.is_empty() || now_epoch_s.saturating_sub(entry.ts_epoch_s) > CDN_CACHE_TTL_SECS {
+        return None;
+    }
+    Some(entry.host)
+}
+
+fn save_cached_cdn_at(path: &Path, host: &str, now_epoch_s: u64) -> Result<()> {
+    let entry = CdnCacheEntry {
+        host: host.to_string(),
+        ts_epoch_s: now_epoch_s,
+    };
+    atomic_write(path, serde_json::to_string(&entry)?.as_bytes())
+}
+
+fn pick_test_workers(cfg: &ShumConfig, count: usize) -> Vec<(u16, u32)> {
+    let qnums: Vec<u16> = [201u16, 202, 203, 204]
+        .into_iter()
+        .filter(|&q| q != cfg.zapret.qnum)
+        .collect();
+    let used_mask = cfg.zapret.fwmark | cfg.tg_proxy.bypass_mark;
+    let marks: Vec<u32> = [
+        TEST_PROBE_MARK,
+        TEST_PROBE_MARK_ALT,
+        0x0800_0000,
+        0x0400_0000,
+        0x0200_0000,
+    ]
+    .into_iter()
+    .filter(|&m| (m & used_mask) == 0)
+    .collect();
+    (0..count)
+        .map(|i| {
+            let q = *qnums.get(i).unwrap_or(&(201 + i as u16));
+            let m = *marks
+                .get(i)
+                .unwrap_or(if i == 0 { &TEST_PROBE_MARK } else { &TEST_PROBE_MARK_ALT });
+            (q, m)
+        })
+        .collect()
+}
+
+async fn run_single_preset_worker(
+    cfg: &ShumConfig,
+    opts: &TestPresetsOptions,
+    layout: &PathLayout,
+    connector: &Arc<TlsConnector>,
+    targets: &[ProbeTargetSpec],
+    resolved_addrs: &[Option<SocketAddr>],
+    probe_timeout: Duration,
+    worker_idx: usize,
+    worker_qnum: u16,
+    worker_mark: u32,
+    preset: &shum_core::PresetInfo,
+) -> PresetTestResult {
+    let worker_dir = opts.test_run_dir.join(format!("worker-{worker_idx}"));
+    let mut target_results = Vec::new();
+    let mut preset_err = fs::create_dir_all(&worker_dir).err().map(|e| e.to_string());
+
+    if preset_err.is_none() {
+        let tcfg = build_isolated_test_config(cfg, preset.id, worker_qnum, &worker_dir);
+        match PresetCompiler::compile(&tcfg, layout) {
+            Ok(plan) => {
+                let conf_path = worker_dir.join("nfqws2.conf");
+                if let Err(e) = atomic_write(&conf_path, plan.conf_content.as_bytes()) {
+                    preset_err = Some(e.to_string());
+                } else {
+                    match spawn_nfqws2(&opts.nfqws2_bin, &conf_path, worker_qnum) {
+                        Ok(_proc_guard) => {
+                            let mut set = JoinSet::new();
+                            for (idx, (tgt, addr)) in
+                                targets.iter().zip(resolved_addrs.iter()).enumerate()
+                            {
+                                let c = connector.clone();
+                                let t = tgt.clone();
+                                let a = *addr;
+                                set.spawn(async move {
+                                    let (r, _) =
+                                        probe_https(&c, &t, a, worker_mark, probe_timeout).await;
+                                    (idx, r)
+                                });
+                            }
+                            let mut ordered: Vec<Option<TargetProbeResult>> =
+                                vec![None; targets.len()];
+                            while let Some(joined) = set.join_next().await {
+                                if let Ok((idx, r)) = joined {
+                                    ordered[idx] = Some(r);
+                                }
+                            }
+                            for item in ordered.into_iter().flatten() {
+                                target_results.push(item);
+                            }
+                        }
+                        Err(e) => preset_err = Some(e.to_string()),
+                    }
+                }
+            }
+            Err(e) => preset_err = Some(e.to_string()),
+        }
+    }
+
+    let passed = target_results.iter().filter(|r| r.ok).count();
+    let sum_lat: u64 = target_results
+        .iter()
+        .filter(|r| r.ok)
+        .map(|r| r.latency_ms)
+        .sum();
+    let avg_latency_ms = if passed > 0 {
+        sum_lat / (passed as u64)
+    } else {
+        0
+    };
+
+    PresetTestResult {
+        id: preset.id.to_string(),
+        name: preset.name.to_string(),
+        description: preset.description.to_string(),
+        rank: 0,
+        passed,
+        total: targets.len(),
+        avg_latency_ms,
+        targets: target_results,
+        error: preset_err,
+    }
+}
+
 async fn discover_live_cdn(
     connector: &TlsConnector,
     cfg: &ShumConfig,
     test_qnum: u16,
+    probe_mark: u32,
     opts: &TestPresetsOptions,
     layout_base: &PathLayout,
 ) -> Option<String> {
+    let worker_dir = opts.test_run_dir.join("worker-0");
+    let _ = fs::create_dir_all(&worker_dir);
     for preset_id in [cfg.zapret.preset.as_str(), "alt12", "general", "alt11"] {
-        let tcfg = build_isolated_test_config(cfg, preset_id, test_qnum, &opts.test_run_dir);
+        let tcfg = build_isolated_test_config(cfg, preset_id, test_qnum, &worker_dir);
         let Ok(plan) = PresetCompiler::compile(&tcfg, layout_base) else {
             continue;
         };
-        let conf_path = opts.test_run_dir.join("nfqws2.conf");
+        let conf_path = worker_dir.join("nfqws2.conf");
         if atomic_write(&conf_path, plan.conf_content.as_bytes()).is_err() {
             continue;
         }
@@ -605,7 +770,9 @@ async fn discover_live_cdn(
             host: "www.youtube.com".to_string(),
             path: "/watch?v=dQw4w9WgXcQ".to_string(),
         };
-        let (res, body) = probe_https(connector, &watch_target, None, Duration::from_millis(4500)).await;
+        let (res, body) =
+            probe_https(connector, &watch_target, None, probe_mark, Duration::from_millis(4500))
+                .await;
         if res.ok {
             if let Some(html) = body {
                 if let Some(cdn) = extract_googlevideo_host(&html) {
@@ -628,10 +795,6 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
         &cfg.zapret.game_udp_fake,
     )?;
 
-    let test_qnum = if cfg.zapret.qnum == 201 { 202 } else { 201 };
-    let nft_rules = render_test_nft(test_qnum, cfg.zapret.fwmark, TEST_PROBE_MARK);
-    let _nft_guard = NftGuard::install(&nft_rules, &opts.test_run_dir.join("shum_test.nft"))?;
-
     let all_presets = PresetCatalog::all();
     let presets: Vec<_> = match &opts.preset_filter {
         Some(filter) => all_presets
@@ -643,6 +806,12 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
     if presets.is_empty() {
         anyhow::bail!("no matching presets selected for testing");
     }
+
+    let worker_count = presets.len().min(MAX_TESTER_WORKERS);
+    let workers = pick_test_workers(cfg, worker_count);
+    let (primary_qnum, primary_mark) = workers[0];
+    let nft_rules = render_test_nft_workers(cfg.zapret.fwmark, &workers);
+    let _nft_guard = NftGuard::install(&nft_rules, &opts.test_run_dir.join("shum_test.nft"))?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -671,7 +840,27 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
     write_state(opts.state_file.as_deref(), &report);
 
     rt.block_on(async {
-        if let Some(cdn) = discover_live_cdn(&connector, cfg, test_qnum, opts, &layout).await {
+        let cdn_cache_path = opts.test_run_dir.join("cdn_cache.json");
+        let cached_cdn = load_cached_cdn_at(&cdn_cache_path, current_epoch_secs());
+        let resolved_cdn = match cached_cdn {
+            Some(cdn) => Some(cdn),
+            None => {
+                let discovered = discover_live_cdn(
+                    &connector,
+                    cfg,
+                    primary_qnum,
+                    primary_mark,
+                    opts,
+                    &layout,
+                )
+                .await;
+                if let Some(ref cdn) = discovered {
+                    let _ = save_cached_cdn_at(&cdn_cache_path, cdn, current_epoch_secs());
+                }
+                discovered
+            }
+        };
+        if let Some(cdn) = resolved_cdn {
             if let Some(slot) = targets.iter_mut().find(|t| t.id == "googlevideo") {
                 slot.host = cdn;
             }
@@ -694,76 +883,84 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
         let probe_timeout = Duration::from_millis(opts.timeout_ms.max(1000));
         let mut results: Vec<PresetTestResult> = Vec::with_capacity(presets.len());
 
-        for preset in &presets {
-            report.current_preset = Some(preset.id.to_string());
-            write_state(opts.state_file.as_deref(), &report);
-
-            let tcfg = build_isolated_test_config(cfg, preset.id, test_qnum, &opts.test_run_dir);
-            let mut target_results = Vec::new();
-            let mut preset_err = None;
-
-            match PresetCompiler::compile(&tcfg, &layout) {
-                Ok(plan) => {
-                    let conf_path = opts.test_run_dir.join("nfqws2.conf");
-                    if let Err(e) = atomic_write(&conf_path, plan.conf_content.as_bytes()) {
-                        preset_err = Some(e.to_string());
-                    } else {
-                        match spawn_nfqws2(&opts.nfqws2_bin, &conf_path, test_qnum) {
-                            Ok(_proc_guard) => {
-                                let mut set = JoinSet::new();
-                                for (idx, (tgt, addr)) in targets.iter().zip(resolved_addrs.iter()).enumerate() {
-                                    let c = connector.clone();
-                                    let t = tgt.clone();
-                                    let a = *addr;
-                                    set.spawn(async move {
-                                        let (r, _) = probe_https(&c, &t, a, probe_timeout).await;
-                                        (idx, r)
-                                    });
-                                }
-                                let mut ordered: Vec<Option<TargetProbeResult>> = vec![None; targets.len()];
-                                while let Some(joined) = set.join_next().await {
-                                    if let Ok((idx, r)) = joined {
-                                        ordered[idx] = Some(r);
-                                    }
-                                }
-                                for item in ordered.into_iter().flatten() {
-                                    target_results.push(item);
-                                }
-                            }
-                            Err(e) => preset_err = Some(e.to_string()),
-                        }
-                    }
-                }
-                Err(e) => preset_err = Some(e.to_string()),
-            }
-
-            let passed = target_results.iter().filter(|r| r.ok).count();
-            let sum_lat: u64 = target_results
+        report.current_preset = Some(
+            presets
                 .iter()
-                .filter(|r| r.ok)
-                .map(|r| r.latency_ms)
-                .sum();
-            let avg_latency_ms = if passed > 0 { sum_lat / (passed as u64) } else { 0 };
+                .take(worker_count)
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        write_state(opts.state_file.as_deref(), &report);
 
-            results.push(PresetTestResult {
-                id: preset.id.to_string(),
-                name: preset.name.to_string(),
-                description: preset.description.to_string(),
-                rank: 0,
-                passed,
-                total: targets.len(),
-                avg_latency_ms,
-                targets: target_results,
-                error: preset_err,
+        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let presets_arc: Arc<Vec<&'static shum_core::PresetInfo>> = Arc::new(presets.clone());
+        let targets_arc = Arc::new(targets.clone());
+        let addrs_arc = Arc::new(resolved_addrs);
+        let cfg_arc = Arc::new(cfg.clone());
+        let opts_arc = Arc::new(opts.clone());
+        let layout_arc = Arc::new(layout.clone());
+
+        let mut worker_set = JoinSet::new();
+        for (w_idx, &(w_qnum, w_mark)) in workers.iter().enumerate() {
+            let next_idx = next_idx.clone();
+            let tx = tx.clone();
+            let presets_arc = presets_arc.clone();
+            let targets_arc = targets_arc.clone();
+            let addrs_arc = addrs_arc.clone();
+            let cfg_arc = cfg_arc.clone();
+            let opts_arc = opts_arc.clone();
+            let layout_arc = layout_arc.clone();
+            let connector = connector.clone();
+            worker_set.spawn(async move {
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&preset) = presets_arc.get(idx) else {
+                        break;
+                    };
+                    let res = run_single_preset_worker(
+                        &cfg_arc,
+                        &opts_arc,
+                        &layout_arc,
+                        &connector,
+                        &targets_arc,
+                        &addrs_arc,
+                        probe_timeout,
+                        w_idx,
+                        w_qnum,
+                        w_mark,
+                        preset,
+                    )
+                    .await;
+                    let _ = tx.send(res);
+                }
             });
+        }
+        drop(tx);
 
+        while let Some(res) = rx.recv().await {
+            results.push(res);
             let mut sorted = results.clone();
             let top3 = rank_results(&mut sorted, &cfg.zapret.preset);
             report.completed = results.len();
+            let done_ids: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+            let remaining: Vec<&str> = presets
+                .iter()
+                .map(|p| p.id)
+                .filter(|id| !done_ids.contains(id))
+                .take(worker_count)
+                .collect();
+            report.current_preset = if remaining.is_empty() {
+                None
+            } else {
+                Some(remaining.join(", "))
+            };
             report.results = sorted;
             report.top3 = top3;
             write_state(opts.state_file.as_deref(), &report);
         }
+        while worker_set.join_next().await.is_some() {}
     });
 
     let top_ids: Vec<String> = report.top3.iter().map(|r| r.id.clone()).collect();
@@ -828,6 +1025,38 @@ mod tests {
         assert!(nft.contains("queue num 201 bypass"));
         assert!(nft.contains("0x40000000"));
         assert!(nft.contains("0x10000000"));
+    }
+
+    #[test]
+    fn render_test_nft_workers_emits_distinct_worker_queues_and_marks() {
+        let cfg = ShumConfig::default();
+        let workers = pick_test_workers(&cfg, 2);
+        assert_eq!(workers.len(), 2);
+        assert_ne!(workers[0].0, cfg.zapret.qnum);
+        assert_ne!(workers[1].0, cfg.zapret.qnum);
+        assert_ne!(workers[0].0, workers[1].0);
+        assert_ne!(workers[0].1, workers[1].1);
+
+        let nft = render_test_nft_workers(cfg.zapret.fwmark, &workers);
+        assert!(nft.contains(&format!("queue num {} bypass", workers[0].0)));
+        assert!(nft.contains(&format!("queue num {} bypass", workers[1].0)));
+        assert!(nft.contains(&format!("0x{:08x}", workers[0].1)));
+        assert!(nft.contains(&format!("0x{:08x}", workers[1].1)));
+    }
+
+    #[test]
+    fn cdn_cache_roundtrip_and_ttl_expiry() {
+        let dir = std::env::temp_dir().join(format!("shum-cdn-cache-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let cache_file = dir.join("cdn_cache.json");
+
+        save_cached_cdn_at(&cache_file, "rr3---sn-test.googlevideo.com", 1_000).unwrap();
+        assert_eq!(
+            load_cached_cdn_at(&cache_file, 1_300).as_deref(),
+            Some("rr3---sn-test.googlevideo.com")
+        );
+        assert_eq!(load_cached_cdn_at(&cache_file, 1_601), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

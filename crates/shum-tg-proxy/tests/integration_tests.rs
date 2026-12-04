@@ -2084,3 +2084,191 @@ async fn test_mobile_plain_mtproto_workerless_cascade_and_blackhole_ip_cooldown(
     bh_cancel.cancel();
     ws_cancel.cancel();
 }
+
+#[tokio::test]
+async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
+    use shum_tg_proxy::bridge::ClientBridgeContext;
+    use shum_tg_proxy::transport::{MediaRoute, PoolKey, TransportManager};
+
+    let cert = generate_test_cert(&["kws2.d1.co.uk", "kws2.d2.co.uk"]);
+    let mut cfg_h2 = (*cert.server_cfg_h2).clone();
+    cfg_h2.alpn_protocols = vec![b"h2".to_vec()];
+    let h2_acc = TlsAcceptor::from(Arc::new(cfg_h2));
+
+    async fn spawn_delayed_h2(
+        acc: TlsAcceptor,
+        delay_ms_even: u64,
+        delay_ms_odd: u64,
+    ) -> (SocketAddr, Arc<AtomicUsize>, CancellationToken) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let hits_bg = hits.clone();
+        let c_bg = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = c_bg.cancelled() => break,
+                    res = l.accept() => {
+                        let Ok((tcp, _)) = res else { break };
+                        let acc = acc.clone();
+                        let hits_bg = hits_bg.clone();
+                        tokio::spawn(async move {
+                            let Ok(tls) = acc.accept(tcp).await else { return };
+                            let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+                            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                                let method = req.method().clone();
+                                let mut bs = req.into_body();
+                                let mut body = Vec::new();
+                                while let Some(Ok(c)) = bs.data().await {
+                                    let _ = bs.flow_control().release_capacity(c.len());
+                                    body.extend_from_slice(&c);
+                                }
+                                if method == http::Method::HEAD {
+                                    let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                                    let _ = respond.send_response(resp, true);
+                                    continue;
+                                }
+                                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                                let d = if n % 2 == 0 { delay_ms_even } else { delay_ms_odd };
+                                tokio::spawn(async move {
+                                    if d > 0 {
+                                        tokio::time::sleep(Duration::from_millis(d)).await;
+                                    }
+                                    let resp = Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/octet-stream")
+                                        .body(())
+                                        .unwrap();
+                                    if let Ok(mut send) = respond.send_response(resp, false) {
+                                        let _ = send.send_data(Bytes::from(body), true);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        (addr, hits, cancel)
+    }
+
+    // Lane 1 stalls even packets (90ms) while faster on odd (5ms) so H2 replies complete out of order!
+    let (addr1, hits1, c1) = spawn_delayed_h2(h2_acc.clone(), 90, 5).await;
+    let (addr2, hits2, c2) = spawn_delayed_h2(h2_acc, 5, 90).await;
+
+    struct DualHostConnector {
+        a1: SocketAddr,
+        a2: SocketAddr,
+    }
+    impl OutboundConnector for DualHostConnector {
+        fn connect<'a>(
+            &'a self,
+            addr: SocketAddr,
+            _bypass_mark: u32,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>> {
+            Box::pin(TcpStream::connect(addr))
+        }
+        fn connect_host<'a>(
+            &'a self,
+            host: &'a str,
+            _port: u16,
+            _bypass_mark: u32,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>> {
+            let target = if host.contains("d2.") { self.a2 } else { self.a1 };
+            Box::pin(TcpStream::connect(target))
+        }
+    }
+
+    let cfg = TgProxyConfig {
+        cf_proxy_domain: "d1.co.uk,d2.co.uk".to_string(),
+        fallback_cfproxy: true,
+        tcp_fallback: false,
+        media_boost_mode: shum_core::MediaBoostMode::Balanced,
+        ..TgProxyConfig::default()
+    };
+    let ov = TgProxyRuntimeOverrides {
+        custom_ca_pem: cert.ca_pem.clone(),
+        ..TgProxyRuntimeOverrides::default()
+    };
+    let metrics = Arc::new(TgProxyMetrics::new(32));
+    let tm = TransportManager::new(
+        cfg,
+        ov,
+        Arc::new(DualHostConnector { a1: addr1, a2: addr2 }),
+        shum_tg_proxy::TlsContexts::new(&cert.ca_pem).unwrap(),
+        metrics.clone(),
+    );
+    // Warm both H2 lanes concurrently before starting the session, then verify media early-death bypasses direct WS.
+    tm.spawn_h2_pool_warm(2, 2);
+    for _ in 0..40 {
+        if tm.cached_h2_lanes(2, 2).await.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(tm.cached_h2_lanes(2, 2).await.len(), 2);
+
+    tm.note_ws_session_end(true, false, Duration::from_millis(120), true, &metrics)
+        .await;
+    let route = tm
+        .acquire_media_route(PoolKey {
+            dc: 2,
+            is_media: true,
+            is_test_dc: false,
+        })
+        .await;
+    let pre_lanes = match route {
+        MediaRoute::CfH2(lanes) => lanes,
+        _ => panic!("expected MediaRoute::CfH2 directly after media early death"),
+    };
+    assert_eq!(pre_lanes.len(), 2);
+
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(srv_addr).await.unwrap();
+    let (server_stream, _) = srv_listener.accept().await.unwrap();
+
+    let mut plain_stream = Vec::new();
+    let mut expected_bodies = Vec::new();
+    for idx in 0..8usize {
+        let mut p = vec![0x11u8 + idx as u8; 40];
+        p[0..8].copy_from_slice(b"MEDIAKEY");
+        plain_stream.extend_from_slice(&encode_intermediate(&p, false));
+        expected_bodies.push(p);
+    }
+    client.write_all(&plain_stream).await.unwrap();
+    client.shutdown().await.unwrap();
+
+    let ctx = ClientBridgeContext {
+        stream: server_stream,
+        initial_plain: Vec::new(),
+        proto_tag: shum_tg_proxy::mtproto::ProtoTag::Intermediate,
+        dc: shum_tg_proxy::mtproto::DecodedDc {
+            dc_id: 2,
+            is_media: true,
+            is_test_dc: false,
+        },
+        orig_dst: None,
+        clt_dec: None,
+        clt_enc: None,
+    };
+
+    shum_tg_proxy::bridge::dispatch_and_bridge(tm.clone(), metrics.clone(), ctx)
+        .await
+        .unwrap();
+
+    for expected in expected_bodies {
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.unwrap();
+        let len = u32::from_le_bytes(len_buf) as usize;
+        assert_eq!(len, expected.len());
+        let mut got = vec![0u8; len];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, expected);
+    }
+    assert!(hits1.load(Ordering::SeqCst) >= 2 && hits2.load(Ordering::SeqCst) >= 2);
+    c1.cancel();
+    c2.cancel();
+}

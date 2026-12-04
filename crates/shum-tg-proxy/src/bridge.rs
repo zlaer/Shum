@@ -1,14 +1,16 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aes::cipher::StreamCipher;
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use http::{Method, Request, StatusCode, header};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+use shum_core::MediaBoostProfile;
 
 use crate::error::{Result, TgProxyError};
 use crate::metrics::{LogLevel, TgProxyMetrics};
@@ -17,12 +19,13 @@ use crate::mtproto::{
     pop_h2_packet,
 };
 use crate::transport::{
-    H2_MAX_CHANNEL_BYTES, H2_MAX_CHANNEL_REQUESTS, H2_MAX_LANE_REPLY_BYTES, H2_REQUEST_TIMEOUT,
-    H2Lane, PoolKey, TransportManager, WsOrCf,
+    H2_MAX_LANE_REPLY_BYTES, H2_REQUEST_TIMEOUT, H2Lane, MediaRoute, PoolKey, TransportManager,
+    WsOrCf,
 };
 use crate::ws_client::{RawWebSocket, WsReader, WsWriter};
 
 const BRIDGE_BUF_SIZE: usize = 65_536;
+const BRIDGE_BUF_SIZE_MEDIA: usize = 131_072;
 const WS_SEND_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const REPLAY_IDLE_SECONDS: Duration = Duration::from_secs(1);
@@ -92,47 +95,96 @@ where
         is_test_dc: ctx.dc.is_test_dc,
     };
 
-    // Tier 1: Direct WsPool + Domain Fronting (with Happy-Eyeballs race to CfWs)
+    // Tier 1: Direct WsPool + Domain Fronting (or Media H2 race)
     let mut cf_ws_raced = false;
-    let mut ws_attempt = match tm.acquire_ws_or_race(key).await {
-        Some(WsOrCf::Direct { ws, fronted }) => Some((ws, fronted, false)),
-        Some(WsOrCf::Cf { ws, host: cf_host }) => {
-            cf_ws_raced = true;
-            let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
-            if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
-                .await
-                .is_ok_and(|r| r.is_ok())
-            {
-                metrics.inc_cf_ws();
-                metrics.log(
-                    LogLevel::Info,
-                    "bridge",
-                    format!("DC{} bridged via CF WS ({cf_host})", ctx.dc.dc_id),
-                );
-                let proto_tag = ctx.proto_tag;
-                let redial = Some(RedialPlan::new(
-                    tm.clone(),
-                    key,
-                    ctx.dc.dc_id,
-                    ctx.dc.is_test_dc,
-                ));
-                return bridge_ws_session(
-                    ctx,
-                    ws,
-                    tg_enc,
-                    tg_dec,
-                    Some(MsgSplitter::new(proto_tag)),
-                    dc_key,
-                    metrics,
-                    false,
-                    redial,
-                )
-                .await;
+    let mut cf_h2_attempted = false;
+    let mut pre_h2_lanes: Option<Vec<H2Lane>> = None;
+    let mut ws_attempt = if key.is_media {
+        match tm.acquire_media_route(key).await {
+            MediaRoute::DirectWs { ws, fronted } => Some((ws, fronted, false)),
+            MediaRoute::CfWs { ws, host: cf_host } => {
+                cf_ws_raced = true;
+                let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
+                if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    metrics.inc_cf_ws();
+                    metrics.log(
+                        LogLevel::Info,
+                        "bridge",
+                        format!("DC{} bridged via CF WS ({cf_host})", ctx.dc.dc_id),
+                    );
+                    let proto_tag = ctx.proto_tag;
+                    let redial = Some(RedialPlan::new(
+                        tm.clone(),
+                        key,
+                        ctx.dc.dc_id,
+                        ctx.dc.is_test_dc,
+                    ));
+                    return bridge_ws_session(
+                        ctx,
+                        ws,
+                        tg_enc,
+                        tg_dec,
+                        Some(MsgSplitter::new(proto_tag)),
+                        dc_key,
+                        metrics,
+                        false,
+                        redial,
+                    )
+                    .await;
+                }
+                ws.close().await;
+                None
             }
-            ws.close().await;
-            None
+            MediaRoute::CfH2(lanes) => {
+                pre_h2_lanes = Some(lanes);
+                None
+            }
+            MediaRoute::None => None,
         }
-        None => None,
+    } else {
+        match tm.acquire_ws_or_race(key).await {
+            Some(WsOrCf::Direct { ws, fronted }) => Some((ws, fronted, false)),
+            Some(WsOrCf::Cf { ws, host: cf_host }) => {
+                cf_ws_raced = true;
+                let (relay_init, tg_enc, tg_dec) = build_relay_init(ctx.proto_tag, dc_key);
+                if tokio::time::timeout(WS_SEND_INIT_TIMEOUT, ws.send_binary(&relay_init))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    metrics.inc_cf_ws();
+                    metrics.log(
+                        LogLevel::Info,
+                        "bridge",
+                        format!("DC{} bridged via CF WS ({cf_host})", ctx.dc.dc_id),
+                    );
+                    let proto_tag = ctx.proto_tag;
+                    let redial = Some(RedialPlan::new(
+                        tm.clone(),
+                        key,
+                        ctx.dc.dc_id,
+                        ctx.dc.is_test_dc,
+                    ));
+                    return bridge_ws_session(
+                        ctx,
+                        ws,
+                        tg_enc,
+                        tg_dec,
+                        Some(MsgSplitter::new(proto_tag)),
+                        dc_key,
+                        metrics,
+                        false,
+                        redial,
+                    )
+                    .await;
+                }
+                ws.close().await;
+                None
+            }
+            None => None,
+        }
     };
     loop {
         let Some((ws, fronted, is_retry)) = ws_attempt.take() else {
@@ -198,8 +250,22 @@ where
     }
 
     // Tier 2: Cloudflare H2 Media Pool
-    if tm.should_try_cf_h2(ctx.dc.is_media, ctx.dc.is_test_dc) {
-        match bridge_cf_h2(&tm, &metrics, &mut ctx, dc_key).await {
+    if let Some(lanes) = pre_h2_lanes.take() {
+        cf_h2_attempted = true;
+        match bridge_cf_h2_with_lanes(&tm, &metrics, &mut ctx, dc_key, Some(lanes)).await {
+            Ok(()) => return Ok(()),
+            Err(CfH2Outcome::CompletedWithError) => return Ok(()),
+            Err(CfH2Outcome::FallbackAllowed(e)) => {
+                metrics.log(
+                    LogLevel::Debug,
+                    "cf_h2",
+                    format!("DC{} CF H2 fallback triggered: {e}", ctx.dc.dc_id),
+                );
+            }
+        }
+    }
+    if !cf_h2_attempted && tm.should_try_cf_h2(ctx.dc.is_media, ctx.dc.is_test_dc) {
+        match bridge_cf_h2_with_lanes(&tm, &metrics, &mut ctx, dc_key, None).await {
             Ok(()) => return Ok(()),
             Err(CfH2Outcome::CompletedWithError) => {
                 // Error already forwarded cleanly to client (e.g. -404) or client closed
@@ -506,6 +572,8 @@ where
     let mut sess_in = 0u64;
     let mut sess_out = 0u64;
     let mut cbuf = vec![0u8; BRIDGE_BUF_SIZE];
+    let mut plain = Vec::with_capacity(BRIDGE_BUF_SIZE);
+    let mut cipher = Vec::with_capacity(BRIDGE_BUF_SIZE);
     let keepalive_interval = ws_keepalive_interval();
     // The upstream went away while the client was silent: nothing is in flight,
     // so the re-dial is deferred until the app actually writes something. A leg
@@ -556,7 +624,6 @@ where
                                 if clt_write.write_all(&data).await.is_err() {
                                     break;
                                 }
-                                let _ = clt_write.flush().await;
                             }
                             _ => break,
                         }
@@ -597,24 +664,45 @@ where
                     need_redial = false;
                 }
 
-                let mut plain = cbuf[..n].to_vec();
+                plain.clear();
+                plain.extend_from_slice(&cbuf[..n]);
                 if let Some(ref mut dec) = clt_dec {
                     dec.apply_keystream(&mut plain);
                 }
 
-                let mut cipher = plain.clone();
+                cipher.clear();
+                cipher.extend_from_slice(&plain);
                 up.enc.apply_keystream(&mut cipher);
 
-                let frames = match splitter {
+                let single_frame;
+                let frames: &[Vec<u8>] = match splitter {
                     Some(ref mut sp) => match sp.feed(&cipher, &plain) {
-                        Ok(frames) => frames,
+                        Ok(frames) => {
+                            single_frame = frames;
+                            &single_frame
+                        }
                         Err(_) => {
                             up.close(1002).await;
                             end = SessionEnd::ClientReadError;
                             break;
                         }
                     },
-                    None => vec![cipher],
+                    None => {
+                        let total = cipher.len() as u64;
+                        metrics.add_bytes_in(Some(dc_key), total);
+                        sess_in += total;
+                        leg_in += total;
+                        let writer = up.writer.clone();
+                        let send_ok = {
+                            let mut w = writer.lock().await;
+                            w.send_binary(&cipher).await.is_ok()
+                        };
+                        if send_ok {
+                            continue;
+                        }
+                        single_frame = vec![cipher.clone()];
+                        &single_frame
+                    }
                 };
 
                 if frames.is_empty() {
@@ -622,18 +710,18 @@ where
                 }
 
                 let mut sent_all = true;
-                {
+                if splitter.is_some() {
+                    let total: u64 = frames.iter().map(|f| f.len() as u64).sum();
+                    metrics.add_bytes_in(Some(dc_key), total);
+                    sess_in += total;
+                    leg_in += total;
                     let writer = up.writer.clone();
                     let mut w = writer.lock().await;
-                    for frame in &frames {
-                        metrics.add_bytes_in(Some(dc_key), frame.len() as u64);
-                        sess_in += frame.len() as u64;
-                        leg_in += frame.len() as u64;
-                        if w.send_binary(frame).await.is_err() {
-                            sent_all = false;
-                            break;
-                        }
+                    if w.send_binary_batch(frames).await.is_err() {
+                        sent_all = false;
                     }
+                } else {
+                    sent_all = false;
                 }
                 if sent_all {
                     continue;
@@ -692,11 +780,8 @@ where
                 leg_out = 0;
                 let writer = up.writer.clone();
                 let mut w = writer.lock().await;
-                for frame in &frames {
-                    if w.send_binary(frame).await.is_err() {
-                        sent_all = false;
-                        break;
-                    }
+                if w.send_binary_batch(frames).await.is_err() {
+                    sent_all = false;
                 }
                 drop(w);
                 if sent_all {
@@ -721,10 +806,6 @@ where
                             enc.apply_keystream(&mut data);
                         }
                         if clt_write.write_all(&data).await.is_err() {
-                            end = SessionEnd::ClientWriteError;
-                            break;
-                        }
-                        if clt_write.flush().await.is_err() {
                             end = SessionEnd::ClientWriteError;
                             break;
                         }
@@ -975,17 +1056,33 @@ struct ReplayPacket {
     last_sent_at: Instant,
 }
 
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+type H2TaskOutput = (u64, Bytes, String, Duration, Result<Vec<u8>>);
+
 struct CfH2Session<'a, S> {
     tm: &'a Arc<TransportManager>,
     metrics: &'a Arc<TgProxyMetrics>,
     ctx: &'a mut ClientBridgeContext<S>,
     dc_key: i16,
-    lane: H2Lane,
+    profile: MediaBoostProfile,
+    lanes: Vec<H2Lane>,
+    lane_cursor: usize,
     multi_domain: bool,
     sent_any_reply_to_client: bool,
     uncommitted_plain: Vec<u8>,
+    write_buf: Vec<u8>,
     channel_requests: usize,
     channel_bytes: usize,
+    reorder: BTreeMap<u64, Vec<u8>>,
+    next_dispatch_seq: u64,
+    next_write_seq: u64,
     replay_history: HashMap<[u8; 8], VecDeque<ReplayPacket>>,
     replay_total_bytes: usize,
     channel_replay_times: VecDeque<Instant>,
@@ -1144,79 +1241,108 @@ where
         Some((item.body.clone(), item.attempts))
     }
 
-    async fn post_and_handle(&mut self, body: &[u8]) -> std::result::Result<(), CfH2Outcome> {
-        if self.channel_requests >= H2_MAX_CHANNEL_REQUESTS
-            || self.channel_bytes.saturating_add(body.len()) > H2_MAX_CHANNEL_BYTES
-            || self.lane.is_exhausted()
+    async fn select_lane_for(&mut self, incoming_bytes: usize) -> std::result::Result<H2Lane, CfH2Outcome> {
+        self.lanes.retain(|l| !l.is_exhausted());
+        let target_lanes = self.profile.h2_lanes_per_dc.max(1);
+        if self.multi_domain && self.lanes.len() < target_lanes {
+            let fresh = self.tm.cached_h2_lanes(self.ctx.dc.dc_id, target_lanes).await;
+            for cand in fresh {
+                if self.lanes.len() >= target_lanes {
+                    break;
+                }
+                if !self.lanes.iter().any(|l| l.host == cand.host) {
+                    self.lanes.push(cand);
+                }
+            }
+        }
+        if self.lanes.is_empty()
+            || self.channel_requests >= self.profile.h2_channel_requests
+            || self.channel_bytes.saturating_add(incoming_bytes) > self.profile.h2_channel_bytes
         {
-            self.lane = match self.tm.acquire_h2_lane(self.ctx.dc.dc_id).await {
-                Ok(l) => l,
+            self.lanes = match self
+                .tm
+                .acquire_h2_lanes(self.ctx.dc.dc_id, target_lanes)
+                .await
+            {
+                Ok(l) if !l.is_empty() => l,
+                Ok(_) => return Err(self.fail_outcome(TgProxyError::H2("no H2 lanes available".into()))),
                 Err(e) => return Err(self.fail_outcome(e)),
             };
             self.channel_requests = 0;
             self.channel_bytes = 0;
+            self.lane_cursor = 0;
         }
 
-        self.metrics
-            .add_bytes_in(Some(self.dc_key), body.len() as u64);
-        let mut attempt = 0usize;
-        let reply_bytes = loop {
-            attempt += 1;
-            self.metrics.inc_h2_requests();
-            match send_h2_post(&self.lane, body).await {
-                Ok(resp) => break resp,
-                Err(TgProxyError::MtprotoCode(code)) => {
-                    let code_bytes = code.to_le_bytes();
-                    if let Ok(mut framed) = encode_mtproto_reply(&code_bytes, self.ctx.proto_tag) {
-                        if let Some(ref mut enc) = self.ctx.clt_enc {
-                            enc.apply_keystream(&mut framed);
-                        }
-                        let _ = self.ctx.stream.write_all(&framed).await;
-                        let _ = self.ctx.stream.flush().await;
-                    }
-                    let _ = self.ctx.stream.shutdown().await;
-                    return Err(CfH2Outcome::CompletedWithError);
-                }
-                Err(e) => {
-                    self.metrics.inc_h2_errors();
-                    let cooldown = self.multi_domain || attempt >= REPLAY_MAX_ATTEMPTS;
-                    self.tm.invalidate_h2_lane(&self.lane.host, cooldown).await;
-                    if attempt < REPLAY_MAX_ATTEMPTS {
-                        if let Ok(new_lane) = self.tm.acquire_h2_lane(self.ctx.dc.dc_id).await {
-                            self.lane = new_lane;
-                            continue;
-                        }
-                    }
-                    if self.sent_any_reply_to_client {
-                        let _ = self.ctx.stream.shutdown().await;
-                    }
-                    return Err(self.fail_outcome(e));
-                }
+        let len = self.lanes.len();
+        let start = self.lane_cursor % len;
+        let mut best_idx = start;
+        let mut best_inflight = self.lanes[start].in_flight_count();
+        for offset in 1..len {
+            let idx = (start + offset) % len;
+            let inflight = self.lanes[idx].in_flight_count();
+            if inflight < best_inflight {
+                best_inflight = inflight;
+                best_idx = idx;
             }
-        };
+        }
+        self.lane_cursor = (best_idx + 1) % len;
+        Ok(self.lanes[best_idx].clone())
+    }
 
-        self.channel_requests += 1;
-        self.channel_bytes += body.len();
-
-        if !reply_bytes.is_empty() {
-            // Reset replay attempts if reply matches a tracked auth_key_id
-            if reply_bytes.len() >= 24 {
-                if let Ok(ak) = <[u8; 8]>::try_from(&reply_bytes[..8]) {
-                    if let Some(q) = self.replay_history.get_mut(&ak) {
-                        for item in q.iter_mut() {
-                            item.attempts = 0;
-                        }
-                    }
-                }
+    async fn invalidate_and_remove_lane(&mut self, host: &str, cooldown: bool) {
+        self.lanes.retain(|l| l.host != host);
+        self.tm.invalidate_h2_lane(host, cooldown).await;
+        if self.lanes.is_empty() {
+            if let Ok(fresh) = self
+                .tm
+                .acquire_h2_lanes(self.ctx.dc.dc_id, self.profile.h2_lanes_per_dc)
+                .await
+            {
+                self.lanes = fresh;
+                self.lane_cursor = 0;
             }
-            self.metrics
-                .add_bytes_out(Some(self.dc_key), reply_bytes.len() as u64);
-            let mut framed = encode_mtproto_reply(&reply_bytes, self.ctx.proto_tag)
-                .map_err(|_| CfH2Outcome::CompletedWithError)?;
+        }
+    }
+
+    async fn handle_mtproto_code(&mut self, code: i32) -> CfH2Outcome {
+        let code_bytes = code.to_le_bytes();
+        if let Ok(mut framed) = encode_mtproto_reply(&code_bytes, self.ctx.proto_tag) {
             if let Some(ref mut enc) = self.ctx.clt_enc {
                 enc.apply_keystream(&mut framed);
             }
-            if self.ctx.stream.write_all(&framed).await.is_err()
+            let _ = self.ctx.stream.write_all(&framed).await;
+            let _ = self.ctx.stream.flush().await;
+        }
+        let _ = self.ctx.stream.shutdown().await;
+        CfH2Outcome::CompletedWithError
+    }
+
+    async fn flush_ready_replies(&mut self) -> std::result::Result<(), CfH2Outcome> {
+        self.write_buf.clear();
+        while let Some(reply_bytes) = self.reorder.remove(&self.next_write_seq) {
+            self.next_write_seq += 1;
+            if !reply_bytes.is_empty() {
+                if reply_bytes.len() >= 24 {
+                    if let Ok(ak) = <[u8; 8]>::try_from(&reply_bytes[..8]) {
+                        if let Some(q) = self.replay_history.get_mut(&ak) {
+                            for item in q.iter_mut() {
+                                item.attempts = 0;
+                            }
+                        }
+                    }
+                }
+                self.metrics
+                    .add_bytes_out(Some(self.dc_key), reply_bytes.len() as u64);
+                let mut framed = encode_mtproto_reply(&reply_bytes, self.ctx.proto_tag)
+                    .map_err(|_| CfH2Outcome::CompletedWithError)?;
+                if let Some(ref mut enc) = self.ctx.clt_enc {
+                    enc.apply_keystream(&mut framed);
+                }
+                self.write_buf.extend_from_slice(&framed);
+            }
+        }
+        if !self.write_buf.is_empty() {
+            if self.ctx.stream.write_all(&self.write_buf).await.is_err()
                 || self.ctx.stream.flush().await.is_err()
             {
                 return Err(CfH2Outcome::CompletedWithError);
@@ -1225,36 +1351,73 @@ where
             self.uncommitted_plain.clear();
             self.last_reply_at = Some(Instant::now());
         }
+        Ok(())
+    }
 
+    async fn spawn_post(
+        &mut self,
+        set: &mut tokio::task::JoinSet<H2TaskOutput>,
+        seq: u64,
+        body: Bytes,
+        count_metrics: bool,
+    ) -> std::result::Result<(), CfH2Outcome> {
+        let lane = self.select_lane_for(body.len()).await?;
+        if count_metrics {
+            self.metrics
+                .add_bytes_in(Some(self.dc_key), body.len() as u64);
+            self.channel_requests += 1;
+            self.channel_bytes += body.len();
+        }
+        self.metrics.inc_h2_requests();
+        lane.in_flight.fetch_add(1, Ordering::Relaxed);
+        set.spawn(async move {
+            let _guard = InFlightGuard(lane.in_flight.clone());
+            let host = lane.host.clone();
+            let started = Instant::now();
+            let res = send_h2_post(&lane, body.clone()).await;
+            (seq, body, host, started.elapsed(), res)
+        });
         Ok(())
     }
 }
 
-async fn bridge_cf_h2<S>(
+async fn bridge_cf_h2_with_lanes<S>(
     tm: &Arc<TransportManager>,
     metrics: &Arc<TgProxyMetrics>,
     ctx: &mut ClientBridgeContext<S>,
     dc_key: i16,
+    initial_lanes: Option<Vec<H2Lane>>,
 ) -> std::result::Result<(), CfH2Outcome>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let lane = tm
-        .acquire_h2_lane(ctx.dc.dc_id)
-        .await
-        .map_err(CfH2Outcome::FallbackAllowed)?;
+    let profile = tm.cfg().media_boost_mode.profile();
+    let lanes = match initial_lanes {
+        Some(l) if !l.is_empty() => l,
+        _ => tm
+            .acquire_h2_lanes(ctx.dc.dc_id, profile.h2_lanes_per_dc)
+            .await
+            .map_err(CfH2Outcome::FallbackAllowed)?,
+    };
     let multi_domain = tm.h2_candidate_count(ctx.dc.dc_id).await > 1;
+    let first_hosts: Vec<&str> = lanes.iter().map(|l| l.host.as_str()).collect();
 
     metrics.inc_cf_h2();
     metrics.log(
         LogLevel::Info,
         "cf_h2",
-        format!("DC{} media bridged via CF H2 ({})", ctx.dc.dc_id, lane.host),
+        format!(
+            "DC{} media bridged via CF H2 ({}, lanes={})",
+            ctx.dc.dc_id,
+            first_hosts.join(","),
+            lanes.len()
+        ),
     );
 
-    let mut plain_buf = std::mem::take(&mut ctx.initial_plain);
-    let uncommitted_plain = plain_buf.clone();
-    let mut read_buf = vec![0u8; BRIDGE_BUF_SIZE];
+    let initial_vec = std::mem::take(&mut ctx.initial_plain);
+    let uncommitted_plain = initial_vec.clone();
+    let mut plain_buf = BytesMut::from(initial_vec.as_slice());
+    let mut read_buf = vec![0u8; BRIDGE_BUF_SIZE_MEDIA];
     let mut saw_eof = false;
 
     let mut session = CfH2Session {
@@ -1262,12 +1425,18 @@ where
         metrics,
         ctx,
         dc_key,
-        lane,
+        profile,
+        lanes,
+        lane_cursor: 0,
         multi_domain,
         sent_any_reply_to_client: false,
         uncommitted_plain,
+        write_buf: Vec::with_capacity(BRIDGE_BUF_SIZE_MEDIA),
         channel_requests: 0,
         channel_bytes: 0,
+        reorder: BTreeMap::new(),
+        next_dispatch_seq: 0,
+        next_write_seq: 0,
         replay_history: HashMap::new(),
         replay_total_bytes: 0,
         channel_replay_times: VecDeque::new(),
@@ -1275,24 +1444,44 @@ where
         last_reply_at: None,
     };
 
+    let pipeline_depth = profile.h2_pipeline_depth.max(1);
+    let mut h2_tasks: tokio::task::JoinSet<H2TaskOutput> = tokio::task::JoinSet::new();
+    let mut seq_retries: HashMap<u64, usize> = HashMap::new();
+
     loop {
-        while let Some((body, consumed)) = match pop_h2_packet(&plain_buf, session.ctx.proto_tag) {
-            Ok(v) => v,
-            Err(e) => return Err(session.fail_outcome(e)),
-        } {
-            plain_buf.drain(..consumed);
+        while h2_tasks.len() < pipeline_depth {
+            let Some((body, consumed)) = (match pop_h2_packet(&plain_buf, session.ctx.proto_tag) {
+                Ok(v) => v,
+                Err(e) => {
+                    h2_tasks.abort_all();
+                    return Err(session.fail_outcome(e));
+                }
+            }) else {
+                break;
+            };
+            plain_buf.advance(consumed);
             let now = Instant::now();
             session.last_client_activity = now;
             session.record_replay_packet(&body, now);
-            session.post_and_handle(&body).await?;
+            let seq = session.next_dispatch_seq;
+            session.next_dispatch_seq += 1;
+            if let Err(outcome) = session
+                .spawn_post(&mut h2_tasks, seq, Bytes::from(body), true)
+                .await
+            {
+                h2_tasks.abort_all();
+                return Err(outcome);
+            }
         }
 
         let now = Instant::now();
-        if saw_eof {
-            if !session.has_pending_replays(now) {
-                let _ = session.ctx.stream.shutdown().await;
-                return Ok(());
-            }
+        let has_replays = session.has_pending_replays(now);
+        if saw_eof && h2_tasks.is_empty() && !has_replays {
+            let _ = session.ctx.stream.shutdown().await;
+            return Ok(());
+        }
+
+        if saw_eof && h2_tasks.is_empty() {
             tokio::time::sleep(REPLAY_CHECK_SECONDS).await;
             if let Some((replay_body, attempt_num)) = session.next_due_replay(Instant::now()) {
                 session.metrics.log(
@@ -1303,71 +1492,118 @@ where
                         session.ctx.dc.dc_id, attempt_num, REPLAY_MAX_ATTEMPTS
                     ),
                 );
-                session.post_and_handle(&replay_body).await?;
+                let seq = session.next_dispatch_seq;
+                session.next_dispatch_seq += 1;
+                if let Err(outcome) = session
+                    .spawn_post(&mut h2_tasks, seq, Bytes::from(replay_body), true)
+                    .await
+                {
+                    h2_tasks.abort_all();
+                    return Err(outcome);
+                }
             }
             continue;
         }
 
-        if session.has_pending_replays(now) {
-            match tokio::time::timeout(REPLAY_CHECK_SECONDS, session.ctx.stream.read(&mut read_buf))
-                .await
-            {
-                Ok(Ok(0)) => {
-                    saw_eof = true;
+        tokio::select! {
+            biased;
+            Some(joined) = h2_tasks.join_next(), if !h2_tasks.is_empty() => {
+                let Ok((seq, body, host, elapsed, res)) = joined else {
                     continue;
-                }
-                Ok(Ok(n)) => {
-                    let chunk = &mut read_buf[..n];
-                    if let Some(ref mut dec) = session.ctx.clt_dec {
-                        dec.apply_keystream(chunk);
+                };
+                match res {
+                    Ok(reply_bytes) => {
+                        seq_retries.remove(&seq);
+                        session.tm.record_cf_domain_rtt(&host, elapsed);
+                        session.reorder.insert(seq, reply_bytes);
+                        if let Err(outcome) = session.flush_ready_replies().await {
+                            h2_tasks.abort_all();
+                            return Err(outcome);
+                        }
                     }
-                    if !session.sent_any_reply_to_client {
-                        session.uncommitted_plain.extend_from_slice(chunk);
+                    Err(TgProxyError::MtprotoCode(code)) => {
+                        h2_tasks.abort_all();
+                        return Err(session.handle_mtproto_code(code).await);
                     }
-                    plain_buf.extend_from_slice(chunk);
-                    session.last_client_activity = Instant::now();
-                }
-                Ok(Err(_)) => return Err(CfH2Outcome::CompletedWithError),
-                Err(_) => {
-                    if let Some((replay_body, attempt_num)) =
-                        session.next_due_replay(Instant::now())
-                    {
-                        session.metrics.log(
-                            LogLevel::Debug,
-                            "cf_h2",
-                            format!(
-                                "DC{} CF H2 replaying stalled packet (attempt {}/{})",
-                                session.ctx.dc.dc_id, attempt_num, REPLAY_MAX_ATTEMPTS
-                            ),
-                        );
-                        session.post_and_handle(&replay_body).await?;
+                    Err(e) => {
+                        session.metrics.inc_h2_errors();
+                        let next_attempt = seq_retries.get(&seq).copied().unwrap_or(1) + 1;
+                        let cooldown = session.multi_domain || next_attempt > REPLAY_MAX_ATTEMPTS;
+                        session.invalidate_and_remove_lane(&host, cooldown).await;
+                        if next_attempt <= REPLAY_MAX_ATTEMPTS {
+                            seq_retries.insert(seq, next_attempt);
+                            if let Err(outcome) = session
+                                .spawn_post(&mut h2_tasks, seq, body, false)
+                                .await
+                            {
+                                h2_tasks.abort_all();
+                                return Err(outcome);
+                            }
+                        } else {
+                            h2_tasks.abort_all();
+                            return Err(session.fail_outcome(e));
+                        }
                     }
                 }
             }
-        } else {
-            let n = match session.ctx.stream.read(&mut read_buf).await {
-                Ok(0) => {
-                    let _ = session.ctx.stream.shutdown().await;
-                    return Ok(());
+            read_event = async {
+                if has_replays {
+                    tokio::time::timeout(REPLAY_CHECK_SECONDS, session.ctx.stream.read(&mut read_buf))
+                        .await
+                        .ok()
+                } else {
+                    Some(session.ctx.stream.read(&mut read_buf).await)
                 }
-                Ok(n) => n,
-                Err(_) => return Err(CfH2Outcome::CompletedWithError),
-            };
-
-            let chunk = &mut read_buf[..n];
-            if let Some(ref mut dec) = session.ctx.clt_dec {
-                dec.apply_keystream(chunk);
+            }, if !saw_eof && h2_tasks.len() < pipeline_depth => {
+                match read_event {
+                    Some(Ok(0)) => {
+                        saw_eof = true;
+                    }
+                    Some(Ok(n)) => {
+                        let chunk = &mut read_buf[..n];
+                        if let Some(ref mut dec) = session.ctx.clt_dec {
+                            dec.apply_keystream(chunk);
+                        }
+                        if !session.sent_any_reply_to_client {
+                            session.uncommitted_plain.extend_from_slice(chunk);
+                        }
+                        plain_buf.extend_from_slice(chunk);
+                        session.last_client_activity = Instant::now();
+                    }
+                    Some(Err(_)) => {
+                        h2_tasks.abort_all();
+                        return Err(CfH2Outcome::CompletedWithError);
+                    }
+                    None => {
+                        if let Some((replay_body, attempt_num)) =
+                            session.next_due_replay(Instant::now())
+                        {
+                            session.metrics.log(
+                                LogLevel::Debug,
+                                "cf_h2",
+                                format!(
+                                    "DC{} CF H2 replaying stalled packet (attempt {}/{})",
+                                    session.ctx.dc.dc_id, attempt_num, REPLAY_MAX_ATTEMPTS
+                                ),
+                            );
+                            let seq = session.next_dispatch_seq;
+                            session.next_dispatch_seq += 1;
+                            if let Err(outcome) = session
+                                .spawn_post(&mut h2_tasks, seq, Bytes::from(replay_body), true)
+                                .await
+                            {
+                                h2_tasks.abort_all();
+                                return Err(outcome);
+                            }
+                        }
+                    }
+                }
             }
-            if !session.sent_any_reply_to_client {
-                session.uncommitted_plain.extend_from_slice(chunk);
-            }
-            plain_buf.extend_from_slice(chunk);
-            session.last_client_activity = Instant::now();
         }
     }
 }
 
-async fn send_h2_post(lane: &H2Lane, payload: &[u8]) -> Result<Vec<u8>> {
+async fn send_h2_post(lane: &H2Lane, payload: Bytes) -> Result<Vec<u8>> {
     let start = Instant::now();
     let sender = lane.sender.clone();
     tokio::time::timeout(H2_REQUEST_TIMEOUT, async {
@@ -1384,19 +1620,20 @@ async fn send_h2_post(lane: &H2Lane, payload: &[u8]) -> Result<Vec<u8>> {
             .body(())
             .map_err(|e| TgProxyError::H2(e.to_string()))?;
 
+        let payload_len = payload.len();
         let (resp_fut, mut send_stream) = sender
             .send_request(req, payload.is_empty())
             .map_err(|e| TgProxyError::H2(format!("h2 send_request failed: {e}")))?;
 
         if !payload.is_empty() {
             send_stream
-                .send_data(Bytes::copy_from_slice(payload), true)
+                .send_data(payload, true)
                 .map_err(|e| TgProxyError::H2(format!("h2 send_data failed: {e}")))?;
         }
 
         lane.request_count.fetch_add(1, Ordering::Relaxed);
         lane.bytes_sent
-            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            .fetch_add(payload_len as u64, Ordering::Relaxed);
 
         let resp = resp_fut
             .await

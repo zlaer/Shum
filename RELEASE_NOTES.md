@@ -1,20 +1,16 @@
-## Shum 0.4.2
+## Shum 0.4.3
 
-### YouTube и Google QUIC (`block_google_quic`)
-- Исправлена нестабильная прогрузка YouTube-плеера: для `googlevideo.com` изолирован TCP-профиль `multidisorder:pos=1,midsld` и включена по умолчанию опция `block_google_quic='1'` (`--lua-desync=drop` для QUIC по `list-google.txt`), с переключателем в **Settings**.
-- Увеличен потоковый буфер парсера `/watch` CDN-узлов YouTube в тестере пресетов до 2 МБ.
+### Ускорение загрузки медиа в Telegram (`media_boost_mode` + Full-Duplex CF H2)
+- Добавлена опция `media_boost_mode` (`economy` | `balanced` по умолчанию | `extreme`) в UCI и LuCI (**Настройки → Telegram-прокси**, включая кнопку **Применить рекомендации Telegram**).
+- Добавлен **multi-lane `H2Lane` пул со striping** (до `2/4/6` параллельных HTTP/2-соединений на DC) и стартовый prewarm `DC 2/4` (`1–5` для `extreme`), с полнодуплексным конвейером `bridge_cf_h2` и упорядоченной коалесцированной выдачей ответов клиенту через `BTreeMap`.
+- Реализована параллельная гонка **Direct Media WS vs CF H2** и автоматический **EWMA RTT-рейтинг** 20 Cloudflare-доменов (ручной `cf_proxy_domain` сохраняет приоритет #1), исключающие периодические зависания на битом прямом media WS.
+- На клиентских и исходящих сокетах выставляются профильные размеры `SO_RCVBUF`/`SO_SNDBUF`, на `bridge_cf_h2` убрано лишнее копирование через `BytesMut::advance` и `Bytes`.
 
-### Telegram-прокси: скорость и диагностика
-- Добавлена Happy-Eyeballs гонка (300 мс) между прямым WS и Cloudflare WS с автоматическим cooldown на «зависшем» IP без ожидания полного таймаута.
-- Снижена нагрузка idle-цикла `shumd` за счёт счётчиков `stats_seq`/`log_seq`.
-- В **Tester** добавлен **Telegram Transport Tester** (`shumctl test-tg`) с замером Direct WS, Domain Fronting, Cloudflare H2 и Cloudflare WS, кнопкой применения лучшего CF-домена и сброса на авто-ротацию 20 доменов.
-- В **Settings** добавлены подсказки (`pool_size=4`, авто-ротация) и кнопка **Применить рекомендации Telegram**.
+### Производительность сети, прокси, тестера и nftables
+- **`shum_zapret` fast-path**: добавлена опция `nfq_packet_cutoff` (`20` по умолчанию) — `ct original packets > 20 return` в `predefrag`/`local_out`, плюс ранний отсев локального трафика роутера в `local_out` (`meta mark != { 0x08000000, 0x10000000 } return`).
+- **`nfqws2` собран с `-O2`**: ускорен Lua/DPI-обработчик пакетов (`lua54`, `libnetfilter_queue`, `libmnl`, `nfq2`).
+- **Сеть и TLS**: `Socket2OutboundConnector::connect_one` переведён на `tokio::net::TcpSocket`, добавлены hedged-гонка разрешённых IP (`150 ms`), 300s DNS-кэш + фоновый pre-resolve, кэш 512 TLS-сессий, предынициализация `cf_ws_pool` и быстрый `1200 ms` fail-fast для мёртвого `passthrough`.
+- **`tester.rs`**: добавлены кэш YouTube CDN (`/var/run/shum-test/cdn_cache.json`, TTL `600 s`) и 2 параллельных воркера с изолированными очередями/метками (ускорение проверки 4 пресетов на роутере почти в 2 раза).
+- **Демон и LuCI RPC**: ограничены потоки Tokio (`clamp(2, 4)`), включён компактный JSON `status.json`, fast-path `cat /var/run/shum/status.json` в `luci.shum` (`10x` за `0.17 s`), а `shum.log` пишется без тысячи строковых аллокаций.
 
-### Надёжность, UI и размер прошивки
-- **Multicall `shumd`**: `shumctl` объединён внутрь `shumd` (обёртка 39 Б в `/usr/bin/shumctl`, минус ~2.4 МБ).
-- **Быстрый запуск**: `supervise_nfqws2` ждёт появление очереди через `/proc/net/netfilter/nfnetlink_queue` (~0.2 с вместо 1.5 с).
-- **Watchdog (`watchdog_enabled='0'`)**: опциональный фоновый контроль доступности DPI с переключением на рабочий пресет из `tester-top.json` при 2 сбоях подряд.
-- В **Tester** добавлено поле своего домена (`--target-host`); в **Lists** — кнопка ручного обновления `tg-cidrs` и списков с сохранением обязательных доменов; в **Settings** — **Backup & Restore** (экспорт/импорт конфигурации и списков в JSON).
-- Мультиархитектурная сборка и автодетект архитектуры в `install.sh` и `shum-update`: `aarch64_cortex-a53`, `x86_64`, `arm_cortex-a7_neon-vfpv4`.
-
-Пакеты: `shum-0.4.2-*.{ipk,apk}`, `luci-app-shum-0.4.2-*.{ipk,apk}`.
+Пакеты: `shum-0.4.3-*.{ipk,apk}`, `luci-app-shum-0.4.3-*.{ipk,apk}`.

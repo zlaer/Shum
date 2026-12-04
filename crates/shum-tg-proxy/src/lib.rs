@@ -112,10 +112,11 @@ pub async fn start_with_overrides(
         ));
     }
 
+    let sock_buf_size = cfg.media_boost_mode.profile().socket_buffer_size;
     let connector: Arc<dyn OutboundConnector> = overrides
         .outbound_connector
         .clone()
-        .unwrap_or_else(|| Arc::new(Socket2OutboundConnector::default()));
+        .unwrap_or_else(|| Arc::new(Socket2OutboundConnector::with_buffer_size(sock_buf_size)));
 
     let resolver: Arc<dyn OriginalDstResolver> =
         if let Some(ref custom) = overrides.orig_dst_resolver {
@@ -248,6 +249,10 @@ pub async fn start_with_overrides(
             exp_state,
             cancel.clone(),
         ));
+    }
+
+    if !overrides.disable_startup_mask_probe {
+        tm.prewarm_default_pools();
     }
 
     Ok(TgProxyHandle {

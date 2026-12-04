@@ -110,6 +110,11 @@ with_running_flag() {
 
 case "$method" in
 	status)
+		if [ -s /var/run/shum/status.json ] \
+			&& grep -q '"running":' /var/run/shum/status.json 2>/dev/null \
+			&& grep -q '"version":' /var/run/shum/status.json 2>/dev/null; then
+			exec cat /var/run/shum/status.json
+		fi
 		exec shumctl status --json
 		;;
 	presets)

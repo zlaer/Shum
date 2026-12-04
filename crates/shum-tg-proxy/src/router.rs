@@ -123,7 +123,7 @@ pub async fn handle_transparent_conn(
     overrides: TgProxyRuntimeOverrides,
 ) {
     let _guard = ActiveConnGuard::new(metrics.clone());
-    let _ = stream.set_nodelay(true);
+    crate::platform::tune_client_socket(&stream, tm.cfg().media_boost_mode.profile().socket_buffer_size);
 
     let orig_dst = match resolver.resolve(&stream) {
         Ok(Some(addr)) => addr,
@@ -381,7 +381,7 @@ async fn passthrough_stream(
     );
 
     let connect_timeout = if telegram_dst {
-        Duration::from_secs(3)
+        Duration::from_millis(1200)
     } else {
         Duration::from_secs(10)
     };
@@ -426,7 +426,10 @@ async fn passthrough_stream(
         }
     };
 
-    let _ = upstream.set_nodelay(true);
+    crate::platform::tune_client_socket(
+        &upstream,
+        tm.cfg().media_boost_mode.profile().socket_buffer_size,
+    );
     if !peeked.is_empty() {
         metrics.add_bytes_in(None, peeked.len() as u64);
         if upstream.write_all(&peeked).await.is_err() || upstream.flush().await.is_err() {
@@ -459,7 +462,10 @@ pub struct ExplicitConnState {
 
 pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConnState>) {
     let _guard = ActiveConnGuard::new(state.metrics.clone());
-    let _ = stream.set_nodelay(true);
+    crate::platform::tune_client_socket(
+        &stream,
+        state.tm.cfg().media_boost_mode.profile().socket_buffer_size,
+    );
 
     let mut first = [0u8; 1];
     match tokio::time::timeout(HANDSHAKE_READ_TIMEOUT, stream.read_exact(&mut first)).await {

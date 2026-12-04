@@ -86,6 +86,14 @@ return view.extend({
 		tg.option(form.Value, 'max_age_secs', tr('Pool max age (seconds)'));
 		tg.option(form.Flag, 'fallback_cfproxy', tr('Cloudflare WS/H2 fallback'));
 		tg.option(form.Flag, 'tcp_fallback', tr('Direct TCP fallback'));
+		const mediaBoost = tg.option(form.ListValue, 'media_boost_mode', tr('Media boost mode'), tr('Controls parallel HTTP/2 media lanes, pipelining depth, and socket buffers for Telegram downloads.'));
+		if (mediaBoost && typeof mediaBoost.value === 'function') {
+			mediaBoost.value('economy', tr('Economy (low RAM)'));
+			mediaBoost.value('balanced', tr('Balanced (recommended)'));
+			mediaBoost.value('extreme', tr('Extreme (max speed)'));
+			mediaBoost.default = 'balanced';
+			mediaBoost.rmempty = false;
+		}
 		tg.option(form.Flag, 'explicit_enabled', tr('Explicit MTProto proxy'));
 		tg.option(form.Value, 'explicit_listen', tr('Explicit listen address'));
 		tg.option(form.Value, 'secret_hex', tr('MTProto secret'));
@@ -99,6 +107,7 @@ return view.extend({
 			Promise.resolve().then(function() {
 				uci.set('shum', 'tg_proxy', 'pool_size', '4');
 				uci.set('shum', 'tg_proxy', 'cf_proxy_domain', '');
+				uci.set('shum', 'tg_proxy', 'media_boost_mode', 'balanced');
 				return uci.save();
 			}).then(function() {
 				return uci.apply();

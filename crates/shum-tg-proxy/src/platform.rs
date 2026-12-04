@@ -28,6 +28,14 @@ pub trait OutboundConnector: Send + Sync + 'static {
         port: u16,
         bypass_mark: u32,
     ) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>;
+
+    fn prewarm_dns<'a>(
+        &'a self,
+        _host: &'a str,
+        _port: u16,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
 
 /// Production Linux `OriginalDstResolver` using `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST`.
@@ -62,8 +70,9 @@ impl OriginalDstResolver for StaticOriginalDstResolver {
     }
 }
 
-const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
 const DNS_CACHE_MAX_ENTRIES: usize = 128;
+const HAPPY_EYEBALLS_ADDR_STAGGER: Duration = Duration::from_millis(150);
 
 /// Default `socket2`-based non-blocking TCP connector setting `TCP_NODELAY`, buffer sizes,
 /// Linux `SO_MARK = bypass_mark`, and a short-lived in-memory DNS cache.
@@ -83,6 +92,13 @@ impl Default for Socket2OutboundConnector {
 }
 
 impl Socket2OutboundConnector {
+    pub fn with_buffer_size(buffer_size: usize) -> Self {
+        Self {
+            buffer_size: buffer_size.max(64 * 1024),
+            dns_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
     async fn resolve_cached(&self, host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)> {
         let now = Instant::now();
         {
@@ -119,12 +135,13 @@ impl Socket2OutboundConnector {
         cache.remove(&(host.to_string(), port));
     }
     async fn connect_one(&self, addr: SocketAddr, bypass_mark: u32) -> io::Result<TcpStream> {
-        let domain = Domain::for_address(addr);
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        sock.set_nonblocking(true)?;
-        sock.set_tcp_nodelay(true)?;
-        let _ = sock.set_recv_buffer_size(self.buffer_size);
-        let _ = sock.set_send_buffer_size(self.buffer_size);
+        let sock = match addr.ip() {
+            IpAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            IpAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+        sock.set_nodelay(true)?;
+        let _ = sock.set_recv_buffer_size(self.buffer_size as u32);
+        let _ = sock.set_send_buffer_size(self.buffer_size as u32);
 
         #[cfg(target_os = "linux")]
         if bypass_mark != 0 {
@@ -133,20 +150,79 @@ impl Socket2OutboundConnector {
         #[cfg(not(target_os = "linux"))]
         let _ = bypass_mark;
 
-        match sock.connect(&addr.into()) {
-            Ok(()) => {}
-            Err(e) if is_connect_in_progress(&e) => {}
-            Err(e) => return Err(e),
+        sock.connect(addr).await
+    }
+
+    async fn connect_addrs_hedged(
+        &self,
+        addrs: Vec<SocketAddr>,
+        bypass_mark: u32,
+    ) -> io::Result<TcpStream> {
+        if addrs.len() <= 1 {
+            return match addrs.into_iter().next() {
+                Some(addr) => self.connect_one(addr, bypass_mark).await,
+                None => Err(io::Error::other("failed to connect to any resolved address")),
+            };
         }
 
-        let std_stream: std::net::TcpStream = sock.into();
-        let stream = TcpStream::from_std(std_stream)?;
-        stream.writable().await?;
-        if let Some(err) = stream.take_error()? {
-            return Err(err);
+        let wave_len = addrs.len().min(3);
+        let rest = addrs[wave_len..].to_vec();
+        let mut wave = addrs[..wave_len].iter().copied();
+        let mut set = tokio::task::JoinSet::new();
+
+        if let Some(first) = wave.next() {
+            let conn = self.clone();
+            set.spawn(async move { conn.connect_one(first, bypass_mark).await });
         }
-        Ok(stream)
+
+        let mut last_err = None;
+        let delay = tokio::time::sleep(HAPPY_EYEBALLS_ADDR_STAGGER);
+        tokio::pin!(delay);
+        tokio::select! {
+            _ = &mut delay => {}
+            joined = set.join_next() => {
+                match joined {
+                    Some(Ok(Ok(stream))) => return Ok(stream),
+                    Some(Ok(Err(e))) => last_err = Some(e),
+                    _ => {}
+                }
+            }
+        }
+
+        for addr in wave {
+            let conn = self.clone();
+            set.spawn(async move { conn.connect_one(addr, bypass_mark).await });
+        }
+
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(stream)) => {
+                    set.abort_all();
+                    return Ok(stream);
+                }
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => {}
+            }
+        }
+
+        for addr in rest {
+            match self.connect_one(addr, bypass_mark).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        Err(last_err
+            .unwrap_or_else(|| io::Error::other("failed to connect to any resolved address")))
     }
+}
+
+pub fn tune_client_socket(stream: &TcpStream, buffer_size: usize) {
+    let _ = stream.set_nodelay(true);
+    let buf = buffer_size.max(64 * 1024);
+    let sock = socket2::SockRef::from(stream);
+    let _ = sock.set_recv_buffer_size(buf);
+    let _ = sock.set_send_buffer_size(buf);
 }
 
 impl OutboundConnector for Socket2OutboundConnector {
@@ -171,42 +247,34 @@ impl OutboundConnector for Socket2OutboundConnector {
                     .await;
             }
             let (addrs, from_cache) = self.resolve_cached(host, port).await?;
-            let mut last_err = None;
-            for addr in addrs {
-                match self.connect_one(addr, bypass_mark).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            if from_cache {
-                self.invalidate_dns(host, port);
-                let (fresh_addrs, _) = self.resolve_cached(host, port).await?;
-                for addr in fresh_addrs {
-                    match self.connect_one(addr, bypass_mark).await {
-                        Ok(stream) => return Ok(stream),
-                        Err(e) => last_err = Some(e),
+            match self.connect_addrs_hedged(addrs, bypass_mark).await {
+                Ok(stream) => Ok(stream),
+                Err(e) => {
+                    if from_cache {
+                        self.invalidate_dns(host, port);
+                        if let Ok((fresh_addrs, _)) = self.resolve_cached(host, port).await {
+                            if let Ok(stream) = self.connect_addrs_hedged(fresh_addrs, bypass_mark).await {
+                                return Ok(stream);
+                            }
+                        }
                     }
+                    Err(e)
                 }
             }
-            Err(last_err
-                .unwrap_or_else(|| io::Error::other("failed to connect to any resolved address")))
         })
     }
-}
 
-fn is_connect_in_progress(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::WouldBlock {
-        return true;
+    fn prewarm_dns<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if host.parse::<IpAddr>().is_err() {
+                let _ = self.resolve_cached(host, port).await;
+            }
+        })
     }
-    #[cfg(unix)]
-    if err.raw_os_error() == Some(libc::EINPROGRESS) {
-        return true;
-    }
-    #[cfg(windows)]
-    if err.raw_os_error() == Some(10035) {
-        return true;
-    }
-    false
 }
 
 /// Binds a non-blocking TCP listener; for IPv6, enforces `IPV6_V6ONLY` when `only_v6` is true
@@ -367,7 +435,7 @@ mod linux_impl {
     use std::mem::{size_of, zeroed};
     use std::os::unix::io::AsRawFd;
 
-    pub fn set_so_mark(sock: &Socket, bypass_mark: u32) -> io::Result<()> {
+    pub fn set_so_mark<T: AsRawFd>(sock: &T, bypass_mark: u32) -> io::Result<()> {
         let fd = sock.as_raw_fd();
         let mark: libc::c_uint = bypass_mark;
         let rc = unsafe {
@@ -522,5 +590,28 @@ mod tests {
         connector.invalidate_dns("localhost", 443);
         let (_, cached3) = connector.resolve_cached("localhost", 443).await.unwrap();
         assert!(!cached3);
+    }
+
+    #[tokio::test]
+    async fn test_connect_host_races_past_stalled_ip() {
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let fast = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { fast.accept().await });
+
+        let connector = Socket2OutboundConnector::default();
+        let stream = tokio::time::timeout(
+            Duration::from_secs(3),
+            connector.connect_addrs_hedged(vec![dead_addr, fast_addr], 0),
+        )
+        .await
+        .expect("hedged IP dial timed out")
+        .expect("hedged IP dial should succeed via fast_addr");
+        assert_eq!(stream.peer_addr().unwrap(), fast_addr);
+        drop(stream);
+        let _ = accept_task.await;
     }
 }

@@ -1322,3 +1322,29 @@ fn block_google_quic_toggle_and_backup_bundle_roundtrip() {
     cfg.zapret.watchdog_interval_secs = 10;
     assert!(cfg.validate().is_err());
 }
+
+#[test]
+fn media_boost_mode_roundtrip_and_profiles() {
+    use shum_core::MediaBoostMode;
+
+    let mut cfg = ShumConfig::default();
+    assert_eq!(cfg.tg_proxy.media_boost_mode, MediaBoostMode::Balanced);
+    assert_eq!(cfg.tg_proxy.media_boost_mode.profile().h2_lanes_per_dc, 4);
+
+    for (raw, expected, lanes, depth) in [
+        ("economy", MediaBoostMode::Economy, 2, 6),
+        ("balanced", MediaBoostMode::Balanced, 4, 12),
+        ("extreme", MediaBoostMode::Extreme, 6, 20),
+    ] {
+        cfg.tg_proxy.media_boost_mode = raw.parse().unwrap();
+        let uci = cfg.to_uci();
+        assert!(uci.contains(&format!("option media_boost_mode '{raw}'")));
+        let reparsed = ShumConfig::from_uci_str(&uci).unwrap();
+        assert_eq!(reparsed.tg_proxy.media_boost_mode, expected);
+        let profile = reparsed.tg_proxy.media_boost_mode.profile();
+        assert_eq!(profile.h2_lanes_per_dc, lanes);
+        assert_eq!(profile.h2_pipeline_depth, depth);
+    }
+
+    assert!("turbo".parse::<MediaBoostMode>().is_err());
+}

@@ -86,6 +86,89 @@ impl FromStr for IpSetMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaBoostMode {
+    Economy,
+    #[default]
+    Balanced,
+    Extreme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaBoostProfile {
+    pub h2_lanes_per_dc: usize,
+    pub h2_pipeline_depth: usize,
+    pub h2_channel_requests: usize,
+    pub h2_channel_bytes: usize,
+    pub h2_stream_window: u32,
+    pub h2_conn_window: u32,
+    pub socket_buffer_size: usize,
+    pub prewarm_dcs: &'static [u16],
+}
+
+impl MediaBoostMode {
+    pub const fn profile(self) -> MediaBoostProfile {
+        match self {
+            MediaBoostMode::Economy => MediaBoostProfile {
+                h2_lanes_per_dc: 2,
+                h2_pipeline_depth: 6,
+                h2_channel_requests: 32,
+                h2_channel_bytes: 32 * 1024 * 1024,
+                h2_stream_window: 1024 * 1024,
+                h2_conn_window: 8 * 1024 * 1024,
+                socket_buffer_size: 128 * 1024,
+                prewarm_dcs: &[2, 4],
+            },
+            MediaBoostMode::Balanced => MediaBoostProfile {
+                h2_lanes_per_dc: 4,
+                h2_pipeline_depth: 12,
+                h2_channel_requests: 64,
+                h2_channel_bytes: 64 * 1024 * 1024,
+                h2_stream_window: 2 * 1024 * 1024,
+                h2_conn_window: 16 * 1024 * 1024,
+                socket_buffer_size: 512 * 1024,
+                prewarm_dcs: &[2, 4],
+            },
+            MediaBoostMode::Extreme => MediaBoostProfile {
+                h2_lanes_per_dc: 6,
+                h2_pipeline_depth: 20,
+                h2_channel_requests: 128,
+                h2_channel_bytes: 128 * 1024 * 1024,
+                h2_stream_window: 4 * 1024 * 1024,
+                h2_conn_window: 32 * 1024 * 1024,
+                socket_buffer_size: 1024 * 1024,
+                prewarm_dcs: &[1, 2, 3, 4, 5],
+            },
+        }
+    }
+}
+
+impl fmt::Display for MediaBoostMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            MediaBoostMode::Economy => "economy",
+            MediaBoostMode::Balanced => "balanced",
+            MediaBoostMode::Extreme => "extreme",
+        })
+    }
+}
+
+impl FromStr for MediaBoostMode {
+    type Err = ShumError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "economy" => Ok(MediaBoostMode::Economy),
+            "balanced" => Ok(MediaBoostMode::Balanced),
+            "extreme" => Ok(MediaBoostMode::Extreme),
+            other => Err(ShumError::Validation(format!(
+                "invalid media_boost_mode '{other}' (expected economy|balanced|extreme)"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortRange {
     pub start: u16,
@@ -228,6 +311,7 @@ pub struct ZapretConfig {
     pub block_google_quic: bool,
     pub watchdog_enabled: bool,
     pub watchdog_interval_secs: u64,
+    pub nfq_packet_cutoff: u32,
     pub extra_args: String,
     pub custom_profiles: Vec<String>,
 }
@@ -252,6 +336,7 @@ impl Default for ZapretConfig {
             block_google_quic: true,
             watchdog_enabled: false,
             watchdog_interval_secs: 300,
+            nfq_packet_cutoff: 20,
             extra_args: String::new(),
             custom_profiles: Vec::new(),
         }
@@ -273,6 +358,8 @@ pub struct TgProxyConfig {
     pub cf_proxy_domain: String,
     pub fallback_cfproxy: bool,
     pub tcp_fallback: bool,
+    #[serde(default)]
+    pub media_boost_mode: MediaBoostMode,
     pub bypass_mark: u32,
     pub telegram_cidrs_v4: Vec<String>,
     pub telegram_cidrs_v6: Vec<String>,
@@ -320,6 +407,7 @@ impl Default for TgProxyConfig {
             cf_proxy_domain: String::new(),
             fallback_cfproxy: true,
             tcp_fallback: true,
+            media_boost_mode: MediaBoostMode::Balanced,
             bypass_mark: 0x0800_0000,
             telegram_cidrs_v4: DEFAULT_TG_CIDRS_V4
                 .iter()
@@ -594,6 +682,10 @@ impl ShumConfig {
             self.zapret.watchdog_interval_secs
         ));
         out.push_str(&format!(
+            "\toption nfq_packet_cutoff '{}'\n",
+            self.zapret.nfq_packet_cutoff
+        ));
+        out.push_str(&format!(
             "\toption extra_args '{}'\n",
             escape_uci(&self.zapret.extra_args)
         ));
@@ -664,6 +756,10 @@ impl ShumConfig {
         out.push_str(&format!(
             "\toption tcp_fallback '{}'\n",
             if self.tg_proxy.tcp_fallback { "1" } else { "0" }
+        ));
+        out.push_str(&format!(
+            "\toption media_boost_mode '{}'\n",
+            self.tg_proxy.media_boost_mode
         ));
         out.push_str(&format!(
             "\toption bypass_mark '0x{:08x}'\n",
@@ -746,6 +842,11 @@ impl ShumConfig {
         if !(60..=3600).contains(&self.zapret.watchdog_interval_secs) {
             return Err(ShumError::Validation(
                 "zapret.watchdog_interval_secs must be between 60 and 3600".to_string(),
+            ));
+        }
+        if self.zapret.nfq_packet_cutoff > 200 {
+            return Err(ShumError::Validation(
+                "zapret.nfq_packet_cutoff must be between 0 and 200".to_string(),
             ));
         }
         if self.tg_proxy.bypass_mark == 0 {
@@ -1038,6 +1139,13 @@ fn apply_uci_option(
                     message: format!("invalid watchdog_interval_secs '{val}'"),
                 })?;
         }
+        (UciSection::Zapret, "nfq_packet_cutoff") => {
+            cfg.zapret.nfq_packet_cutoff =
+                val.trim().parse().map_err(|_| ShumError::UciParse {
+                    line: line_no,
+                    message: format!("invalid nfq_packet_cutoff '{val}'"),
+                })?;
+        }
         (UciSection::Zapret, "extra_args") => cfg.zapret.extra_args = val.trim().to_string(),
 
         (UciSection::TgProxy, "transparent_enabled") => {
@@ -1079,6 +1187,13 @@ fn apply_uci_option(
         }
         (UciSection::TgProxy, "tcp_fallback") => {
             cfg.tg_proxy.tcp_fallback = parse_bool(val, line_no)?;
+        }
+        (UciSection::TgProxy, "media_boost_mode") => {
+            cfg.tg_proxy.media_boost_mode =
+                val.parse::<MediaBoostMode>().map_err(|e| ShumError::UciParse {
+                line: line_no,
+                message: e.to_string(),
+            })?;
         }
         (UciSection::TgProxy, "bypass_mark") => {
             cfg.tg_proxy.bypass_mark = parse_u32_hex_or_dec(val, line_no)?;
