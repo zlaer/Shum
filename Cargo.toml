@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 authors = ["Shum Contributors"]
@@ -16,6 +16,7 @@ repository = "https://github.com/zlaer/Shum"
 [workspace.dependencies]
 # Core (pure Rust, zero C deps)
 ipnet = "2.12"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

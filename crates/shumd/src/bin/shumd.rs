@@ -75,12 +75,13 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
     #[cfg(unix)]
-    let (mut terminate, mut hangup, mut usr1) = {
+    let (mut terminate, mut hangup, mut usr1, mut usr2) = {
         use tokio::signal::unix::{SignalKind, signal};
         (
             signal(SignalKind::terminate()).context("register SIGTERM handler")?,
             signal(SignalKind::hangup()).context("register SIGHUP handler")?,
             signal(SignalKind::user_defined1()).context("register SIGUSR1 handler")?,
+            signal(SignalKind::user_defined2()).context("register SIGUSR2 handler")?,
         )
     };
 
@@ -107,8 +108,9 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
         let pid = nfqws2_pid.clone();
         let nft = nft_path.clone();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let debug_stdout = cfg.zapret.debug;
         supervisor = Some(tokio::spawn(async move {
-            supervise_nfqws2(executable, nfq_args, stop, pid, nft, Some(ready_tx)).await;
+            supervise_nfqws2(executable, nfq_args, debug_stdout, stop, pid, nft, Some(ready_tx)).await;
         }));
         // Do not install queue rules until nfqws2 is demonstrably running:
         // a queued packet without a live queue handler is dropped by nftables,
@@ -211,7 +213,93 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
     #[cfg(unix)]
     {
+        #[derive(Clone, Copy)]
+        enum ReloadEvent {
+            ApplyNft,
+            ReloadLists,
+        }
+        let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<ReloadEvent>(8);
+        let reload_worker = {
+            let stop = cancel.clone();
+            let cfg_path = args.config.clone();
+            let nft_path = nft_path.clone();
+            let nfq_pid = nfqws2_pid.clone();
+            let tg_only = args.tg_proxy_only;
+            tokio::spawn(async move {
+                loop {
+                    let ev = tokio::select! {
+                        _ = stop.cancelled() => break,
+                        msg = reload_rx.recv() => match msg {
+                            Some(v) => v,
+                            None => break,
+                        }
+                    };
+                    match ev {
+                        ReloadEvent::ApplyNft => {
+                            if !tg_only {
+                                info!("resyncing nftables rules");
+                                if let Err(e) = apply_nft(&nft_path).await {
+                                    warn!("nftables resync failed: {e}");
+                                }
+                            }
+                        }
+                        ReloadEvent::ReloadLists => {
+                            info!("reloading lists via SIGUSR2");
+                            let pid = nfq_pid.load(Ordering::Relaxed);
+                            if pid != 0 {
+                                let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) };
+                                if rc != 0 {
+                                    warn!(
+                                        "failed to send SIGHUP to nfqws2 pid={pid}: {}",
+                                        std::io::Error::last_os_error()
+                                    );
+                                }
+                            }
+                            if !tg_only {
+                                let cp = cfg_path.clone();
+                                let np = nft_path.clone();
+                                match tokio::task::spawn_blocking(move || -> Result<()> {
+                                    let latest_cfg = shumd::load_config(&cp)?;
+                                    let rendered = shumd::render_nft(&latest_cfg)?;
+                                    shumd::atomic_write_nosync(&np, rendered.as_bytes())?;
+                                    Ok(())
+                                })
+                                .await
+                                {
+                                    Ok(Ok(())) => {
+                                        if let Err(e) = apply_nft(&nft_path).await {
+                                            warn!("nftables resync after list reload failed: {e}");
+                                        }
+                                    }
+                                    Ok(Err(e)) => warn!("failed to regenerate nftables after list reload: {e}"),
+                                    Err(e) => warn!("list reload task panicked: {e}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let mut lists_interval = (cfg.global.lists_update_interval_hours > 0).then(|| {
+            let mut iv = tokio::time::interval(Duration::from_secs(
+                u64::from(cfg.global.lists_update_interval_hours) * 3600,
+            ));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv
+        });
+        if let Some(ref mut iv) = lists_interval {
+            // Skip immediate t=0 fire so startup stays instant.
+            iv.tick().await;
+        }
         loop {
+            let lists_tick = async {
+                match lists_interval.as_mut() {
+                    Some(iv) => {
+                        iv.tick().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 result = &mut ctrl_c => {
                     if let Err(e) = result { warn!("signal handler error: {e}"); }
@@ -220,12 +308,28 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
                 _ = terminate.recv() => { info!("received SIGTERM; shutting down"); break; },
                 _ = hangup.recv() => { info!("received SIGHUP; shutting down for procd restart"); break; },
                 _ = usr1.recv() => {
-                    if !args.tg_proxy_only {
-                        info!("received SIGUSR1; resyncing nftables rules");
-                        if let Err(e) = apply_nft(&nft_path).await {
-                            warn!("nftables resync failed: {e}");
-                        }
+                    if let Some(ref handle) = proxy {
+                        handle.flush_caches();
                     }
+                    let _ = reload_tx.try_send(ReloadEvent::ApplyNft);
+                },
+                _ = usr2.recv() => {
+                    let _ = reload_tx.try_send(ReloadEvent::ReloadLists);
+                },
+                _ = lists_tick => {
+                    let cfg_clone = cfg.clone();
+                    let tx = reload_tx.clone();
+                    tokio::spawn(async move {
+                        info!("scheduled list auto-update starting");
+                        match tokio::task::spawn_blocking(move || shumd::update_lists_from_upstream(&cfg_clone)).await {
+                            Ok(Ok(summary)) => {
+                                info!("scheduled list auto-update finished: {}", summary["updated"]);
+                                let _ = tx.try_send(ReloadEvent::ReloadLists);
+                            }
+                            Ok(Err(e)) => warn!("scheduled list auto-update failed: {e}"),
+                            Err(e) => warn!("scheduled list auto-update task panicked: {e}"),
+                        }
+                    });
                 },
                 _ = refresh.tick() => {
                     refresh_status(
@@ -240,6 +344,8 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
                 },
             }
         }
+        drop(reload_tx);
+        let _ = reload_worker.await;
     }
     #[cfg(not(unix))]
     loop {
@@ -289,6 +395,7 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
 async fn supervise_nfqws2(
     executable: PathBuf,
     args: Vec<String>,
+    debug_stdout: bool,
     cancel: CancellationToken,
     pid: Arc<AtomicU32>,
     nft_path: PathBuf,
@@ -304,7 +411,7 @@ async fn supervise_nfqws2(
         command
             .args(&args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if debug_stdout { Stdio::inherit() } else { Stdio::null() })
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         #[cfg(target_os = "linux")]

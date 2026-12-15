@@ -64,21 +64,20 @@ return view.extend({
 	render: function(lists) {
 		const tr = (i18n && typeof i18n.tr === 'function') ? i18n.tr.bind(i18n) : function(s) { return _(s); };
 
-		const styles = E('style', {}, [
-			'.shum-list-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0.9rem; margin: 0.75rem 0 1.45rem; }',
-			'.shum-card { border: 1px solid rgba(127,127,127,0.24); border-radius: 8px; padding: 0.95rem 1.05rem; background: rgba(127,127,127,0.05); display: flex; flex-direction: column; justify-content: space-between; gap: 0.65rem; }',
-			'.shum-card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }',
-			'.shum-card-title { font-size: 1rem; font-weight: 600; margin: 0; font-family: monospace; }',
-			'.shum-card-role { font-size: 0.78rem; font-weight: 600; opacity: 0.72; margin-top: 0.2rem; }',
-			'.shum-card-desc { font-size: 0.85rem; line-height: 1.4; opacity: 0.85; margin: 0.35rem 0 0; }',
-			'.shum-pill { font-size: 0.78rem; font-weight: 600; padding: 0.18rem 0.55rem; border-radius: 999px; white-space: nowrap; }',
-			'.shum-pill-ok { background: rgba(34,197,94,0.16); color: #16a34a; border: 1px solid rgba(34,197,94,0.35); }',
-			'.shum-pill-off { background: rgba(239,68,68,0.14); color: #dc2626; border: 1px solid rgba(239,68,68,0.32); }',
-			'.shum-pill-muted { background: rgba(127,127,127,0.14); color: inherit; opacity: 0.8; border: 1px solid rgba(127,127,127,0.28); }',
-			'.shum-list-editor { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 0.86rem; resize: vertical; }',
-			'.shum-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }',
-			'.shum-list-message { font-size: 0.84rem; opacity: 0.88; }'
-		].join('\n'));
+		const extraCss = '.shum-list-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0.9rem; margin: 0.75rem 0 1.45rem; }\n.shum-list-editor { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 0.86rem; resize: vertical; }\n.shum-card-role { font-size: 0.78rem; font-weight: 600; opacity: 0.72; margin-top: 0.2rem; }\n.shum-card-desc { font-size: 0.85rem; line-height: 1.4; opacity: 0.85; margin: 0.35rem 0 0; }\n.shum-list-message { font-size: 0.84rem; opacity: 0.88; }';
+		const styles = (i18n && typeof i18n.commonStyles === 'function') ? i18n.commonStyles(extraCss) : E('style', {}, extraCss);
+
+		function validateListLocal(listName, text) {
+			const isCidrList = (listName === 'ipset-exclude-user' || listName === 'tg-cidrs');
+			const rawLines = String(text || '').split(/\r?\n/);
+			for (let i = 0; i < rawLines.length; i++) {
+				const line = rawLines[i].trim();
+				if (!line || line.charAt(0) === '#' || line.charAt(0) === ';') continue;
+				if (/\s/.test(line) || (isCidrList && !/[.:/]/.test(line)))
+					return tr('Invalid domain or IP entry detected on line ') + (i + 1);
+			}
+			return null;
+		}
 
 		const cards = (lists || []).map(function(item, idx) {
 			const name = String((item && item.name) || listNames[idx] || 'list');
@@ -104,7 +103,25 @@ return view.extend({
 				? E('button', { 'class': 'btn cbi-button cbi-button-reset', 'type': 'button' }, tr('Clear'))
 				: null;
 
+			let savedValue = content;
+			function refreshDirtyPill() {
+				const cnt = countEntries(editor.value) + ' ' + tr('entries');
+				if (editor.value !== savedValue) {
+					pill.className = 'shum-pill shum-pill-warn';
+					pill.textContent = tr('Unsaved') + ' (' + countEntries(editor.value) + ')';
+				} else {
+					pill.className = 'shum-pill shum-pill-muted';
+					pill.textContent = cnt;
+				}
+			}
+			editor.addEventListener('input', refreshDirtyPill);
+
 			function persistContent(nextValue) {
+				const localErr = validateListLocal(name, nextValue);
+				if (localErr) {
+					message.textContent = localErr;
+					return;
+				}
 				save.disabled = true;
 				if (clearBtn) clearBtn.disabled = true;
 				message.textContent = tr('Saving...');
@@ -113,6 +130,7 @@ return view.extend({
 						message.textContent = String(result.error || tr('Save failed'));
 						return;
 					}
+					savedValue = nextValue;
 					editor.value = nextValue;
 					pill.className = 'shum-pill shum-pill-ok';
 					pill.textContent = countEntries(nextValue) + ' ' + tr('entries');

@@ -11,8 +11,10 @@ pub mod ws_client;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -42,12 +44,19 @@ pub struct BoundAddrs {
 pub struct TgProxyHandle {
     addrs: BoundAddrs,
     cancel: CancellationToken,
+    tm: Option<Arc<TransportManager>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl TgProxyHandle {
     pub fn local_addrs(&self) -> &BoundAddrs {
         &self.addrs
+    }
+
+    pub fn flush_caches(&self) {
+        if let Some(tm) = &self.tm {
+            tm.flush_runtime_caches();
+        }
     }
 
     pub fn shutdown(&self) {
@@ -138,6 +147,7 @@ pub async fn start_with_overrides(
 
     let mut addrs = BoundAddrs::default();
     let mut tasks = Vec::new();
+    let conn_limit = Arc::new(Semaphore::new(512));
 
     if cfg.transparent_enabled {
         let v4_addr: SocketAddr = cfg.transparent_listen_v4.parse().map_err(|e| {
@@ -161,6 +171,7 @@ pub async fn start_with_overrides(
             tm.clone(),
             metrics.clone(),
             overrides.clone(),
+            conn_limit.clone(),
             cancel.clone(),
         ));
 
@@ -185,6 +196,7 @@ pub async fn start_with_overrides(
                         tm.clone(),
                         metrics.clone(),
                         overrides.clone(),
+                        conn_limit.clone(),
                         cancel.clone(),
                     ));
                 }
@@ -211,28 +223,61 @@ pub async fn start_with_overrides(
         let bound_exp = exp_listener.local_addr()?;
         addrs.explicit = Some(bound_exp);
 
-        let profiled_appdata_len = if overrides.disable_startup_mask_probe {
-            None
-        } else {
+        let profiled_appdata_len = Arc::new(AtomicUsize::new(0));
+        if !overrides.disable_startup_mask_probe {
             let mask_domain = match &parsed_secret {
-                ParsedSecret::Ee { domain, .. } => domain.as_str(),
-                _ => cfg.fake_tls_domain.trim(),
+                ParsedSecret::Ee { domain, .. } => domain.clone(),
+                _ => cfg.fake_tls_domain.trim().to_string(),
             };
-            probe_appdata_len(
-                mask_domain,
-                overrides.mask_addr,
-                connector.as_ref(),
-                cfg.bypass_mark,
-            )
-            .await
-        };
+            if overrides.mask_addr.is_some() {
+                if let Some(len) = probe_appdata_len(
+                    &mask_domain,
+                    overrides.mask_addr,
+                    connector.as_ref(),
+                    cfg.bypass_mark,
+                )
+                .await
+                {
+                    profiled_appdata_len.store(len, Ordering::Relaxed);
+                }
+            } else {
+                let mask_addr = overrides.mask_addr;
+                let probe_conn = connector.clone();
+                let bypass_mark = cfg.bypass_mark;
+                let probe_slot = profiled_appdata_len.clone();
+                let probe_metrics = metrics.clone();
+                let probe_cancel = cancel.clone();
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        if let Some(len) = probe_appdata_len(
+                            &mask_domain,
+                            mask_addr,
+                            probe_conn.as_ref(),
+                            bypass_mark,
+                        )
+                        .await
+                        {
+                            probe_slot.store(len, Ordering::Relaxed);
+                            probe_metrics.log(
+                                LogLevel::Debug,
+                                "tg_proxy",
+                                format!("measured mask AppData len={len} for '{mask_domain}'"),
+                            );
+                            break;
+                        }
+                        tokio::select! {
+                            _ = probe_cancel.cancelled() => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                        }
+                    }
+                }));
+            }
+        }
 
         metrics.log(
             LogLevel::Info,
             "tg_proxy",
-            format!(
-                "explicit MTProto listener bound on {bound_exp} (profiled_appdata={profiled_appdata_len:?})"
-            ),
+            format!("explicit MTProto listener bound on {bound_exp}"),
         );
 
         let exp_state = Arc::new(ExplicitConnState {
@@ -247,6 +292,7 @@ pub async fn start_with_overrides(
         tasks.push(spawn_explicit_accept_loop(
             exp_listener,
             exp_state,
+            conn_limit.clone(),
             cancel.clone(),
         ));
     }
@@ -258,6 +304,7 @@ pub async fn start_with_overrides(
     Ok(TgProxyHandle {
         addrs,
         cancel,
+        tm: Some(tm),
         tasks,
     })
 }
@@ -269,6 +316,7 @@ fn spawn_transparent_accept_loop(
     tm: Arc<TransportManager>,
     metrics: Arc<TgProxyMetrics>,
     overrides: TgProxyRuntimeOverrides,
+    conn_limit: Arc<Semaphore>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -278,12 +326,17 @@ fn spawn_transparent_accept_loop(
                 res = listener.accept() => {
                     match res {
                         Ok((stream, _peer)) => {
+                            let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                                metrics.inc_errors();
+                                continue;
+                            };
                             let resolver = resolver.clone();
                             let connector = connector.clone();
                             let tm = tm.clone();
                             let metrics = metrics.clone();
                             let overrides = overrides.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 handle_transparent_conn(
                                     stream, resolver, connector, tm, metrics, overrides,
                                 )
@@ -309,6 +362,7 @@ fn spawn_transparent_accept_loop(
 fn spawn_explicit_accept_loop(
     listener: TcpListener,
     state: Arc<ExplicitConnState>,
+    conn_limit: Arc<Semaphore>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -318,8 +372,13 @@ fn spawn_explicit_accept_loop(
                 res = listener.accept() => {
                     match res {
                         Ok((stream, _peer)) => {
+                            let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                                state.metrics.inc_errors();
+                                continue;
+                            };
                             let state = state.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 handle_explicit_conn(stream, state).await;
                             });
                         }

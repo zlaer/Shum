@@ -61,11 +61,11 @@ pub fn verify_client_hello(
     let mut client_random = [0u8; 32];
     client_random.copy_from_slice(&client_hello[11..43]);
 
-    let mut zeroed = client_hello.to_vec();
-    zeroed[11..43].fill(0);
-
+    const ZERO_RANDOM: [u8; 32] = [0u8; 32];
     let mut mac = HmacSha256::new_from_slice(secret).ok()?;
-    mac.update(&zeroed);
+    mac.update(&client_hello[..11]);
+    mac.update(&ZERO_RANDOM);
+    mac.update(&client_hello[43..]);
     let expected = mac.finalize().into_bytes();
 
     // Constant-time compare expected[0..28] vs client_random[0..28]
@@ -555,7 +555,7 @@ impl<S> FakeTlsStream<S> {
                 buf: [0u8; 5],
                 pos: 0,
             },
-            scratch: vec![0u8; 4096],
+            scratch: Vec::new(),
             write_buf: Vec::new(),
             write_pos: 0,
         }
@@ -622,6 +622,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for FakeTlsStream<S> {
                     }
                 }
                 ReadState::SkippingRecord { remaining } => {
+                    if this.scratch.is_empty() {
+                        this.scratch.resize(4096, 0);
+                    }
                     while *remaining > 0 {
                         let to_read = (*remaining).min(this.scratch.len());
                         let mut rb = ReadBuf::new(&mut this.scratch[..to_read]);

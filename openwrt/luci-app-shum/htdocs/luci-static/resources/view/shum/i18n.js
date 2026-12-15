@@ -214,7 +214,54 @@ const dicts = {
 		'Time window in seconds in which failed attempts are counted (5-600).': 'Интервал в секундах для подсчёта сбоев одного домена (5-600).',
 		'DPI Bypass • Auto-Detected Domains': 'Обход DPI • Авто-найденные домены',
 		'Domains automatically discovered by nfqws2 on DPI failure (also active when auto-detect is off). Editable; Clear empties the list.': 'Домены, автоматически найденные nfqws2 при сбоях DPI (работают и при выключенном детекторе). Можно редактировать или очистить.',
-		'Clear': 'Очистить'
+		'Clear': 'Очистить',
+
+		'Diagnostics (Doctor)': 'Диагностика (Doctor)',
+		'Healthy': 'Норма',
+		'Attention': 'Внимание',
+		'Flow Offloading': 'Flow Offloading',
+		'Enabled (may bypass DPI)': 'Включён (может мешать обходу DPI)',
+		'Off': 'Выкл.',
+		'nfqueue': 'nfqueue',
+		'Redials / Stale': 'Переподкл. / Мёртвых',
+		'H2 req / Masked': 'H2 запр. / Маскир.',
+		'Top CF domains': 'Лучшие CF-домены',
+		'Reload page': 'Обновить страницу',
+		'Client Filter': 'Фильтр устройств LAN',
+		'Client filter mode': 'Режим фильтрации клиентов',
+		'All LAN devices': 'Все устройства сети',
+		'Only selected IPs / MACs': 'Только указанные IP / MAC',
+		'Exclude selected IPs / MACs': 'Исключить указанные IP / MAC',
+		'Client IPs / CIDRs': 'IP или подсети (CIDR) клиентов',
+		'Client MAC addresses': 'MAC-адреса клиентов',
+		'Auto-update lists interval (hours)': 'Автообновление списков (часов)',
+		'0 disables scheduled updates (range 0-168 hours).': '0 отключает фоновое обновление (диапазон 0-168 часов).',
+		'Bypass cutoff (packets)': 'Отсечка очереди (пакетов)',
+		'Packets tracked per flow before offloading remaining traffic to fast-path (0 disables cutoff).': 'Число первых пакетов потока в очереди nfqws2 до передачи на fast-path (0 — без отсечки).',
+		'Flow offload exemption': 'Исключать меченые пакеты из Flow Offloading',
+		'Debug logging': 'Отладка nfqws2 (--debug)',
+		'General': 'Основные',
+		'Advanced': 'Расширенные',
+		'Devices & Auto-update': 'Устройства и автообновление',
+		'Explicit & Secrets': 'Explicit и секреты',
+		'Telegram Proxy Link': 'Ссылка tg://proxy и секрет',
+		'Generate random ee-secret for Fake-TLS explicit proxy and copy tg://proxy link for Telegram clients.': 'Генерация случайного ee-секрета для Fake-TLS и копирование ссылки tg://proxy для клиентов.',
+		'Generate ee-secret': 'Сгенерировать ee-секрет',
+		'Copy tg://proxy': 'Копировать tg://proxy',
+		'Copied!': 'Скопировано!',
+		'Quick Site Check': 'Быстрая проверка сайта',
+		'Tests direct connection vs active Shum bypass for a single host in ~2 seconds.': 'Сравнивает прямое соединение и обход через Shum для одного домена за ~2 секунды.',
+		'Enter domain (e.g. youtube.com or rutracker.org)': 'Введите домен (напр. youtube.com или rutracker.org)',
+		'Check site': 'Проверить сайт',
+		'Add to list-general-user': 'Добавить в list-general-user',
+		'Added!': 'Добавлено!',
+		'Direct': 'Напрямую',
+		'Via Shum': 'Через Shum',
+		'Timeout': 'Таймаут',
+		'Unsaved': 'Есть правки',
+		'Invalid domain or IP entry detected on line ': 'Некорректная запись домена или IP в строке ',
+		'Search logs...': 'Фильтр по тексту...',
+		'Auto-refresh': 'Автообновление'
 	},
 	en: {}
 };
@@ -254,5 +301,26 @@ return baseclass.extend({
 		if (table && Object.prototype.hasOwnProperty.call(table, key))
 			return table[key];
 		return (typeof _ === 'function') ? _(key) : String(key);
+	},
+
+	commonCss: [
+		'.shum-card { border: 1px solid rgba(127,127,127,0.24); border-radius: 8px; padding: 0.95rem 1.05rem; background: rgba(127,127,127,0.05); display: flex; flex-direction: column; justify-content: space-between; gap: 0.55rem; }',
+		'.shum-card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }',
+		'.shum-card-title { font-size: 1rem; font-weight: 600; margin: 0; }',
+		'.shum-pill { font-size: 0.78rem; font-weight: 600; padding: 0.18rem 0.55rem; border-radius: 999px; white-space: nowrap; }',
+		'.shum-pill-ok { background: rgba(34,197,94,0.16); color: #16a34a; border: 1px solid rgba(34,197,94,0.35); }',
+		'.shum-pill-off { background: rgba(239,68,68,0.14); color: #dc2626; border: 1px solid rgba(239,68,68,0.32); }',
+		'.shum-pill-warn { background: rgba(234,179,8,0.16); color: #ca8a04; border: 1px solid rgba(234,179,8,0.38); }',
+		'.shum-pill-muted { background: rgba(127,127,127,0.14); color: inherit; opacity: 0.82; border: 1px solid rgba(127,127,127,0.28); }',
+		'.shum-card-meta { font-size: 0.88rem; line-height: 1.45; opacity: 0.92; }',
+		'.shum-card-line { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.16rem 0; }',
+		'.shum-card-label { opacity: 0.72; }',
+		'.shum-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }',
+		'.shum-table-wrap { overflow-x: auto; }'
+	].join('\n'),
+
+	commonStyles: function(extraCss) {
+		const text = extraCss ? (this.commonCss + '\n' + extraCss) : this.commonCss;
+		return (typeof E === 'function') ? E('style', {}, text) : null;
 	}
 });

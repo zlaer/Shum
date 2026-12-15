@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -453,7 +454,7 @@ async fn passthrough_stream(
 pub struct ExplicitConnState {
     pub parsed_secret: ParsedSecret,
     pub replay_cache: Arc<ReplayCache>,
-    pub profiled_appdata_len: Option<usize>,
+    pub profiled_appdata_len: Arc<AtomicUsize>,
     pub connector: Arc<dyn OutboundConnector>,
     pub tm: Arc<TransportManager>,
     pub metrics: Arc<TgProxyMetrics>,
@@ -519,7 +520,8 @@ pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConn
                     let info = parse_client_hello(&client_hello);
                     let delay_ms = rand::thread_rng().gen_range(8..=24);
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    let app_len = pick_appdata_len(state.profiled_appdata_len);
+                    let probed = state.profiled_appdata_len.load(Ordering::Relaxed);
+                    let app_len = pick_appdata_len((probed != 0).then_some(probed));
                     let sh_flight = build_server_hello(
                         &info,
                         &verified.client_random,

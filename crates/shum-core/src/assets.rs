@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use crate::error::{Result, ShumError};
 
@@ -136,8 +137,19 @@ pub const DEFAULT_IPSET_EXCLUDE: &str =
     include_str!("../../../vendor/zapret-discord-youtube/lists/ipset-exclude.txt");
 pub const DEFAULT_IPSET_ALL: &str =
     include_str!("../../../vendor/zapret-discord-youtube/lists/ipset-all.txt");
-pub const DEFAULT_IPSET_BACKUP: &str =
-    include_str!("../../../vendor/zapret-discord-youtube/lists/ipset-all.txt.backup");
+const COMPRESSED_IPSET_BACKUP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/ipset-all.txt.backup.deflate"));
+static DECOMPRESSED_IPSET_BACKUP: OnceLock<String> = OnceLock::new();
+
+pub fn default_ipset_backup() -> &'static str {
+    DECOMPRESSED_IPSET_BACKUP
+        .get_or_init(|| {
+            let raw = miniz_oxide::inflate::decompress_to_vec(COMPRESSED_IPSET_BACKUP)
+                .expect("embedded compressed ipset-all.txt.backup must decompress");
+            String::from_utf8(raw).expect("embedded ipset-all.txt.backup must be valid UTF-8")
+        })
+        .as_str()
+}
 pub const DEFAULT_TARGETS_TXT: &str =
     include_str!("../../../vendor/zapret-discord-youtube/utils/targets.txt");
 
@@ -218,6 +230,31 @@ fn file_matches_bytes(path: &Path, expected: &[u8]) -> bool {
 }
 
 pub fn ensure_bin_assets(bin_dir: &Path, discord_fake: &str, game_fake: &str) -> Result<()> {
+    ensure_bin_assets_inner(bin_dir, discord_fake, game_fake, None)
+}
+
+/// Ensures only the fake blobs required by `required_blobs` plus `ACTIVE_*_UDP.bin`.
+pub fn ensure_required_bin_assets(
+    bin_dir: &Path,
+    discord_fake: &str,
+    game_fake: &str,
+    required_blobs: &[PathBuf],
+) -> Result<()> {
+    ensure_bin_assets_inner(bin_dir, discord_fake, game_fake, Some(required_blobs))
+}
+
+fn blob_needed_on_disk(dest: &Path, expected_len: usize) -> bool {
+    fs::metadata(dest)
+        .map(|m| m.len() != expected_len as u64)
+        .unwrap_or(true)
+}
+
+fn ensure_bin_assets_inner(
+    bin_dir: &Path,
+    discord_fake: &str,
+    game_fake: &str,
+    required_blobs: Option<&[PathBuf]>,
+) -> Result<()> {
     let discord_blob = find_fake_blob(discord_fake)
         .ok_or_else(|| ShumError::UnknownBlob(discord_fake.to_string()))?;
     let game_blob =
@@ -225,24 +262,49 @@ pub fn ensure_bin_assets(bin_dir: &Path, discord_fake: &str, game_fake: &str) ->
 
     fs::create_dir_all(bin_dir)?;
 
-    for blob in FAKE_BLOBS {
-        let dest = bin_dir.join(blob.filename);
-        let needs_write = fs::metadata(&dest)
-            .map(|m| m.len() != blob.bytes.len() as u64)
-            .unwrap_or(true);
-        if needs_write {
-            atomic_write_bytes(&dest, blob.bytes)?;
+    match required_blobs {
+        None => {
+            for blob in FAKE_BLOBS {
+                let dest = bin_dir.join(blob.filename);
+                if blob_needed_on_disk(&dest, blob.bytes.len()) {
+                    atomic_write_bytes(&dest, blob.bytes)?;
+                }
+            }
+        }
+        Some(paths) => {
+            for path in paths {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(blob) = find_fake_blob(name) {
+                    let dest = bin_dir.join(blob.filename);
+                    if blob_needed_on_disk(&dest, blob.bytes.len()) {
+                        atomic_write_bytes(&dest, blob.bytes)?;
+                    }
+                }
+            }
         }
     }
 
-    let active_discord = bin_dir.join("ACTIVE_DISCORD_UDP.bin");
-    if !file_matches_bytes(&active_discord, discord_blob.bytes) {
-        atomic_write_bytes(&active_discord, discord_blob.bytes)?;
-    }
+    let stamp_path = bin_dir.join(".active_blobs");
+    let expected_stamp = format!("{discord_fake}\n{game_fake}\n");
+    let stamp_ok = fs::read_to_string(&stamp_path)
+        .map(|s| s == expected_stamp)
+        .unwrap_or(false);
 
+    let active_discord = bin_dir.join("ACTIVE_DISCORD_UDP.bin");
     let active_game = bin_dir.join("ACTIVE_GAME_UDP.bin");
-    if !file_matches_bytes(&active_game, game_blob.bytes) {
+    let mut updated = false;
+    if !stamp_ok || blob_needed_on_disk(&active_discord, discord_blob.bytes.len()) {
+        atomic_write_bytes(&active_discord, discord_blob.bytes)?;
+        updated = true;
+    }
+    if !stamp_ok || blob_needed_on_disk(&active_game, game_blob.bytes.len()) {
         atomic_write_bytes(&active_game, game_blob.bytes)?;
+        updated = true;
+    }
+    if updated || !stamp_ok {
+        atomic_write_bytes_nosync(&stamp_path, expected_stamp.as_bytes())?;
     }
 
     Ok(())

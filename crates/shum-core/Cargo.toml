@@ -9,5 +9,9 @@ description = "Core configuration, 22-preset nfqws2 compiler, list/ipset manager
 
 [dependencies]
 ipnet = { workspace = true }
+miniz_oxide = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[build-dependencies]
+miniz_oxide = { workspace = true }

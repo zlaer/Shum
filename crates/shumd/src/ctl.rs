@@ -96,6 +96,23 @@ enum Command {
         #[command(subcommand)]
         action: BackupAction,
     },
+    TgLink {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value = "ee")]
+        mode: String,
+        #[arg(long)]
+        generate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Probe {
+        host: String,
+        #[arg(long, default_value_t = 3500)]
+        timeout_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -109,6 +126,18 @@ enum ListAction {
         name: String,
         #[arg(long)]
         file: PathBuf,
+    },
+    Add {
+        name: String,
+        entry: String,
+    },
+    Remove {
+        name: String,
+        entry: String,
+    },
+    Dump {
+        #[arg(long)]
+        json: bool,
     },
     IpsetMode {
         mode: String,
@@ -252,15 +281,47 @@ where
                     let mut text = String::new();
                     fs::File::open(&file)?.read_to_string(&mut text)?;
                     crate::save_list(&cfg, &name, &text)?;
-                    println!("saved {name}");
+                    let reloaded = crate::notify_shumd_reload(&cfg);
+                    println!("saved {name}{}", if reloaded { " (live reloaded)" } else { "" });
+                }
+                Some(ListAction::Add { name, entry }) => {
+                    lm.ensure_defaults()?;
+                    let changed = crate::edit_list_entry(&cfg, &name, &entry, true)?;
+                    if changed {
+                        let _ = crate::notify_shumd_reload(&cfg);
+                    }
+                    if as_json {
+                        println!("{}", serde_json::to_string(&json!({"ok": true, "changed": changed}))?);
+                    } else {
+                        println!("{}", if changed { "added" } else { "already present" });
+                    }
+                }
+                Some(ListAction::Remove { name, entry }) => {
+                    lm.ensure_defaults()?;
+                    let changed = crate::edit_list_entry(&cfg, &name, &entry, false)?;
+                    if changed {
+                        let _ = crate::notify_shumd_reload(&cfg);
+                    }
+                    if as_json {
+                        println!("{}", serde_json::to_string(&json!({"ok": true, "changed": changed}))?);
+                    } else {
+                        println!("{}", if changed { "removed" } else { "not found" });
+                    }
+                }
+                Some(ListAction::Dump { json: dump_json }) => {
+                    let payload = crate::lists_dump_payload(&cfg)?;
+                    let _ = dump_json;
+                    println!("{}", serde_json::to_string(&payload)?);
                 }
                 Some(ListAction::IpsetMode { mode }) => {
                     let mode = mode.parse::<IpSetMode>()?;
                     lm.set_ipset_mode(mode)?;
+                    let _ = crate::notify_shumd_reload(&cfg);
                     println!("ipset mode set to {mode}");
                 }
                 Some(ListAction::Update { json: update_json }) => {
                     let summary = crate::update_lists_from_upstream(&cfg)?;
+                    let _ = crate::notify_shumd_reload(&cfg);
                     if update_json || as_json {
                         println!("{}", serde_json::to_string(&summary)?);
                     } else {
@@ -448,6 +509,68 @@ where
                 }
             }
         }
+        Command::TgLink {
+            host,
+            mode,
+            generate,
+            json: as_json,
+        } => {
+            let cfg = crate::load_config(&cli.config)?;
+            let secret = if generate || cfg.tg_proxy.secret_hex.trim().is_empty() {
+                shum_tg_proxy::mtproto::generate_secret(&mode, &cfg.tg_proxy.fake_tls_domain)?
+            } else {
+                cfg.tg_proxy.secret_hex.trim().to_string()
+            };
+            let resolved_host = host
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(detect_lan_ip);
+            let port = cfg
+                .tg_proxy
+                .explicit_listen
+                .parse::<std::net::SocketAddr>()
+                .map(|a| a.port())
+                .unwrap_or(1080);
+            let (tg_link, tme_link) =
+                shum_tg_proxy::mtproto::tg_proxy_links(&resolved_host, port, &secret);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "host": resolved_host,
+                        "port": port,
+                        "secret": secret,
+                        "explicit_enabled": cfg.tg_proxy.explicit_enabled,
+                        "tg_link": tg_link,
+                        "tme_link": tme_link,
+                    }))?
+                );
+            } else {
+                println!("Secret: {secret}");
+                println!("tg://  {tg_link}");
+                println!("t.me:  {tme_link}");
+            }
+        }
+        Command::Probe {
+            host,
+            timeout_ms,
+            json: as_json,
+        } => {
+            let cfg = crate::load_config(&cli.config)?;
+            let report = crate::tester::probe_host(&cfg, &host, timeout_ms)?;
+            if as_json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!(
+                    "{} | direct: {} ({}ms) | shum: {} ({}ms) | in_lists={}",
+                    report.host,
+                    if report.direct_ok { "OK" } else { "FAIL" },
+                    report.direct_ms,
+                    if report.shum_ok { "OK" } else { "FAIL" },
+                    report.shum_ms,
+                    report.in_lists
+                );
+            }
+        }
         Command::Backup { action } => match action {
             BackupAction::Export { out, json: _ } => {
                 let bundle = crate::backup_export(&cli.config)?;
@@ -522,9 +645,31 @@ mod tests {
                 action: BackupAction::Export { .. }
             }
         ));
+        let c5 = Cli::try_parse_from(["shumctl", "tg-link", "--generate", "--json"]).unwrap();
+        assert!(matches!(c5.command, Command::TgLink { generate: true, json: true, .. }));
+        let c6 = Cli::try_parse_from(["shumctl", "probe", "youtube.com", "--json"]).unwrap();
+        assert!(matches!(c6.command, Command::Probe { .. }));
+        let c7 = Cli::try_parse_from(["shumctl", "lists", "dump", "--json"]).unwrap();
+        assert!(matches!(c7.command, Command::Lists { action: Some(ListAction::Dump { .. }), .. }));
         assert!(contains_ascii_ci("INFO SHUMD[12]: ready", "shum"));
         assert!(!contains_ascii_ci("kernel: link up", "nfqws2"));
     }
+}
+
+fn detect_lan_ip() -> String {
+    if let Ok(out) = StdCommand::new("uci")
+        .args(["-q", "get", "network.lan.ipaddr"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let first = s.split(['/', ' ', '\n', '\r']).next().unwrap_or("").trim();
+            if !first.is_empty() && first.parse::<std::net::IpAddr>().is_ok() {
+                return first.to_string();
+            }
+        }
+    }
+    "192.168.1.1".to_string()
 }
 
 #[inline]

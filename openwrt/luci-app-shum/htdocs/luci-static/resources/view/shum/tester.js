@@ -3,10 +3,13 @@
 'require uci';
 'require view.shum.i18n as i18n';
 
-const callTestPresets = rpc.declare({ object: 'luci.shum', method: 'test_presets', params: [ 'extra_host' ] });
+const callTestPresets = rpc.declare({ object: 'luci.shum', method: 'test_presets', params: [ 'extra_host', 'timeout_ms' ] });
 const callTestStatus = rpc.declare({ object: 'luci.shum', method: 'test_status' });
 const callTestTg = rpc.declare({ object: 'luci.shum', method: 'test_tg', params: [ 'dc', 'timeout_ms' ] });
 const callTgTestStatus = rpc.declare({ object: 'luci.shum', method: 'tg_test_status' });
+const callProbeHost = rpc.declare({ object: 'luci.shum', method: 'probe_host', params: [ 'host', 'timeout_ms' ] });
+const callGetList = rpc.declare({ object: 'luci.shum', method: 'get_list', params: [ 'name' ] });
+const callSaveList = rpc.declare({ object: 'luci.shum', method: 'save_list', params: [ 'name', 'content' ] });
 const callStatus = rpc.declare({ object: 'luci.shum', method: 'status' });
 
 return view.extend({
@@ -27,27 +30,16 @@ return view.extend({
 		let pollTimer = null;
 		let isRunning = false;
 
-		const styles = E('style', {}, [
+		const extraCss = [
 			'.shum-tester-wrap { padding-bottom: 1.5rem; margin-bottom: 0.75rem; }',
 			'.shum-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0.9rem; margin: 0.75rem 0 1.15rem; }',
-			'.shum-card { border: 1px solid rgba(127,127,127,0.24); border-radius: 8px; padding: 0.95rem 1.05rem; background: rgba(127,127,127,0.05); display: flex; flex-direction: column; justify-content: space-between; gap: 0.65rem; }',
 			'.shum-card-top1 { border-color: rgba(34,197,94,0.48); background: rgba(34,197,94,0.05); }',
-			'.shum-card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }',
-			'.shum-card-title { font-size: 1rem; font-weight: 600; margin: 0; }',
-			'.shum-card-meta { font-size: 0.87rem; line-height: 1.45; opacity: 0.9; }',
-			'.shum-card-line { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.14rem 0; }',
-			'.shum-card-label { opacity: 0.72; }',
-			'.shum-pill { font-size: 0.78rem; font-weight: 600; padding: 0.18rem 0.55rem; border-radius: 999px; white-space: nowrap; }',
-			'.shum-pill-ok { background: rgba(34,197,94,0.16); color: #16a34a; border: 1px solid rgba(34,197,94,0.35); }',
-			'.shum-pill-off { background: rgba(239,68,68,0.14); color: #dc2626; border: 1px solid rgba(239,68,68,0.32); }',
-			'.shum-pill-muted { background: rgba(127,127,127,0.14); color: inherit; opacity: 0.82; border: 1px solid rgba(127,127,127,0.28); }',
 			'.shum-targets-wrap { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.25rem; }',
 			'.shum-target-chip { font-size: 0.74rem; padding: 0.12rem 0.42rem; border-radius: 6px; white-space: nowrap; }',
-			'.shum-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }',
 			'.shum-progress-track { height: 6px; border-radius: 999px; background: rgba(127,127,127,0.2); overflow: hidden; margin-top: 0.25rem; }',
-			'.shum-progress-fill { height: 100%; width: 0%; background: #16a34a; transition: width 0.25s ease; }',
-			'.shum-table-wrap { overflow-x: auto; }'
-		].join('\n'));
+			'.shum-progress-fill { height: 100%; width: 0%; background: #16a34a; transition: width 0.25s ease; }'
+		].join('\n');
+		const styles = (i18n && typeof i18n.commonStyles === 'function') ? i18n.commonStyles(extraCss) : E('style', {}, extraCss);
 
 		const statusPill = E('span', { 'class': 'shum-pill shum-pill-muted' }, tr('Ready'));
 		const activeBadge = E('span', { 'class': 'shum-pill shum-pill-muted' }, tr('Current preset: ') + activePreset);
@@ -60,6 +52,11 @@ return view.extend({
 			'placeholder': tr('Custom target host (optional, e.g. rutracker.org)'),
 			'style': 'min-width: 15rem;'
 		});
+		const timeoutSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto;' }, [
+			E('option', { 'value': '2000' }, '2000 ' + tr('ms')),
+			E('option', { 'value': '3500', 'selected': 'selected' }, '3500 ' + tr('ms')),
+			E('option', { 'value': '5000' }, '5000 ' + tr('ms'))
+		]);
 		const startBtn = E('button', { 'class': 'btn cbi-button cbi-button-apply' }, tr('Start test'));
 		const applyStatus = E('span', { 'class': 'shum-tester-apply-msg', style: 'font-size: 0.84rem; opacity: 0.88;' }, '');
 
@@ -99,7 +96,10 @@ return view.extend({
 					return uci.save();
 				})
 				.then(function() { return uci.apply(); })
-				.then(function() { return waitUntilRunning(10); })
+				.then(function() {
+					const enabled = String(uci.get('shum', 'global', 'enabled') || '0');
+					return enabled === '1' ? waitUntilRunning(10) : null;
+				})
 				.then(function() {
 					activePreset = presetId;
 					activeBadge.textContent = tr('Current preset: ') + activePreset;
@@ -309,7 +309,7 @@ return view.extend({
 			progressMsg.textContent = tr('Starting test...');
 			statusPill.className = 'shum-pill shum-pill-muted';
 			statusPill.textContent = tr('Testing');
-			callTestPresets(extraHostInput.value.trim()).then(function(res) {
+			callTestPresets(extraHostInput.value.trim(), Number(timeoutSelect.value || 3500)).then(function(res) {
 				if (res && res.ok === false && String(res.state || '') !== 'running') {
 					startBtn.disabled = false;
 					statusPill.className = 'shum-pill shum-pill-off';
@@ -340,7 +340,69 @@ return view.extend({
 			E('div', { 'class': 'shum-card-meta' }, tr('Tests all 22 nfqws2 strategies in an isolated queue without breaking active connections and ranks the top 3 configs.')),
 			progressMsg,
 			progressTrack,
-			E('div', { 'class': 'shum-card-actions' }, [ extraHostInput, startBtn, applyStatus ])
+			E('div', { 'class': 'shum-card-actions' }, [ extraHostInput, timeoutSelect, startBtn, applyStatus ])
+		]);
+
+		const probeHostInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'placeholder': tr('Enter domain (e.g. youtube.com or rutracker.org)'),
+			'style': 'min-width: 16rem;'
+		});
+		const probeBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'type': 'button' }, tr('Check site'));
+		const probeAddBtn = E('button', { 'class': 'btn cbi-button cbi-button-apply', 'type': 'button', 'style': 'display:none;' }, tr('Add to list-general-user'));
+		const probeOut = E('span', { style: 'font-size:0.86rem;opacity:0.9;' }, '');
+		let lastProbeHost = '';
+		probeAddBtn.addEventListener('click', function() {
+			if (!lastProbeHost) return;
+			probeAddBtn.disabled = true;
+			callGetList('list-general-user').then(function(res) {
+				const prev = String((res && res.content) || '');
+				const lines = prev.split(/\r?\n/).filter(function(l) { return l.trim().length > 0; });
+				if (!lines.some(function(l) { return l.trim().toLowerCase() === lastProbeHost.toLowerCase(); }))
+					lines.push(lastProbeHost);
+				return callSaveList('list-general-user', lines.join('\n') + '\n');
+			}).then(function(r) {
+				if (r && r.ok === false) {
+					probeOut.textContent = String(r.error || tr('Error'));
+					return;
+				}
+				probeAddBtn.style.display = 'none';
+				probeOut.textContent = tr('Added!') + ' ' + lastProbeHost;
+			}).catch(function(err) {
+				probeOut.textContent = String(err);
+			}).finally(function() {
+				probeAddBtn.disabled = false;
+			});
+		});
+		probeBtn.addEventListener('click', function() {
+			const h = probeHostInput.value.trim();
+			if (!h) return;
+			probeBtn.disabled = true;
+			probeAddBtn.style.display = 'none';
+			probeOut.textContent = tr('Testing...');
+			callProbeHost(h, 3500).then(function(rep) {
+				if (!rep || rep.ok === false) {
+					probeOut.textContent = String((rep && rep.error) || tr('Error'));
+					return;
+				}
+				lastProbeHost = String(rep.host || h);
+				const dText = tr('Direct') + ': ' + (rep.direct_ok ? ('OK ' + rep.direct_ms + tr('ms')) : (rep.direct_error || 'FAIL'));
+				const sText = tr('Via Shum') + ': ' + (rep.shum_running ? (rep.shum_ok ? ('OK ' + rep.shum_ms + tr('ms')) : (rep.shum_error || 'FAIL')) : tr('Stopped'));
+				probeOut.textContent = lastProbeHost + ' — ' + dText + ' | ' + sText;
+				if (!rep.in_lists) probeAddBtn.style.display = '';
+			}).catch(function(err) {
+				probeOut.textContent = String(err);
+			}).finally(function() {
+				probeBtn.disabled = false;
+			});
+		});
+		const probeCard = E('section', { 'class': 'shum-card', style: 'margin-top: 0.75rem;' }, [
+			E('div', { 'class': 'shum-card-head' }, [
+				E('h4', { 'class': 'shum-card-title' }, tr('Quick Site Check'))
+			]),
+			E('div', { 'class': 'shum-card-meta' }, tr('Tests direct connection vs active Shum bypass for a single host in ~2 seconds.')),
+			E('div', { 'class': 'shum-card-actions' }, [ probeHostInput, probeBtn, probeAddBtn, probeOut ])
 		]);
 
 		const tgSelect = E('select', { 'class': 'cbi-input-select', 'style': 'width: auto;' }, [
@@ -492,6 +554,7 @@ return view.extend({
 			styles,
 			E('h2', {}, tr('Preset Auto-Tester')),
 			controlCard,
+			probeCard,
 			topSectionTitle,
 			topGrid,
 			allCard,

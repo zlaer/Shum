@@ -101,7 +101,7 @@ function Compile-StaticLib {
         $obj = Join-Path $libObjDir "${parentName}_${base}.o"
         $objs.Add($obj)
         if (-not (Test-Path $obj) -or ((Get-Item $src).LastWriteTimeUtc -gt (Get-Item $obj).LastWriteTimeUtc)) {
-            $args = @("-target", $Target, "-Os", "-ffunction-sections", "-fdata-sections", "-c", $src, "-o", $obj) + $CFlags
+            $args = @("-target", $Target, "-Os", "-flto=thin", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-ffunction-sections", "-fdata-sections", "-c", $src, "-o", $obj) + $CFlags
             Invoke-Checked "zig" (@("cc") + $args)
         }
     }
@@ -239,7 +239,7 @@ New-Item -ItemType Directory -Path $nfq2ObjDir -Force | Out-Null
 
 $nfq2CFlags = @(
     "-target", $Target,
-    "-std=gnu99", "-Os", "-ffunction-sections", "-fdata-sections",
+    "-std=gnu99", "-Os", "-flto=thin", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-ffunction-sections", "-fdata-sections",
     "-Wno-date-time",
     "-DZAPRET_GH_VER=v1.0.8",
     "-DZAPRET_GH_HASH=33d0b9b",
@@ -263,7 +263,7 @@ foreach ($src in $nfq2Sources) {
 }
 
 $outBin = Join-Path $OutDir "nfqws2"
-$linkArgs = @("cc", "-target", $Target, "-static", "-s", "-Wl,--gc-sections") +
+$linkArgs = @("cc", "-target", $Target, "-static", "-s", "-flto=thin", "-Wl,--gc-sections") +
     $nfq2Objs.ToArray() +
     @($libLua, $libNfq, $libNfnl, $libMnl, $libZ, "-lm") +
     $extraLinkLibs +

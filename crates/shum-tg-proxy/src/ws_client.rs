@@ -128,7 +128,7 @@ impl TlsContexts {
         let mut ws_verified = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| TgProxyError::Tls(e.to_string()))?
-            .with_root_certificates((*roots).clone())
+            .with_root_certificates(roots.clone())
             .with_no_client_auth();
         ws_verified.resumption = rustls::client::Resumption::in_memory_sessions(512);
 
@@ -436,9 +436,13 @@ impl WsWriter {
         if frames.is_empty() {
             return Ok(());
         }
+        let total_hint: usize = frames.iter().map(|f| 14 + f.len()).sum();
+        self.scratch.clear();
+        self.scratch.reserve(total_hint);
         for frame in frames {
-            self.write_frame_buffered(OP_BINARY, frame).await?;
+            self.append_masked_frame(OP_BINARY, frame);
         }
+        self.inner.write_all(&self.scratch).await?;
         self.inner.flush().await?;
         Ok(())
     }
@@ -470,10 +474,8 @@ impl WsWriter {
         let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.inner.shutdown()).await;
     }
 
-    async fn write_frame_buffered(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+    fn append_masked_frame(&mut self, opcode: u8, payload: &[u8]) {
         let len = payload.len();
-        self.scratch.clear();
-        self.scratch.reserve(14 + len);
         self.scratch.push(0x80 | (opcode & 0x0F)); // FIN=1
 
         if len < 126 {
@@ -501,7 +503,12 @@ impl WsWriter {
         for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
             *b ^= mask[i];
         }
+    }
 
+    async fn write_frame_buffered(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+        self.scratch.clear();
+        self.scratch.reserve(14 + payload.len());
+        self.append_masked_frame(opcode, payload);
         // Write header + masked payload together so one frame becomes one record/write.
         self.inner.write_all(&self.scratch).await?;
         Ok(())
@@ -522,8 +529,9 @@ impl WsReader {
             return Ok(None);
         }
 
+        let mut payload = Vec::new();
         loop {
-            let Some((fin, opcode, payload)) = self.read_frame().await? else {
+            let Some((fin, opcode)) = self.read_frame_into(&mut payload).await? else {
                 self.fragmented = None;
                 self.closed = true;
                 return Ok(None);
@@ -562,7 +570,7 @@ impl WsReader {
                     if fin {
                         return Ok(Some(payload));
                     }
-                    self.fragmented = Some(payload);
+                    self.fragmented = Some(std::mem::take(&mut payload));
                 }
                 OP_CONT => {
                     let Some(ref mut acc) = self.fragmented else {
@@ -599,6 +607,7 @@ impl WsReader {
     /// reported as dead and dropped instead of handed to a session.
     pub async fn wait_pong(&mut self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut payload = Vec::new();
         loop {
             if self.closed {
                 return false;
@@ -607,10 +616,10 @@ impl WsReader {
             if remaining.is_zero() {
                 return false;
             }
-            let frame = tokio::time::timeout(remaining, self.read_frame()).await;
+            let frame = tokio::time::timeout(remaining, self.read_frame_into(&mut payload)).await;
             match frame {
-                Ok(Ok(Some((_, OP_PONG, _)))) => return true,
-                Ok(Ok(Some((_, OP_PING, payload)))) => {
+                Ok(Ok(Some((_, OP_PONG)))) => return true,
+                Ok(Ok(Some((_, OP_PING)))) => {
                     let mut w = self.writer.lock().await;
                     let _ = w.send_pong(&payload).await;
                 }
@@ -622,10 +631,10 @@ impl WsReader {
         }
     }
 
-    async fn read_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>> {
+    async fn read_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<(bool, u8)>> {
         loop {
-            if let Some(frame) = try_take_frame(&mut self.buf)? {
-                return Ok(Some(frame));
+            if let Some((fin, opcode)) = try_take_frame(&mut self.buf, out)? {
+                return Ok(Some((fin, opcode)));
             }
             let n = self.inner.read_buf(&mut self.buf).await?;
             if n == 0 {
@@ -640,7 +649,7 @@ impl WsReader {
     }
 }
 
-fn try_take_frame(buf: &mut BytesMut) -> Result<Option<(bool, u8, Vec<u8>)>> {
+fn try_take_frame(buf: &mut BytesMut, out: &mut Vec<u8>) -> Result<Option<(bool, u8)>> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -687,17 +696,25 @@ fn try_take_frame(buf: &mut BytesMut) -> Result<Option<(bool, u8, Vec<u8>)>> {
         return Ok(None);
     }
 
-    let mask_key = masked.then(|| [buf[mask_offset], buf[mask_offset + 1], buf[mask_offset + 2], buf[mask_offset + 3]]);
-    let mut payload = buf[hdr_len..total_len].to_vec();
+    let mask_key = masked.then(|| {
+        [
+            buf[mask_offset],
+            buf[mask_offset + 1],
+            buf[mask_offset + 2],
+            buf[mask_offset + 3],
+        ]
+    });
+    out.clear();
+    out.extend_from_slice(&buf[hdr_len..total_len]);
     buf.advance(total_len);
 
     if let Some(mk) = mask_key {
-        for (i, b) in payload.iter_mut().enumerate() {
+        for (i, b) in out.iter_mut().enumerate() {
             *b ^= mk[i & 3];
         }
     }
 
-    Ok(Some((fin, opcode, payload)))
+    Ok(Some((fin, opcode)))
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {

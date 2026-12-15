@@ -78,7 +78,7 @@ printf '#!/bin/sh\nexec /usr/bin/shumd ctl "$@"\n' > "$DIST_ARCH/shumctl"
 chmod 0755 "$DIST_ARCH/shumctl"
 
 : "${NFQWS_TARGET:=aarch64-linux-musl}"
-if [[ ! -f "$DIST_ARCH/nfqws2" || ! -d "$DIST_ARCH/bin" || ! -d "$DIST_ARCH/lua" ]]; then
+if [[ "${REBUILD_NFQWS2:-0}" == "1" || ! -f "$DIST_ARCH/nfqws2" || ! -d "$DIST_ARCH/bin" || ! -d "$DIST_ARCH/lua" ]]; then
     echo "==> building static nfqws2 for $NFQWS_TARGET"
     python3 "$REPO_ROOT/scripts/build-nfqws2.py" --target "$NFQWS_TARGET" --out-dir "$DIST_ARCH"
 fi
@@ -134,21 +134,20 @@ python3 "$REPO_ROOT/scripts/pack-apk.py" --root "$LUCI_STAGE" --output "$LUCI_AP
     --depends shum --depends luci-base --depends rpcd-mod-ucode --depends ucode "${apk_args[@]}"
 
 echo "==> writing SHA256SUMS"
-hash_file() { python3 - "$1" <<'PY'
-import hashlib, sys
-h = hashlib.sha256()
-with open(sys.argv[1], "rb") as fh:
-    for chunk in iter(lambda: fh.read(1 << 20), b""):
-        h.update(chunk)
-print(h.hexdigest())
-PY
-}
-
 entries=()
-for path in "$IPK" "$LUCI_IPK" "$APK" "$LUCI_APK" \
-            "$DIST_ARCH/shumd" "$DIST_ARCH/shumctl" "$DIST_ARCH/nfqws2"; do
-    entries+=("$(hash_file "$path")  ${path#"$DIST"/}")
-done
+if command -v sha256sum >/dev/null 2>&1; then
+    while IFS= read -r line; do
+        entries+=("$line")
+    done < <(cd "$DIST" && sha256sum \
+        "${IPK#"$DIST"/}" "${LUCI_IPK#"$DIST"/}" "${APK#"$DIST"/}" "${LUCI_APK#"$DIST"/}" \
+        "${DIST_FAMILY}/shumd" "${DIST_FAMILY}/shumctl" "${DIST_FAMILY}/nfqws2")
+else
+    for path in "$IPK" "$LUCI_IPK" "$APK" "$LUCI_APK" \
+                "$DIST_ARCH/shumd" "$DIST_ARCH/shumctl" "$DIST_ARCH/nfqws2"; do
+        hash=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$path")
+        entries+=("$hash  ${path#"$DIST"/}")
+    done
+fi
 printf '%s\n' "${entries[@]}" > "$DIST/SHA256SUMS"
 printf '%s\n' "${entries[@]}" | sed 's#^\([0-9a-f]\{64\}\)  '"$DIST_FAMILY"'/#\1  #' > "$DIST_ARCH/SHA256SUMS"
 

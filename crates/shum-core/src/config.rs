@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{
@@ -273,6 +273,68 @@ impl FromStr for DcRedirect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFilterMode {
+    #[default]
+    All,
+    Include,
+    Exclude,
+}
+
+impl fmt::Display for ClientFilterMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ClientFilterMode::All => "all",
+            ClientFilterMode::Include => "include",
+            ClientFilterMode::Exclude => "exclude",
+        })
+    }
+}
+
+impl FromStr for ClientFilterMode {
+    type Err = ShumError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "" => Ok(ClientFilterMode::All),
+            "include" => Ok(ClientFilterMode::Include),
+            "exclude" => Ok(ClientFilterMode::Exclude),
+            other => Err(ShumError::Validation(format!(
+                "invalid client_filter_mode '{other}' (expected all|include|exclude)"
+            ))),
+        }
+    }
+}
+
+pub fn normalize_mac(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let sep = if s.contains(':') {
+        ':'
+    } else if s.contains('-') {
+        '-'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = s.split(sep).collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = String::with_capacity(17);
+    for (idx, part) in parts.iter().enumerate() {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if idx > 0 {
+            out.push(':');
+        }
+        for ch in part.bytes() {
+            out.push((ch as char).to_ascii_lowercase());
+        }
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalConfig {
     pub enabled: bool,
@@ -281,6 +343,14 @@ pub struct GlobalConfig {
     pub lists_dir: PathBuf,
     pub bin_dir: PathBuf,
     pub lua_dir: PathBuf,
+    #[serde(default)]
+    pub client_filter_mode: ClientFilterMode,
+    #[serde(default)]
+    pub client_ips: Vec<String>,
+    #[serde(default)]
+    pub client_macs: Vec<String>,
+    #[serde(default)]
+    pub lists_update_interval_hours: u16,
 }
 
 impl Default for GlobalConfig {
@@ -292,6 +362,10 @@ impl Default for GlobalConfig {
             lists_dir: PathBuf::from("/etc/shum/lists"),
             bin_dir: PathBuf::from("/usr/share/shum/bin"),
             lua_dir: PathBuf::from("/usr/share/shum/lua"),
+            client_filter_mode: ClientFilterMode::All,
+            client_ips: Vec::new(),
+            client_macs: Vec::new(),
+            lists_update_interval_hours: 0,
         }
     }
 }
@@ -458,6 +532,8 @@ impl ShumConfig {
         let mut seen_v4_list = false;
         let mut seen_v6_list = false;
         let mut seen_custom_profiles = false;
+        let mut seen_client_ips = false;
+        let mut seen_client_macs = false;
 
         for (idx, raw_line) in input.lines().enumerate() {
             let line_no = idx + 1;
@@ -520,6 +596,24 @@ impl ShumConfig {
                     let key = tokens[1].as_str();
                     let val = tokens[2].as_str();
                     match (section, key) {
+                        (UciSection::Global, "client_ips") => {
+                            if !seen_client_ips {
+                                cfg.global.client_ips.clear();
+                                seen_client_ips = true;
+                            }
+                            if !val.trim().is_empty() {
+                                cfg.global.client_ips.push(val.trim().to_string());
+                            }
+                        }
+                        (UciSection::Global, "client_macs") => {
+                            if !seen_client_macs {
+                                cfg.global.client_macs.clear();
+                                seen_client_macs = true;
+                            }
+                            if !val.trim().is_empty() {
+                                cfg.global.client_macs.push(val.trim().to_string());
+                            }
+                        }
                         (UciSection::Zapret, "custom_profiles") => {
                             if !seen_custom_profiles {
                                 cfg.zapret.custom_profiles.clear();
@@ -612,6 +706,20 @@ impl ShumConfig {
             "\toption lua_dir '{}'\n",
             escape_uci(&self.global.lua_dir.to_string_lossy())
         ));
+        out.push_str(&format!(
+            "\toption client_filter_mode '{}'\n",
+            self.global.client_filter_mode
+        ));
+        out.push_str(&format!(
+            "\toption lists_update_interval_hours '{}'\n",
+            self.global.lists_update_interval_hours
+        ));
+        for ip in &self.global.client_ips {
+            out.push_str(&format!("\tlist client_ips '{}'\n", escape_uci(ip)));
+        }
+        for mac in &self.global.client_macs {
+            out.push_str(&format!("\tlist client_macs '{}'\n", escape_uci(mac)));
+        }
 
         out.push_str("\nconfig zapret 'zapret'\n");
         out.push_str(&format!(
@@ -841,6 +949,30 @@ impl ShumConfig {
         reject_uci_newlines("tg_proxy.secret_hex", &self.tg_proxy.secret_hex)?;
         reject_uci_newlines("tg_proxy.fake_tls_domain", &self.tg_proxy.fake_tls_domain)?;
         reject_uci_newlines("tg_proxy.cf_proxy_domain", &self.tg_proxy.cf_proxy_domain)?;
+
+        if self.global.lists_update_interval_hours > 168 {
+            return Err(ShumError::Validation(
+                "global.lists_update_interval_hours must be between 0 and 168".to_string(),
+            ));
+        }
+        for entry in &self.global.client_ips {
+            let trimmed = entry.trim();
+            reject_uci_newlines("global.client_ips", trimmed)?;
+            if trimmed.parse::<IpAddr>().is_err() && trimmed.parse::<IpNet>().is_err() {
+                return Err(ShumError::Validation(format!(
+                    "invalid global.client_ips entry '{trimmed}' (expected IP or CIDR)"
+                )));
+            }
+        }
+        for entry in &self.global.client_macs {
+            let trimmed = entry.trim();
+            reject_uci_newlines("global.client_macs", trimmed)?;
+            if normalize_mac(trimmed).is_none() {
+                return Err(ShumError::Validation(format!(
+                    "invalid global.client_macs entry '{trimmed}' (expected aa:bb:cc:dd:ee:ff)"
+                )));
+            }
+        }
 
         if PresetCatalog::get(&self.zapret.preset).is_none() {
             return Err(ShumError::UnknownPreset(self.zapret.preset.clone()));
@@ -1138,6 +1270,20 @@ fn apply_uci_option(
         (UciSection::Global, "lists_dir") => cfg.global.lists_dir = PathBuf::from(val.trim()),
         (UciSection::Global, "bin_dir") => cfg.global.bin_dir = PathBuf::from(val.trim()),
         (UciSection::Global, "lua_dir") => cfg.global.lua_dir = PathBuf::from(val.trim()),
+        (UciSection::Global, "client_filter_mode") => {
+            cfg.global.client_filter_mode =
+                val.parse().map_err(|e: ShumError| ShumError::UciParse {
+                    line: line_no,
+                    message: e.to_string(),
+                })?;
+        }
+        (UciSection::Global, "lists_update_interval_hours") => {
+            cfg.global.lists_update_interval_hours =
+                val.trim().parse().map_err(|_| ShumError::UciParse {
+                    line: line_no,
+                    message: format!("invalid lists_update_interval_hours '{val}'"),
+                })?;
+        }
 
         (UciSection::Zapret, "enabled") => cfg.zapret.enabled = parse_bool(val, line_no)?,
         (UciSection::Zapret, "preset") => cfg.zapret.preset = val.trim().to_string(),

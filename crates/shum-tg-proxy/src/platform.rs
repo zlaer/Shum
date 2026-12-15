@@ -36,6 +36,8 @@ pub trait OutboundConnector: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
     }
+
+    fn clear_dns_cache(&self) {}
 }
 
 /// Production Linux `OriginalDstResolver` using `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST`.
@@ -80,6 +82,7 @@ const HAPPY_EYEBALLS_ADDR_STAGGER: Duration = Duration::from_millis(150);
 pub struct Socket2OutboundConnector {
     pub buffer_size: usize,
     dns_cache: Arc<Mutex<HashMap<String, Vec<(u16, Vec<SocketAddr>, Instant)>>>>,
+    dns_inflight: Arc<Mutex<HashMap<(String, u16), Arc<tokio::sync::Notify>>>>,
 }
 
 impl Default for Socket2OutboundConnector {
@@ -87,6 +90,7 @@ impl Default for Socket2OutboundConnector {
         Self {
             buffer_size: 256 * 1024,
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
+            dns_inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -96,47 +100,112 @@ impl Socket2OutboundConnector {
         Self {
             buffer_size: buffer_size.max(64 * 1024),
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
+            dns_inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     async fn resolve_cached(&self, host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)> {
-        let now = Instant::now();
-        {
-            let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entries) = cache.get(host) {
-                if let Some((_, addrs, expires_at)) = entries.iter().find(|(p, _, _)| *p == port) {
-                    if now < *expires_at {
-                        return Ok((addrs.clone(), true));
+        let key = (host.to_string(), port);
+        loop {
+            let wait_notify = {
+                let now = Instant::now();
+                let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entries) = cache.get(host) {
+                    if let Some((_, addrs, expires_at)) = entries.iter().find(|(p, _, _)| *p == port) {
+                        if now < *expires_at {
+                            return Ok((addrs.clone(), true));
+                        }
+                    }
+                }
+                cache.retain(|_, entries| {
+                    entries.retain(|(_, _, exp)| now < *exp);
+                    !entries.is_empty()
+                });
+                drop(cache);
+
+                let mut inflight = self.dns_inflight.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(existing) = inflight.get(&key) {
+                    Some(existing.clone())
+                } else {
+                    inflight.insert(key.clone(), Arc::new(tokio::sync::Notify::new()));
+                    None
+                }
+            };
+
+            if let Some(notify) = wait_notify {
+                notify.notified().await;
+                // Waiter wakes up: check cache first, if leader failed, fall through to fresh lookup.
+                {
+                    let now = Instant::now();
+                    let cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(entries) = cache.get(host) {
+                        if let Some((_, addrs, expires_at)) =
+                            entries.iter().find(|(p, _, _)| *p == port)
+                        {
+                            if now < *expires_at {
+                                return Ok((addrs.clone(), true));
+                            }
+                        }
+                    }
+                }
+                let mut addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
+                if addrs.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("DNS resolution returned no addresses for {host}:{port}"),
+                    ));
+                }
+                addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+                return Ok((addrs, false));
+            }
+
+            struct InflightGuard<'a> {
+                map: &'a Mutex<HashMap<(String, u16), Arc<tokio::sync::Notify>>>,
+                key: (String, u16),
+            }
+            impl Drop for InflightGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(n) = self
+                        .map
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&self.key)
+                    {
+                        n.notify_waiters();
                     }
                 }
             }
-            cache.retain(|_, entries| {
-                entries.retain(|(_, _, exp)| now < *exp);
-                !entries.is_empty()
-            });
+            let _guard = InflightGuard {
+                map: &self.dns_inflight,
+                key: key.clone(),
+            };
+
+            let mut addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
+            if addrs.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for {host}:{port}"),
+                ));
+            }
+            // Try IPv4 addresses first (matches OpenWrt / dual-stack reliability), then IPv6.
+            addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+            let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                let keys_to_drop: Vec<String> = cache.keys().take(cache.len() / 2).cloned().collect();
+                for k in keys_to_drop {
+                    cache.remove(&k);
+                }
+            }
+            let exp = Instant::now() + DNS_CACHE_TTL;
+            let entries = cache.entry(host.to_string()).or_default();
+            if let Some(slot) = entries.iter_mut().find(|(p, _, _)| *p == port) {
+                slot.1 = addrs.clone();
+                slot.2 = exp;
+            } else {
+                entries.push((port, addrs.clone(), exp));
+            }
+            return Ok((addrs, false));
         }
-        let mut addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
-        if addrs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("DNS resolution returned no addresses for {host}:{port}"),
-            ));
-        }
-        // Try IPv4 addresses first (matches OpenWrt / dual-stack reliability), then IPv6.
-        addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
-        let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
-        if cache.len() >= DNS_CACHE_MAX_ENTRIES {
-            cache.clear();
-        }
-        let exp = Instant::now() + DNS_CACHE_TTL;
-        let entries = cache.entry(host.to_string()).or_default();
-        if let Some(slot) = entries.iter_mut().find(|(p, _, _)| *p == port) {
-            slot.1 = addrs.clone();
-            slot.2 = exp;
-        } else {
-            entries.push((port, addrs.clone(), exp));
-        }
-        Ok((addrs, false))
     }
 
     fn invalidate_dns(&self, host: &str, port: u16) {
@@ -156,6 +225,7 @@ impl Socket2OutboundConnector {
         sock.set_nodelay(true)?;
         let _ = sock.set_recv_buffer_size(self.buffer_size as u32);
         let _ = sock.set_send_buffer_size(self.buffer_size as u32);
+        let _ = socket2::SockRef::from(&sock).set_keepalive(true);
 
         #[cfg(target_os = "linux")]
         if bypass_mark != 0 {
@@ -291,6 +361,13 @@ impl OutboundConnector for Socket2OutboundConnector {
                 let _ = self.resolve_cached(host, port).await;
             }
         })
+    }
+
+    fn clear_dns_cache(&self) {
+        self.dns_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 }
 

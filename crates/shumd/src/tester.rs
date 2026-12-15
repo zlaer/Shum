@@ -91,6 +91,26 @@ pub struct TestPresetsOptions {
     pub test_run_dir: PathBuf,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeHostReport {
+    pub host: String,
+    pub shum_running: bool,
+    pub direct_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_code: Option<u16>,
+    pub direct_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_error: Option<String>,
+    pub shum_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shum_code: Option<u16>,
+    pub shum_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shum_error: Option<String>,
+    pub in_lists: bool,
+    pub needed_in_list: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TgTestOptions {
     pub state_file: Option<PathBuf>,
@@ -763,49 +783,147 @@ async fn run_single_preset_worker(
 async fn discover_live_cdn(
     connector: &TlsConnector,
     cfg: &ShumConfig,
-    test_qnum: u16,
-    probe_mark: u32,
+    workers: &[(u16, u32)],
     opts: &TestPresetsOptions,
     layout_base: &PathLayout,
 ) -> Option<String> {
-    let worker_dir = opts.test_run_dir.join("worker-0");
-    let _ = fs::create_dir_all(&worker_dir);
-    let mut tried = Vec::with_capacity(4);
+    let mut candidates = Vec::with_capacity(2);
     for preset_id in [cfg.zapret.preset.as_str(), "alt12", "general", "alt11"] {
-        if tried.contains(&preset_id) {
-            continue;
+        if !candidates.contains(&preset_id) {
+            candidates.push(preset_id);
         }
-        tried.push(preset_id);
+        if candidates.len() >= workers.len().max(1).min(2) {
+            break;
+        }
+    }
+
+    let mut set = JoinSet::new();
+    for (idx, preset_id) in candidates.into_iter().enumerate() {
+        let (test_qnum, probe_mark) = workers[idx];
+        let worker_dir = opts.test_run_dir.join(format!("worker-{idx}"));
+        let _ = fs::create_dir_all(&worker_dir);
         let tcfg = build_isolated_test_config(cfg, preset_id, test_qnum, &worker_dir);
-        let Ok(plan) = PresetCompiler::compile(&tcfg, layout_base) else {
+        let Ok(plan) = PresetCompiler::compile_validated(&tcfg, layout_base) else {
             continue;
         };
         let conf_path = worker_dir.join("nfqws2.conf");
         if atomic_write_nosync(&conf_path, plan.conf_content.as_bytes()).is_err() {
             continue;
         }
-        let Ok(proc_guard) = spawn_nfqws2_async(&opts.nfqws2_bin, &conf_path, test_qnum).await else {
-            continue;
-        };
-        let watch_target = ProbeTargetSpec {
-            id: "yt-watch".to_string(),
-            label: "Watch".to_string(),
-            host: "www.youtube.com".to_string(),
-            path: "/watch?v=dQw4w9WgXcQ".to_string(),
-        };
-        let (res, body) =
-            probe_https(connector, &watch_target, None, probe_mark, Duration::from_millis(4500))
-                .await;
-        proc_guard.shutdown().await;
-        if res.ok {
-            if let Some(html) = body {
-                if let Some(cdn) = extract_googlevideo_host(&html) {
-                    return Some(cdn);
-                }
+        let nfqws2_bin = opts.nfqws2_bin.clone();
+        let conn = connector.clone();
+        set.spawn(async move {
+            let Ok(proc_guard) = spawn_nfqws2_async(&nfqws2_bin, &conf_path, test_qnum).await else {
+                return None;
+            };
+            let watch_target = ProbeTargetSpec {
+                id: "yt-watch".to_string(),
+                label: "Watch".to_string(),
+                host: "www.youtube.com".to_string(),
+                path: "/watch?v=dQw4w9WgXcQ".to_string(),
+            };
+            let (res, body) =
+                probe_https(&conn, &watch_target, None, probe_mark, Duration::from_millis(4500))
+                    .await;
+            proc_guard.shutdown().await;
+            if res.ok {
+                body.as_deref().and_then(extract_googlevideo_host)
+            } else {
+                None
             }
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(cdn)) = joined {
+            set.abort_all();
+            return Some(cdn);
         }
     }
     None
+}
+
+pub fn probe_host(cfg: &ShumConfig, raw_host: &str, timeout_ms: u64) -> Result<ProbeHostReport> {
+    let cleaned = raw_host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+        anyhow::bail!("invalid host '{raw_host}'");
+    }
+
+    let timeout = Duration::from_millis(timeout_ms.clamp(500, 15_000));
+    let connector = shared_tls_connector()?;
+    let status = crate::read_status(cfg);
+    let shum_running = status.running && status.nfqws2_running;
+
+    let check_lists = ["list-general", "list-general-user", "list-google", "list-auto"];
+    let mut in_lists = false;
+    for lname in check_lists {
+        if let Ok(txt) = crate::list_text(cfg, lname) {
+            if txt.lines().any(|l| {
+                let t = l.trim().trim_start_matches(['^', '!']);
+                !t.is_empty()
+                    && !t.starts_with('#')
+                    && (cleaned.eq_ignore_ascii_case(t)
+                        || cleaned.ends_with(&format!(".{}", t.to_ascii_lowercase())))
+            }) {
+                in_lists = true;
+                break;
+            }
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    let spec = ProbeTargetSpec {
+        id: "probe".to_string(),
+        label: cleaned.clone(),
+        host: cleaned.clone(),
+        path: "/".to_string(),
+    };
+    let (direct_res, shum_res) = rt.block_on(async {
+        let addr = resolve_v4_or_any(&cleaned).await.ok();
+        let d_fut = probe_https(&connector, &spec, addr, 0, timeout);
+        if shum_running {
+            let s_fut = probe_https(&connector, &spec, addr, TEST_PROBE_MARK, timeout);
+            let (d, s) = tokio::join!(d_fut, s_fut);
+            (d.0, Some(s.0))
+        } else {
+            let (d, _) = d_fut.await;
+            (d, None)
+        }
+    });
+
+    let (shum_ok, shum_code, shum_ms, shum_error) = match shum_res {
+        Some(r) => (r.ok, r.status_code, r.latency_ms, r.error),
+        None => (false, None, 0, Some("shumd/nfqws2 is not running".to_string())),
+    };
+
+    Ok(ProbeHostReport {
+        host: cleaned,
+        shum_running,
+        direct_ok: direct_res.ok,
+        direct_code: direct_res.status_code,
+        direct_ms: direct_res.latency_ms,
+        direct_error: direct_res.error,
+        shum_ok,
+        shum_code,
+        shum_ms,
+        shum_error,
+        in_lists,
+        needed_in_list: !direct_res.ok && !in_lists,
+    })
 }
 
 pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<TestRunReport> {
@@ -833,7 +951,6 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
 
     let worker_count = presets.len().min(MAX_TESTER_WORKERS);
     let workers = pick_test_workers(cfg, worker_count);
-    let (primary_qnum, primary_mark) = workers[0];
     let nft_rules = render_test_nft_workers(cfg.zapret.fwmark, &workers);
     let _nft_guard = NftGuard::install(&nft_rules, &opts.test_run_dir.join("shum_test.nft"))?;
 
@@ -873,8 +990,7 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
                 let discovered = discover_live_cdn(
                     &connector,
                     cfg,
-                    primary_qnum,
-                    primary_mark,
+                    &workers,
                     opts,
                     &layout,
                 )

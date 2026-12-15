@@ -89,6 +89,10 @@ impl PresetCompiler {
     pub fn compile(cfg: &ShumConfig, layout: &PathLayout) -> Result<CompiledNfqws2Plan> {
         cfg.validate()?;
         layout.validate()?;
+        Self::compile_validated(cfg, layout)
+    }
+
+    pub fn compile_validated(cfg: &ShumConfig, layout: &PathLayout) -> Result<CompiledNfqws2Plan> {
 
         let preset_info = PresetCatalog::get(&cfg.zapret.preset)
             .ok_or_else(|| ShumError::UnknownPreset(cfg.zapret.preset.clone()))?;
@@ -157,6 +161,30 @@ impl PresetCompiler {
             "--payload=tls_client_hello".to_string(),
             "--lua-desync=multidisorder:pos=1,midsld".to_string(),
         ]);
+        if cfg.zapret.auto_hostlist {
+            // Place --hostlist-auto after googlevideo.com so nfqws2's autohostlist
+            // fast-match rule (desync.c:274) cannot intercept googlevideo segments
+            // or pollute list-auto.txt before the isolated multidisorder profile runs.
+            let live_auto = layout.run_dir.join("list-auto.txt");
+            let mut auto_prof = vec![
+                "--filter-tcp=80,443".to_string(),
+                format!("--hostlist-auto={}", fmt_path(&live_auto)),
+                format!(
+                    "--hostlist-auto-fail-threshold={}",
+                    cfg.zapret.auto_hostlist_fail_threshold
+                ),
+                format!(
+                    "--hostlist-auto-fail-time={}",
+                    cfg.zapret.auto_hostlist_fail_time
+                ),
+            ];
+            builder.exclude_all(&mut auto_prof);
+            auto_prof.push(builder.list_arg("--hostlist-exclude", "list-google.txt"));
+            auto_prof.push("--hostlist-exclude-domains=googlevideo.com".to_string());
+            auto_prof.push("--payload=tls_client_hello,http_req".to_string());
+            auto_prof.push("--lua-desync=multidisorder:pos=1,midsld".to_string());
+            builder.add_profile(auto_prof);
+        }
         if cfg.zapret.block_google_quic {
             let google_list = builder.list_arg("--hostlist", "list-google.txt");
             builder.add_profile(vec![
@@ -286,7 +314,7 @@ impl<'a> PlanBuilder<'a> {
         format!("{flag}={}", fmt_path(&path))
     }
 
-    fn hostlist_gen_with_auto(&mut self, prof: &mut Vec<String>, enable_auto_writer: bool) {
+    fn hostlist_gen_with_auto(&mut self, prof: &mut Vec<String>) {
         prof.push(self.list_arg("--hostlist", "list-general.txt"));
         prof.push(self.list_arg("--hostlist", "list-general-user.txt"));
         if self.cfg.zapret.auto_hostlist {
@@ -295,19 +323,7 @@ impl<'a> PlanBuilder<'a> {
                 self.used_lists.push(persist_auto);
             }
             let live_auto = self.layout.run_dir.join("list-auto.txt");
-            if enable_auto_writer {
-                prof.push(format!("--hostlist-auto={}", fmt_path(&live_auto)));
-                prof.push(format!(
-                    "--hostlist-auto-fail-threshold={}",
-                    self.cfg.zapret.auto_hostlist_fail_threshold
-                ));
-                prof.push(format!(
-                    "--hostlist-auto-fail-time={}",
-                    self.cfg.zapret.auto_hostlist_fail_time
-                ));
-            } else {
-                prof.push(format!("--hostlist={}", fmt_path(&live_auto)));
-            }
+            prof.push(format!("--hostlist={}", fmt_path(&live_auto)));
         } else {
             prof.push(self.list_arg("--hostlist", "list-auto.txt"));
         }
@@ -346,7 +362,7 @@ impl<'a> PlanBuilder<'a> {
         } else {
             p.push("--filter-udp=443".to_string());
         }
-        self.hostlist_gen_with_auto(&mut p, false);
+        self.hostlist_gen_with_auto(&mut p);
         self.exclude_all(&mut p);
         self.exclude_quic_google(&mut p);
         let blob = self.use_blob("b_quic_google");
@@ -413,8 +429,10 @@ impl<'a> PlanBuilder<'a> {
 
     fn tcp_p5_header(&mut self) -> Vec<String> {
         let mut p = vec!["--filter-tcp=80,443".to_string()];
-        self.hostlist_gen_with_auto(&mut p, true);
+        self.hostlist_gen_with_auto(&mut p);
         self.exclude_all(&mut p);
+        p.push(self.list_arg("--hostlist-exclude", "list-google.txt"));
+        p.push("--hostlist-exclude-domains=googlevideo.com".to_string());
         p
     }
 

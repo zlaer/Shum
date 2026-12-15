@@ -665,7 +665,9 @@ where
                                 if let Some(ref mut enc) = clt_enc {
                                     enc.apply_keystream(&mut data);
                                 }
-                                if clt_write.write_all(&data).await.is_err() {
+                                if clt_write.write_all(&data).await.is_err()
+                                    || clt_write.flush().await.is_err()
+                                {
                                     break;
                                 }
                             }
@@ -846,7 +848,9 @@ where
                         if let Some(ref mut enc) = clt_enc {
                             enc.apply_keystream(&mut data);
                         }
-                        if clt_write.write_all(&data).await.is_err() {
+                        if clt_write.write_all(&data).await.is_err()
+                            || clt_write.flush().await.is_err()
+                        {
                             end = SessionEnd::ClientWriteError;
                             break;
                         }
@@ -1005,12 +1009,15 @@ where
         tg_write.write_all(&up).await?;
     }
 
+    const TCP_BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
     let m_up = metrics.clone();
     let h_up = dc_handle.clone();
     let mut up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
         loop {
-            let n = clt_read.read(&mut buf).await?;
+            let n = tokio::time::timeout(TCP_BRIDGE_IDLE_TIMEOUT, clt_read.read(&mut buf))
+                .await
+                .map_err(|_| TgProxyError::Timeout)??;
             if n == 0 {
                 let _ = tg_write.shutdown().await;
                 return Ok::<(), TgProxyError>(());
@@ -1029,7 +1036,9 @@ where
     let mut down_task = tokio::spawn(async move {
         let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
         loop {
-            let n = tg_read.read(&mut buf).await?;
+            let n = tokio::time::timeout(TCP_BRIDGE_IDLE_TIMEOUT, tg_read.read(&mut buf))
+                .await
+                .map_err(|_| TgProxyError::Timeout)??;
             if n == 0 {
                 let _ = clt_write.shutdown().await;
                 return Ok::<(), TgProxyError>(());
@@ -1041,6 +1050,7 @@ where
             }
             m_down.add_bytes_out_handle(&dc_handle, n as u64);
             clt_write.write_all(chunk).await?;
+            clt_write.flush().await?;
         }
     });
 
@@ -1111,6 +1121,7 @@ struct CfH2Session<'a, S> {
     profile: MediaBoostProfile,
     lanes: Vec<H2Lane>,
     lane_cursor: usize,
+    last_lane_topup: Instant,
     multi_domain: bool,
     sent_any_reply_to_client: bool,
     uncommitted_plain: Vec<u8>,
@@ -1282,7 +1293,12 @@ where
     async fn select_lane_for(&mut self, incoming_bytes: usize) -> std::result::Result<H2Lane, CfH2Outcome> {
         self.lanes.retain(|l| !l.is_exhausted());
         let target_lanes = self.profile.h2_lanes_per_dc.max(1);
-        if self.multi_domain && self.lanes.len() < target_lanes {
+        if self.multi_domain
+            && self.lanes.len() < target_lanes
+            && (self.lanes.is_empty()
+                || self.last_lane_topup.elapsed() >= Duration::from_secs(2))
+        {
+            self.last_lane_topup = Instant::now();
             let fresh = self.tm.cached_h2_lanes(self.ctx.dc.dc_id, target_lanes).await;
             for cand in fresh {
                 if self.lanes.len() >= target_lanes {
@@ -1508,6 +1524,7 @@ where
         profile,
         lanes,
         lane_cursor: 0,
+        last_lane_topup: Instant::now(),
         multi_domain,
         sent_any_reply_to_client: false,
         uncommitted_plain,

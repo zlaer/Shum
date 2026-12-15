@@ -4,15 +4,23 @@
 'require view.shum.i18n as i18n';
 
 const callStatus = rpc.declare({ object: 'luci.shum', method: 'status' });
+const callDoctor = rpc.declare({ object: 'luci.shum', method: 'doctor' });
 
 return view.extend({
 	load: function() {
-		return callStatus().catch(function(error) {
-			return { error: String(error), running: false, tg_stats: {} };
+		return Promise.all([
+			callStatus().catch(function(error) {
+				return { error: String(error), running: false, tg_stats: {} };
+			}),
+			callDoctor().catch(function() { return null; })
+		]).then(function(values) {
+			return { status: values[0], doctor: values[1] };
 		});
 	},
 
-	render: function(data) {
+	render: function(loaded) {
+		const data = (loaded && loaded.status) ? loaded.status : (loaded || {});
+		const doc = loaded && loaded.doctor;
 		const tr = (i18n && typeof i18n.tr === 'function') ? i18n.tr.bind(i18n) : function(s) { return _(s); };
 		const root = E('div', { 'class': 'cbi-map shum-status-wrap' });
 
@@ -24,7 +32,7 @@ return view.extend({
 		}
 
 		function setPill(el, kind, text) {
-			const cls = kind === 'ok' ? 'shum-pill-ok' : (kind === 'off' ? 'shum-pill-off' : 'shum-pill-muted');
+			const cls = kind === 'ok' ? 'shum-pill-ok' : (kind === 'off' ? 'shum-pill-off' : (kind === 'warn' ? 'shum-pill-warn' : 'shum-pill-muted'));
 			el.className = 'shum-pill ' + cls;
 			el.textContent = text;
 		}
@@ -38,20 +46,8 @@ return view.extend({
 			return { row: row, val: val };
 		}
 
-		const styles = E('style', {}, [
-			'.shum-status-wrap { padding-bottom: 1.5rem; margin-bottom: 0.75rem; }',
-			'.shum-status-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.9rem; margin: 0.75rem 0 1.35rem; }',
-			'.shum-card { border: 1px solid rgba(127,127,127,0.24); border-radius: 8px; padding: 0.95rem 1.05rem; background: rgba(127,127,127,0.05); display: flex; flex-direction: column; justify-content: space-between; gap: 0.55rem; }',
-			'.shum-card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }',
-			'.shum-card-title { font-size: 1rem; font-weight: 600; margin: 0; }',
-			'.shum-pill { font-size: 0.78rem; font-weight: 600; padding: 0.18rem 0.55rem; border-radius: 999px; white-space: nowrap; }',
-			'.shum-pill-ok { background: rgba(34,197,94,0.16); color: #16a34a; border: 1px solid rgba(34,197,94,0.35); }',
-			'.shum-pill-off { background: rgba(239,68,68,0.14); color: #dc2626; border: 1px solid rgba(239,68,68,0.32); }',
-			'.shum-pill-muted { background: rgba(127,127,127,0.14); color: inherit; opacity: 0.8; border: 1px solid rgba(127,127,127,0.28); }',
-			'.shum-card-meta { font-size: 0.88rem; line-height: 1.45; opacity: 0.92; }',
-			'.shum-card-line { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.16rem 0; }',
-			'.shum-card-label { opacity: 0.72; }'
-		].join('\n'));
+		const extraCss = '.shum-status-wrap { padding-bottom: 1.5rem; margin-bottom: 0.75rem; }\n.shum-status-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.9rem; margin: 0.75rem 0 1.35rem; }';
+		const styles = (i18n && typeof i18n.commonStyles === 'function') ? i18n.commonStyles(extraCss) : E('style', {}, extraCss);
 
 		const svcPill = E('span', {}, '');
 		const svcVer = makeLine(tr('Version'));
@@ -106,6 +102,9 @@ return view.extend({
 		const trWs = makeLine('ws / front');
 		const trCf = makeLine('cf_ws / cf_h2');
 		const trTcp = makeLine('tcp fallback');
+		const trRedial = makeLine(tr('Redials / Stale'));
+		const trH2Mask = makeLine(tr('H2 req / Masked'));
+		const trTopCf = makeLine(tr('Top CF domains'));
 		const cardTransports = E('section', { 'class': 'shum-card' }, [
 			E('div', {}, [
 				E('div', { 'class': 'shum-card-head' }, [
@@ -113,10 +112,46 @@ return view.extend({
 					trPill
 				]),
 				E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
-					trWs.row, trCf.row, trTcp.row
+					trWs.row, trCf.row, trTcp.row, trRedial.row, trH2Mask.row, trTopCf.row
 				])
 			])
 		]);
+
+		const docPill = E('span', {}, '');
+		const docNfq = makeLine('nfqws2 / nft');
+		const docQueue = makeLine(tr('nfqueue'));
+		const docOffload = makeLine(tr('Flow Offloading'));
+		const warnBanner = E('p', { 'class': 'alert-message warning', style: 'display: none;' }, '');
+		const cardDoctor = E('section', { 'class': 'shum-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 'shum-card-head' }, [
+					E('h4', { 'class': 'shum-card-title' }, tr('Diagnostics (Doctor)')),
+					docPill
+				]),
+				E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
+					docNfq.row, docQueue.row, docOffload.row
+				])
+			])
+		]);
+		function renderDoctor(d) {
+			if (!d) {
+				setPill(docPill, 'muted', tr('Unknown'));
+				return;
+			}
+			const hasWarn = Array.isArray(d.warnings) && d.warnings.length > 0;
+			setPill(docPill, d.ok && !hasWarn ? 'ok' : (hasWarn ? 'warn' : 'off'), d.ok && !hasWarn ? tr('Healthy') : tr('Attention'));
+			docNfq.val.textContent = (d.nfqws2_ok ? 'OK' : 'FAIL') + ' / ' + (d.nft_ok ? 'OK' : 'FAIL');
+			docQueue.val.textContent = d.nfqueue_ready ? tr('Active') : tr('Inactive');
+			docOffload.val.textContent = d.flow_offloading_active ? tr('Enabled (may bypass DPI)') : tr('Off');
+			if (hasWarn) {
+				warnBanner.style.display = '';
+				warnBanner.textContent = d.warnings.join(' | ');
+			} else {
+				warnBanner.style.display = 'none';
+				warnBanner.textContent = '';
+			}
+		}
+		renderDoctor(doc);
 
 		const errBanner = E('p', { 'class': 'alert-message', style: 'display: none;' }, '');
 		const dcCountPill = E('span', { 'class': 'shum-pill shum-pill-muted' }, '');
@@ -133,11 +168,13 @@ return view.extend({
 			styles,
 			E('h2', {}, tr('Shum status')),
 			errBanner,
-			E('div', { 'class': 'shum-status-cards' }, [ cardService, cardDpi, cardTg, cardTransports ]),
+			warnBanner,
+			E('div', { 'class': 'shum-status-cards' }, [ cardService, cardDpi, cardTg, cardTransports, cardDoctor ]),
 			dcCard
 		);
 
-		let lastDcSig = '';
+		let lastDcKeys = '';
+		const dcCellMap = {};
 
 		const update = function(val) {
 			const value = val || {};
@@ -165,6 +202,12 @@ return view.extend({
 			trWs.val.textContent = (stats.ws_connections || 0) + ' / ' + (stats.front || 0);
 			trCf.val.textContent = (stats.cf_ws || 0) + ' / ' + (stats.cf_h2 || 0);
 			trTcp.val.textContent = String(stats.tcp_fallback || 0);
+			trRedial.val.textContent = (stats.upstream_redials || 0) + ' / ' + (stats.pool_stale || 0);
+			trH2Mask.val.textContent = (stats.h2_requests || 0) + ' / ' + (stats.masked || 0);
+			const topCf = Array.isArray(stats.top_cf_domains) ? stats.top_cf_domains : [];
+			trTopCf.val.textContent = topCf.length > 0
+				? topCf.map(function(p) { return Array.isArray(p) ? (p[0] + ' (' + p[1] + 'ms)') : String(p); }).join(', ')
+				: '-';
 
 			if (value.error) {
 				errBanner.style.display = '';
@@ -178,16 +221,13 @@ return view.extend({
 			const dcKeys = Object.keys(perDc).sort(function(a, b) { return Number(a) - Number(b); });
 			if (dcKeys.length === 0) {
 				dcCard.style.display = 'none';
-				lastDcSig = '';
+				lastDcKeys = '';
 				return;
 			}
-			const sig = dcKeys.map(function(dc) {
-				const d = perDc[dc] || {};
-				return dc + ':' + (d.connections || 0) + ':' + (d.bytes_in || 0) + ':' + (d.bytes_out || 0) + ':' + (d.errors || 0);
-			}).join('|');
-			if (sig !== lastDcSig) {
-				lastDcSig = sig;
-				dcCard.style.display = '';
+			dcCard.style.display = '';
+			const keySig = dcKeys.join(',');
+			if (keySig !== lastDcKeys) {
+				lastDcKeys = keySig;
 				dcCountPill.textContent = dcKeys.length + ' DC';
 				const dcRows = [
 					E('tr', {}, [
@@ -199,16 +239,25 @@ return view.extend({
 					])
 				];
 				dcKeys.forEach(function(dc) {
-					const d = perDc[dc] || {};
-					dcRows.push(E('tr', {}, [
-						E('td', {}, 'DC ' + String(dc)),
-						E('td', {}, String(d.connections || 0)),
-						E('td', {}, fmtBytes(d.bytes_in)),
-						E('td', {}, fmtBytes(d.bytes_out)),
-						E('td', {}, String(d.errors || 0))
-					]));
+					const c0 = E('td', {}, String((perDc[dc] && perDc[dc].connections) || 0));
+					const c1 = E('td', {}, fmtBytes(perDc[dc] && perDc[dc].bytes_in));
+					const c2 = E('td', {}, fmtBytes(perDc[dc] && perDc[dc].bytes_out));
+					const c3 = E('td', {}, String((perDc[dc] && perDc[dc].errors) || 0));
+					dcCellMap[dc] = [ c0, c1, c2, c3 ];
+					dcRows.push(E('tr', {}, [ E('td', {}, 'DC ' + String(dc)), c0, c1, c2, c3 ]));
 				});
 				dcBody.replaceChildren.apply(dcBody, dcRows);
+			} else {
+				dcKeys.forEach(function(dc) {
+					const d = perDc[dc] || {};
+					const cells = dcCellMap[dc];
+					if (cells) {
+						cells[0].textContent = String(d.connections || 0);
+						cells[1].textContent = fmtBytes(d.bytes_in);
+						cells[2].textContent = fmtBytes(d.bytes_out);
+						cells[3].textContent = String(d.errors || 0);
+					}
+				});
 			}
 		};
 
@@ -218,6 +267,8 @@ return view.extend({
 				poll.remove(pollFn);
 				return Promise.resolve();
 			}
+			if (typeof document !== 'undefined' && document.hidden === true)
+				return Promise.resolve();
 			return callStatus().then(update).catch(function(error) { update({ error: String(error), tg_stats: {} }); });
 		};
 		poll.add(pollFn, 5);

@@ -1,14 +1,17 @@
-## Shum 0.5.0
+## Shum 0.6.0
 
-### Авто-детект заблокированных сайтов (`list-auto`)
-- Добавлен опциональный режим автоматического обнаружения DPI-блокировок (`auto_hostlist = 0` по умолчанию) на базе `--hostlist-auto` в `nfqws2` (`auto_hostlist_fail_threshold`, `auto_hostlist_fail_time`).
-- Живой список ведётся в RAM (`/var/run/shum/list-auto.txt`), чтобы не изнашивать flash роутера, и синхронизируется с `/etc/shum/lists/list-auto.txt` при изменении и остановке сервиса; накопленный `list-auto.txt` продолжает применяться даже при отключённом авто-поиске.
-- В LuCI добавлены переключатель и параметры чувствительности (**Настройки -> zapret2**), а также отдельная карточка `list-auto` с редактированием, сохранением и кнопкой **Очистить** (**Списки**).
+### Новые функции
+- **Фильтр LAN-устройств и подсетей**: режимы `all` / `include` / `exclude` с поддержкой IPv4, IPv6, CIDR и MAC-адресов (`client_filter_mode`, `client_ips`, `client_macs`) и генерацией правил `nftables` (`shum_zapret`, `shum_tg`, `fw4`).
+- **Расширенная диагностика (`doctor`) и детект Flow Offloading**: `shumctl doctor` и новая карточка в LuCI (**Статус**) проверяют `nfqws2`, `nft`, `nfqueue`, активные таблицы и предупреждают, если включённый OpenWrt Software/Hardware Flow Offloading может обходить `nfqws2`.
+- **Генератор `ee`-секрета и ссылок `tg://proxy`**: `shumctl tg-link` и блок в LuCI (**Настройки**) генерируют случайный Fake-TLS `ee`-секрет и ссылку `tg://proxy` в один клик.
+- **Быстрая проба одного сайта (`probe`)**: `shumctl probe <host>` и форма **Быстрая проверка сайта** во вкладке **Тестер** за ~2 с сравнивают прямое соединение с обходом через Shum и позволяют добавить сайт в `list-general-user`.
+- **Автообновление списков (`lists_update_interval_hours`) и live-перезагрузка (`SIGUSR2`)**: обновление списков из UI/CLI/таймера применяет `SIGHUP` к `nfqws2` и обновляет `nftables` для `tg-cidrs` без обрыва активных сессий `tg-proxy`.
+- **Телеметрия Telegram**: в `TgProxyStats` и LuCI (**Статус**) добавлены `upstream_redials`, `pool_stale`, `h2_requests`, `masked` и топ-3 лучших Cloudflare-домена с EWMA RTT.
 
-### Оптимизации производительности, памяти и упаковки
-- **Сборка и размер**: включён `[profile.release]` (`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`), сужены фичи `tokio`/`clap`, `nfqws2` собирается с `-Os` и параллельной C-компиляцией; исправлены права `0755` в `etc/hotplug.d/*`.
-- **Telegram proxy**: кэширование `DcCounterHandle`, DNS-кэш без аллокаций на lookup, `set.abort_all()` в `connect_addrs_hedged`, батчинг `initial_plain`, `tokio::select!` с `CLIENT_EOF_DRAIN` для `bridge_tcp_reencrypt`, ограниченные cooldown-карты и параллельный `probe_tg_transports`.
-- **Демон и `nftables`**: слияние перекрывающихся портов/диапазонов в `fmt_ports` (исправляет `nft -c -f` при `game_filter=all`), `SIGUSR1` resync nftables из `90-shum` без перезапуска `nfqws2`/`tg-proxy`, асинхронный `apply_nft`/`remove_managed_nft`, вынос записи `status.json`/`shum.log` в `spawn_blocking` (`nosync`), кэш `TlsConnector` и потоковое чтение `/watch` в `tester.rs`.
-- **LuCI и `rpcd`**: ленивое чтение payload в `luci.shum` без лишних форков, batch `get_lists`, неблокирующий `save_list`, точечное обновление DOM в `status.js`/`logs.js`/`tester.js` и кэш языка в `i18n.js`.
+### Оптимизации, сборка и исправления
+- **Исправлен конфликт `auto_hostlist` и YouTube (`googlevideo.com`)**: `--hostlist-auto` вынесен в профиль после изолированного `googlevideo.com` (`multidisorder:pos=1,midsld`) с явным исключением `list-google.txt` и `googlevideo.com`; очистка при синхронизации `list-auto.txt`.
+- **Уменьшен размер бинарников (~460 KiB) и время старта**: `ipset-all.txt.backup` сжат `miniz_oxide` в `build.rs` с ленивой распаковкой через `OnceLock`; `nfqws2` пересобран с `-flto=thin -fno-unwind-tables -Wl,--icf=safe`; убрано `CFLAGS: -O2` в CI; `probe_appdata_len` вынесен в фон, `ensure_required_bin_assets` проверяет только нужные блобы.
+- **Ускорен `shum-tg-proxy`**: `const` bitmask в `ip4_to_dc`/`ip6_to_dc` без аллокаций, общий `Arc<RootCertStore>`, батчинг `WsWriter::send_binary_batch`, переиспользование буферов `WsReader`, zero-copy `verify_client_hello`, ленивый `FakeTlsStream::scratch`, гарантированный `flush()`, `std::sync::Mutex` для не-async карт, single-flight DNS, `SO_KEEPALIVE`, лимит 512 сессий и параллельный `probe_tg_transports` / `discover_live_cdn`.
+- **LuCI, `rpcd`, `shum-update` и CI**: `shumctl lists dump --json` (1 форк вместо 5), оптимизирован POSIX-shell в `rpcd` и `shum-update`, исправлен `$REL_SUBDIR` в `verify_asset` для `x86_64`/`armv7`, фильтр и автообновление логов, пауза поллинга в скрытой вкладке и параллельный CI.
 
-Пакеты: `shum-0.5.0-*.{ipk,apk}`, `luci-app-shum-0.5.0-*.{ipk,apk}`.
+Пакеты: `shum-0.6.0-*.{ipk,apk}`, `luci-app-shum-0.6.0-*.{ipk,apk}`.

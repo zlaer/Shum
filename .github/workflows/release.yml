@@ -23,13 +23,16 @@ jobs:
         with:
           go-version: stable
 
-      - name: Cache cargo
+      - name: Cache cargo and target
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-e2e-${{ hashFiles('Cargo.lock') }}
+            target/debug
+            ~/.cache/pip
+          key: cargo-e2e-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-e2e-${{ runner.os }}-
 
       - name: Build host binaries
         run: |
@@ -41,6 +44,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+          cache: 'pip'
 
       - name: Python deps
         run: python -m pip install --quiet cryptography
@@ -66,7 +70,6 @@ jobs:
           git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:refs/heads/ci-e2e-log
 
   build:
-    needs: e2e
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -98,13 +101,23 @@ jobs:
         with:
           go-version: stable
 
-      - name: Cache cargo
+      - name: Cache cargo and build artifacts
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-${{ hashFiles('Cargo.lock') }}
+            target/${{ matrix.rust_target }}/release
+            target/nfqws2-build/dl
+          key: cargo-${{ matrix.family }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.family }}-
+
+      - name: Cache Zig
+        id: cache-zig
+        uses: actions/cache@v4
+        with:
+          path: /opt/zig-linux-x86_64-0.13.0
+          key: zig-0.13.0-linux-x86_64
 
       - name: Fetch crates
         run: |
@@ -121,8 +134,10 @@ jobs:
         run: |
           set -euo pipefail
           ZIG=0.13.0
-          curl -fsSL "https://ziglang.org/download/${ZIG}/zig-linux-x86_64-${ZIG}.tar.xz" -o /tmp/zig.tar.xz
-          sudo tar -xf /tmp/zig.tar.xz -C /opt
+          if [ ! -x "/opt/zig-linux-x86_64-${ZIG}/zig" ]; then
+            curl -fsSL "https://ziglang.org/download/${ZIG}/zig-linux-x86_64-${ZIG}.tar.xz" -o /tmp/zig.tar.xz
+            sudo tar -xf /tmp/zig.tar.xz -C /opt
+          fi
           sudo ln -sf "/opt/zig-linux-x86_64-${ZIG}/zig" /usr/local/bin/zig
           zig version
 
@@ -161,7 +176,7 @@ jobs:
           LINKER: /tmp/zigbin/${{ matrix.rust_target }}-gcc
           CC: /tmp/zigbin/${{ matrix.zig_target }}-gcc
           AR: /tmp/zigbin/${{ matrix.zig_target }}-ar
-          CFLAGS: -O2
+          REBUILD_NFQWS2: "1"
         run: |
           set -o pipefail
           rm -f "dist/${{ matrix.family }}"/*.ipk "dist/${{ matrix.family }}"/*.apk
@@ -204,7 +219,7 @@ jobs:
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
   publish:
-    needs: build
+    needs: [e2e, build]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

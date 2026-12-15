@@ -83,6 +83,8 @@ pub struct TgProxyStats {
     pub cf_pool_misses: u64,
     pub h2_requests: u64,
     pub h2_errors: u64,
+    #[serde(default)]
+    pub top_cf_domains: Vec<(String, u64)>,
     pub per_dc: BTreeMap<i16, DcStats>,
 }
 
@@ -127,6 +129,7 @@ pub struct TgProxyMetrics {
     h2_requests: AtomicU64,
     h2_errors: AtomicU64,
     per_dc: Mutex<BTreeMap<i16, std::sync::Arc<AtomicDcCounters>>>,
+    top_cf_domains: Mutex<Vec<(String, u64)>>,
     logs: Mutex<VecDeque<LogEntry>>,
     max_logs: usize,
     stats_seq: AtomicU64,
@@ -172,6 +175,7 @@ impl TgProxyMetrics {
             h2_requests: AtomicU64::new(0),
             h2_errors: AtomicU64::new(0),
             per_dc: Mutex::new(BTreeMap::new()),
+            top_cf_domains: Mutex::new(Vec::new()),
             logs: Mutex::new(VecDeque::with_capacity(cap.min(1024))),
             max_logs: cap,
             stats_seq: AtomicU64::new(1),
@@ -410,6 +414,20 @@ impl TgProxyMetrics {
         self.bump_stats();
     }
 
+    pub fn set_top_cf_domains(&self, items: Vec<(String, u64)>) {
+        {
+            let mut guard = self
+                .top_cf_domains
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *guard == items {
+                return;
+            }
+            *guard = items;
+        }
+        self.bump_stats();
+    }
+
     pub fn snapshot(&self) -> TgProxyStats {
         let per_dc = {
             let guard = self.per_dc.lock().unwrap_or_else(|p| p.into_inner());
@@ -459,11 +477,21 @@ impl TgProxyMetrics {
             cf_pool_misses: self.cf_pool_misses.load(Ordering::Relaxed),
             h2_requests: self.h2_requests.load(Ordering::Relaxed),
             h2_errors: self.h2_errors.load(Ordering::Relaxed),
+            top_cf_domains: self
+                .top_cf_domains
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             per_dc,
         }
     }
 
     pub fn log(&self, level: LogLevel, target: &str, message: impl Into<String>) {
+        match level {
+            LogLevel::Trace if !tracing::enabled!(tracing::Level::TRACE) => return,
+            LogLevel::Debug if !tracing::enabled!(tracing::Level::DEBUG) => return,
+            _ => {}
+        }
         let raw_msg = message.into();
         let censored = censor_domains(&raw_msg);
         match level {

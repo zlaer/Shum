@@ -6,7 +6,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{
-    atomic_write_bytes, DEFAULT_IPSET_ALL, DEFAULT_IPSET_BACKUP, DEFAULT_IPSET_EXCLUDE,
+    atomic_write_bytes, default_ipset_backup, DEFAULT_IPSET_ALL, DEFAULT_IPSET_EXCLUDE,
     DEFAULT_LIST_EXCLUDE, DEFAULT_LIST_GENERAL, DEFAULT_LIST_GOOGLE,
 };
 use crate::config::IpSetMode;
@@ -162,7 +162,7 @@ impl ListManager {
             (ListKind::ListExclude, Some(DEFAULT_LIST_EXCLUDE)),
             (ListKind::ListExcludeUser, Some("domain.example.abc\n")),
             (ListKind::IpsetAll, Some(DEFAULT_IPSET_ALL)),
-            (ListKind::IpsetBackup, Some(DEFAULT_IPSET_BACKUP)),
+            (ListKind::IpsetBackup, None),
             (ListKind::IpsetExclude, Some(DEFAULT_IPSET_EXCLUDE)),
             (ListKind::IpsetExcludeUser, Some("203.0.113.113/32\n")),
             (ListKind::TgCidrs, None),
@@ -173,6 +173,8 @@ impl ListManager {
             if !path.exists() {
                 if let Some(text) = default_content {
                     atomic_write_bytes(&path, text.as_bytes())?;
+                } else if *kind == ListKind::IpsetBackup {
+                    atomic_write_bytes(&path, default_ipset_backup().as_bytes())?;
                 } else {
                     let tg_default = Self::default_tg_cidrs_text();
                     atomic_write_bytes(&path, tg_default.as_bytes())?;

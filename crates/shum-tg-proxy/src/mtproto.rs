@@ -3,7 +3,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use aes::Aes256;
 use aes::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
-use ipnet::{Ipv4Net, Ipv6Net};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
@@ -529,6 +528,23 @@ pub fn ip_to_dc(ip: IpAddr) -> Option<(u16, bool)> {
     }
 }
 
+#[inline]
+const fn v4_bits(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    u32::from_be_bytes([a, b, c, d])
+}
+
+#[inline]
+const fn ipv4_in_cidr(ip: u32, net: u32, prefix: u32) -> bool {
+    let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+    (ip & mask) == (net & mask)
+}
+
+#[inline]
+const fn ipv6_in_cidr(ip: u128, net: u128, prefix: u32) -> bool {
+    let mask = if prefix == 0 { 0 } else { !0u128 << (128 - prefix) };
+    (ip & mask) == (net & mask)
+}
+
 fn ip4_to_dc(ip: Ipv4Addr) -> Option<(u16, bool)> {
     let o = ip.octets();
     // 1. Exact Test DC IPs
@@ -564,32 +580,37 @@ fn ip4_to_dc(ip: Ipv4Addr) -> Option<(u16, bool)> {
     }
 
     // 3. Longest-prefix subnet fallbacks covering all intercepted Telegram IPv4 CIDRs
-    if in_v4(ip, "149.154.175.0/24") {
+    let b = u32::from_be_bytes(o);
+    if ipv4_in_cidr(b, v4_bits(149, 154, 175, 0), 24) {
         return if o[3] < 100 {
             Some((1, false))
         } else {
             Some((3, false))
         };
     }
-    if in_v4(ip, "91.105.192.0/23") {
+    if ipv4_in_cidr(b, v4_bits(91, 105, 192, 0), 23) {
         return Some((203, false));
     }
-    if in_v4(ip, "91.108.56.0/22") || in_v4(ip, "149.154.168.0/22") {
+    if ipv4_in_cidr(b, v4_bits(91, 108, 56, 0), 22)
+        || ipv4_in_cidr(b, v4_bits(149, 154, 168, 0), 22)
+    {
         return Some((5, false));
     }
-    if in_v4(ip, "91.108.4.0/22")
-        || in_v4(ip, "91.108.16.0/22")
-        || in_v4(ip, "149.154.164.0/22")
+    if ipv4_in_cidr(b, v4_bits(91, 108, 4, 0), 22)
+        || ipv4_in_cidr(b, v4_bits(91, 108, 16, 0), 22)
+        || ipv4_in_cidr(b, v4_bits(149, 154, 164, 0), 22)
     {
         return Some((4, false));
     }
-    if in_v4(ip, "91.108.8.0/22") || in_v4(ip, "149.154.172.0/22") {
+    if ipv4_in_cidr(b, v4_bits(91, 108, 8, 0), 22)
+        || ipv4_in_cidr(b, v4_bits(149, 154, 172, 0), 22)
+    {
         return Some((3, false));
     }
-    if in_v4(ip, "91.108.12.0/22")
-        || in_v4(ip, "91.108.20.0/22")
-        || in_v4(ip, "149.154.160.0/22")
-        || in_v4(ip, "185.76.151.0/24")
+    if ipv4_in_cidr(b, v4_bits(91, 108, 12, 0), 22)
+        || ipv4_in_cidr(b, v4_bits(91, 108, 20, 0), 22)
+        || ipv4_in_cidr(b, v4_bits(149, 154, 160, 0), 22)
+        || ipv4_in_cidr(b, v4_bits(185, 76, 151, 0), 24)
     {
         return Some((2, false));
     }
@@ -598,48 +619,84 @@ fn ip4_to_dc(ip: Ipv4Addr) -> Option<(u16, bool)> {
 }
 
 fn ip6_to_dc(ip: Ipv6Addr) -> Option<(u16, bool)> {
-    // 1. Exact /64 DC prefixes
-    let exact: &[(&str, u16, bool)] = &[
-        ("2001:b28:f23d:f001::/64", 1, false),
-        ("2001:67c:4e8:f002::/64", 2, false),
-        ("2001:b28:f23d:f003::/64", 3, false),
-        ("2001:67c:4e8:f004::/64", 4, false),
-        ("2001:b28:f23f:f005::/64", 5, false),
-        ("2001:b28:f23c:f001::/64", 1, true),
-        ("2001:67c:4e8:f001::/64", 2, true),
-        ("2001:b28:f23c:f003::/64", 3, true),
-        ("2a0a:f280:203::/48", 203, false),
+    const EXACT_V6: &[(u128, u32, u16, bool)] = &[
+        (0x2001_0b28_f23d_f001_0000_0000_0000_0000, 64, 1, false),
+        (0x2001_067c_04e8_f002_0000_0000_0000_0000, 64, 2, false),
+        (0x2001_0b28_f23d_f003_0000_0000_0000_0000, 64, 3, false),
+        (0x2001_067c_04e8_f004_0000_0000_0000_0000, 64, 4, false),
+        (0x2001_0b28_f23f_f005_0000_0000_0000_0000, 64, 5, false),
+        (0x2001_0b28_f23c_f001_0000_0000_0000_0000, 64, 1, true),
+        (0x2001_067c_04e8_f001_0000_0000_0000_0000, 64, 2, true),
+        (0x2001_0b28_f23c_f003_0000_0000_0000_0000, 64, 3, true),
+        (0x2a0a_f280_0203_0000_0000_0000_0000_0000, 48, 203, false),
     ];
-    for (cidr, dc, is_test) in exact {
-        if let Ok(net) = cidr.parse::<Ipv6Net>() {
-            if net.contains(&ip) {
-                return Some((*dc, *is_test));
-            }
+    const WIDER_V6: &[(u128, u32, u16)] = &[
+        (0x2001_0b28_f23d_0000_0000_0000_0000_0000, 48, 1),
+        (0x2001_0b28_f23c_0000_0000_0000_0000_0000, 48, 2),
+        (0x2001_0b28_f23f_0000_0000_0000_0000_0000, 48, 5),
+        (0x2001_067c_04e8_0000_0000_0000_0000_0000, 48, 2),
+        (0x2a0a_f280_0000_0000_0000_0000_0000_0000, 32, 203),
+    ];
+
+    let bits = u128::from_be_bytes(ip.octets());
+    for &(net, prefix, dc, is_test) in EXACT_V6 {
+        if ipv6_in_cidr(bits, net, prefix) {
+            return Some((dc, is_test));
         }
     }
-
-    // 2. Broader /48 and /32 Telegram allocations
-    let wider: &[(&str, u16)] = &[
-        ("2001:b28:f23d::/48", 1),
-        ("2001:b28:f23c::/48", 2),
-        ("2001:b28:f23f::/48", 5),
-        ("2001:67c:4e8::/48", 2),
-        ("2a0a:f280::/32", 203),
-    ];
-    for (cidr, dc) in wider {
-        if let Ok(net) = cidr.parse::<Ipv6Net>() {
-            if net.contains(&ip) {
-                return Some((*dc, false));
-            }
+    for &(net, prefix, dc) in WIDER_V6 {
+        if ipv6_in_cidr(bits, net, prefix) {
+            return Some((dc, false));
         }
     }
     None
 }
 
-fn in_v4(ip: Ipv4Addr, cidr: &str) -> bool {
-    cidr.parse::<Ipv4Net>()
-        .map(|n| n.contains(&ip))
-        .unwrap_or(false)
+/// Generates a random 16-byte MTProto secret formatted as `ee<32hex><domainhex>`, `dd<32hex>`, or `raw`.
+pub fn generate_secret(mode: &str, fake_domain: &str) -> Result<String> {
+    let mut raw = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let mut hex = String::with_capacity(34 + fake_domain.len() * 2);
+    use std::fmt::Write as _;
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "ee" | "faketls" => {
+            let domain = fake_domain.trim();
+            if domain.is_empty() || domain.contains(char::is_whitespace) {
+                return Err(TgProxyError::Config("invalid fake_tls_domain for ee secret".into()));
+            }
+            hex.push_str("ee");
+            for b in raw {
+                let _ = write!(hex, "{b:02x}");
+            }
+            for b in domain.as_bytes() {
+                let _ = write!(hex, "{b:02x}");
+            }
+        }
+        "dd" => {
+            hex.push_str("dd");
+            for b in raw {
+                let _ = write!(hex, "{b:02x}");
+            }
+        }
+        "plain" | "raw" => {
+            for b in raw {
+                let _ = write!(hex, "{b:02x}");
+            }
+        }
+        other => {
+            return Err(TgProxyError::Config(format!("unknown secret mode '{other}'")));
+        }
+    }
+    Ok(hex)
+}
+
+pub fn tg_proxy_links(host: &str, port: u16, secret: &str) -> (String, String) {
+    let h = host.trim();
+    let s = secret.trim();
+    (
+        format!("tg://proxy?server={h}&port={port}&secret={s}"),
+        format!("https://t.me/proxy?server={h}&port={port}&secret={s}"),
+    )
 }
 
 /// Stateful MTProto packet boundary splitter keeping encrypted (`tg_enc`) and plaintext (`clt_dec`)

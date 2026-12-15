@@ -279,15 +279,15 @@ pub struct TransportManager {
     cf_domains: Vec<String>,
     pinned_cf_domain: Option<String>,
     cf_domain_rtt: StdMutex<HashMap<String, f64>>,
-    cf_sticky_dc: Mutex<HashMap<u16, String>>,
+    cf_sticky_dc: StdMutex<HashMap<u16, String>>,
     cf_ws_pool: Mutex<HashMap<u16, VecDeque<(RawWebSocket, Instant, String)>>>,
     cf_ws_refilling: StdMutex<HashSet<u16>>,
-    cf_ws_cooldowns: Mutex<HashMap<(String, bool), Instant>>,
+    cf_ws_cooldowns: StdMutex<HashMap<(String, bool), Instant>>,
     cf_tls_wins: AtomicU64,
     cf_plain_wins: AtomicU64,
     h2_lanes: Mutex<HashMap<String, H2Lane>>,
     h2_refilling: StdMutex<HashSet<u16>>,
-    h2_cooldowns: Mutex<HashMap<String, Instant>>,
+    h2_cooldowns: StdMutex<HashMap<String, Instant>>,
     h2_validated: StdMutex<HashSet<String>>,
 
     // Passthrough blackhole cooldown for dead Telegram IP:port endpoints
@@ -363,15 +363,15 @@ impl TransportManager {
             cf_domains,
             pinned_cf_domain,
             cf_domain_rtt: StdMutex::new(HashMap::new()),
-            cf_sticky_dc: Mutex::new(sticky),
+            cf_sticky_dc: StdMutex::new(sticky),
             cf_ws_pool: Mutex::new(HashMap::new()),
             cf_ws_refilling: StdMutex::new(HashSet::new()),
-            cf_ws_cooldowns: Mutex::new(HashMap::new()),
+            cf_ws_cooldowns: StdMutex::new(HashMap::new()),
             cf_tls_wins: AtomicU64::new(0),
             cf_plain_wins: AtomicU64::new(0),
             h2_lanes: Mutex::new(HashMap::new()),
             h2_refilling: StdMutex::new(HashSet::new()),
-            h2_cooldowns: Mutex::new(HashMap::new()),
+            h2_cooldowns: StdMutex::new(HashMap::new()),
             h2_validated: StdMutex::new(HashSet::new()),
             passthrough_cooldowns: StdMutex::new(HashMap::new()),
             tcp_state: StdMutex::new(HashMap::new()),
@@ -388,6 +388,41 @@ impl TransportManager {
 
     pub fn cf_prefers_tls(&self) -> bool {
         self.cf_tls_wins.load(Ordering::Relaxed) >= self.cf_plain_wins.load(Ordering::Relaxed)
+    }
+
+    /// Drops idle pooled sockets, short cooldowns and cached DNS after WAN changes.
+    pub fn flush_runtime_caches(&self) {
+        self.connector.clear_dns_cache();
+        if let Ok(mut guard) = self.ws_pool.try_lock() {
+            for entry in guard.values_mut() {
+                entry.idle.clear();
+                entry.backoff_until = None;
+                entry.failures = 0;
+            }
+        }
+        if let Ok(mut guard) = self.cf_ws_pool.try_lock() {
+            guard.clear();
+        }
+        self.ws_ip_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.cf_ws_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.h2_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.passthrough_cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.tcp_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     /// Warms direct WS pools, CF WS pools, DNS cache and top CF H2 media lanes after startup.
@@ -447,6 +482,15 @@ impl TransportManager {
             .iter()
             .find(|r| r.dc == dc)
             .map(|r| r.ip)
+    }
+
+    fn redirect_ips_for_dc(&self, dc: u16) -> Vec<IpAddr> {
+        self.cfg
+            .dc_redirects
+            .iter()
+            .filter(|r| r.dc == dc)
+            .map(|r| r.ip)
+            .collect()
     }
 
     pub fn fallback_dst_for_dc(
@@ -806,12 +850,15 @@ impl TransportManager {
             return Ok((ws, fronted));
         }
 
-        let target_ip = self
-            .redirect_ip_for_dc(key.dc)
-            .ok_or(TgProxyError::TransportsExhausted { dc: key.dc })?;
-        if self.is_ws_ip_in_cooldown(target_ip) {
-            return Err(TgProxyError::Timeout);
+        let target_ips = self.redirect_ips_for_dc(key.dc);
+        if target_ips.is_empty() {
+            return Err(TgProxyError::TransportsExhausted { dc: key.dc });
         }
+        let target_ip = target_ips
+            .iter()
+            .copied()
+            .find(|ip| !self.is_ws_ip_in_cooldown(*ip))
+            .ok_or(TgProxyError::Timeout)?;
         let target_host = target_ip.to_string();
 
         let cls = Self::class_idx(key.is_media);
@@ -1151,12 +1198,16 @@ impl TransportManager {
             return;
         }
         let sample_ms = (rtt.as_secs_f64() * 1000.0).clamp(1.0, 10_000.0);
-        let mut guard = self.cf_domain_rtt.lock().unwrap_or_else(|p| p.into_inner());
-        let next = match guard.get(domain).copied() {
-            Some(prev) => 0.35 * sample_ms + 0.65 * prev,
-            None => sample_ms,
+        let top3 = {
+            let mut guard = self.cf_domain_rtt.lock().unwrap_or_else(|p| p.into_inner());
+            let next = match guard.get(domain).copied() {
+                Some(prev) => 0.35 * sample_ms + 0.65 * prev,
+                None => sample_ms,
+            };
+            guard.insert(domain.to_string(), next);
+            Self::compute_top_cf_domains(&guard)
         };
-        guard.insert(domain.to_string(), next);
+        self.metrics.set_top_cf_domains(top3);
     }
 
     pub fn penalize_cf_domain_rtt(&self, domain_or_authority: &str) {
@@ -1164,12 +1215,26 @@ impl TransportManager {
         if domain.is_empty() {
             return;
         }
-        let mut guard = self.cf_domain_rtt.lock().unwrap_or_else(|p| p.into_inner());
-        let next = match guard.get(domain).copied() {
-            Some(prev) => (prev * 1.5 + 250.0).min(10_000.0),
-            None => 1_500.0,
+        let top3 = {
+            let mut guard = self.cf_domain_rtt.lock().unwrap_or_else(|p| p.into_inner());
+            let next = match guard.get(domain).copied() {
+                Some(prev) => (prev * 1.5 + 250.0).min(10_000.0),
+                None => 1_500.0,
+            };
+            guard.insert(domain.to_string(), next);
+            Self::compute_top_cf_domains(&guard)
         };
-        guard.insert(domain.to_string(), next);
+        self.metrics.set_top_cf_domains(top3);
+    }
+
+    fn compute_top_cf_domains(map: &HashMap<String, f64>) -> Vec<(String, u64)> {
+        let mut items: Vec<(String, u64)> = map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.round().clamp(1.0, 10_000.0) as u64))
+            .collect();
+        items.sort_by_key(|(_, ms)| *ms);
+        items.truncate(3);
+        items
     }
 
     pub async fn cached_h2_lanes(&self, dc: u16, max_lanes: usize) -> Vec<H2Lane> {
@@ -1213,7 +1278,7 @@ impl TransportManager {
             let mut existing = 0usize;
             {
                 let mut lanes = this.h2_lanes.lock().await;
-                let cd = this.h2_cooldowns.lock().await;
+                let cd = this.h2_cooldowns.lock().unwrap_or_else(|p| p.into_inner());
                 let now = Instant::now();
                 for (authority, target_host, target_port) in candidates {
                     if cd.get(&authority).is_some_and(|&u| now < u) {
@@ -1281,7 +1346,7 @@ impl TransportManager {
         let mut runnable = Vec::with_capacity(candidates.len());
         {
             let mut lanes = self.h2_lanes.lock().await;
-            let cd = self.h2_cooldowns.lock().await;
+            let cd = self.h2_cooldowns.lock().unwrap_or_else(|p| p.into_inner());
             let now = Instant::now();
             for (authority, target_host, target_port) in candidates {
                 if cd.get(&authority).is_some_and(|&until| now < until) {
@@ -1397,7 +1462,7 @@ impl TransportManager {
     async fn mark_h2_cooldown(&self, authority: &str) {
         self.penalize_cf_domain_rtt(authority);
         let now = Instant::now();
-        let mut cd = self.h2_cooldowns.lock().await;
+        let mut cd = self.h2_cooldowns.lock().unwrap_or_else(|p| p.into_inner());
         if cd.len() >= 128 {
             cd.retain(|_, &mut until| now < until);
         }
@@ -1565,7 +1630,7 @@ impl TransportManager {
     // -----------------------------------------------------------------------
     pub async fn get_cf_domains_for_dc(&self, dc: u16) -> Vec<String> {
         let sticky = {
-            let guard = self.cf_sticky_dc.lock().await;
+            let guard = self.cf_sticky_dc.lock().unwrap_or_else(|p| p.into_inner());
             guard.get(&dc).cloned()
         };
         let (mut measured, mut unmeasured) = {
@@ -1608,7 +1673,7 @@ impl TransportManager {
     }
 
     async fn update_cf_sticky(&self, dc: u16, domain: &str) {
-        let mut guard = self.cf_sticky_dc.lock().await;
+        let mut guard = self.cf_sticky_dc.lock().unwrap_or_else(|p| p.into_inner());
         guard.insert(dc, domain.to_string());
     }
 
@@ -1755,24 +1820,29 @@ impl TransportManager {
             };
 
         let mut prepared = Vec::with_capacity(attempts.len());
-        for (idx, (domain, tls_override)) in attempts.into_iter().enumerate() {
-            let (target_host, target_port, use_tls, check_hostname) =
-                if let Some(ref ep_str) = self.overrides.cf_ws_endpoint {
-                    let ep = ParsedEndpoint::parse(ep_str, 443, true).ok()?;
-                    (ep.host, ep.port, ep.secure, false)
-                } else {
-                    let tls_flag = tls_override.unwrap_or(prefers_tls != (idx == 2));
-                    let host = format!("kws{dc}.{domain}");
-                    let port = if tls_flag { 443 } else { 80 };
-                    (host, port, tls_flag, true)
-                };
-            let in_cd = {
-                let cd = self.cf_ws_cooldowns.lock().await;
-                cd.get(&(domain.clone(), use_tls))
-                    .is_some_and(|&until| Instant::now() < until)
-            };
-            if !in_cd {
-                prepared.push((domain, target_host, target_port, use_tls, check_hostname));
+        {
+            let cd = self
+                .cf_ws_cooldowns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            for (idx, (domain, tls_override)) in attempts.into_iter().enumerate() {
+                let (target_host, target_port, use_tls, check_hostname) =
+                    if let Some(ref ep_str) = self.overrides.cf_ws_endpoint {
+                        let ep = ParsedEndpoint::parse(ep_str, 443, true).ok()?;
+                        (ep.host, ep.port, ep.secure, false)
+                    } else {
+                        let tls_flag = tls_override.unwrap_or(prefers_tls != (idx == 2));
+                        let host = format!("kws{dc}.{domain}");
+                        let port = if tls_flag { 443 } else { 80 };
+                        (host, port, tls_flag, true)
+                    };
+                if cd
+                    .get(&(domain.clone(), use_tls))
+                    .is_none_or(|&until| now >= until)
+                {
+                    prepared.push((domain, target_host, target_port, use_tls, check_hostname));
+                }
             }
         }
 
@@ -1810,7 +1880,7 @@ impl TransportManager {
                         if e.is_timeout() {
                             tc.fetch_add(1, Ordering::Relaxed);
                             let now = Instant::now();
-                            let mut cd = tm.cf_ws_cooldowns.lock().await;
+                            let mut cd = tm.cf_ws_cooldowns.lock().unwrap_or_else(|p| p.into_inner());
                             if cd.len() >= 128 {
                                 cd.retain(|_, &mut u| now < u);
                             }
@@ -1856,7 +1926,7 @@ impl TransportManager {
                 Err(e) => {
                     if e.is_timeout() {
                         timeouts += 1;
-                        let mut cd = self.cf_ws_cooldowns.lock().await;
+                        let mut cd = self.cf_ws_cooldowns.lock().unwrap_or_else(|p| p.into_inner());
                         cd.insert((domain.clone(), use_tls), Instant::now() + CF_TIMEOUT_COOLDOWN);
                     }
                     self.metrics.log(
@@ -1936,14 +2006,8 @@ impl TransportManager {
                 }
             }
         };
-        let (direct_item, front_item) = tokio::join!(
-            probe_tier("direct_ws", host_hdr.clone(), wss_check_host),
-            probe_tier("front_ws", "sprinthost.ru".to_string(), false),
-        );
-        items.push(direct_item);
-        items.push(front_item);
-
-        // Probe user domains first, then up to 8 built-in balancer domains concurrently.
+        // Race direct WS, fronted WS and all CF (H2 + WS) candidates concurrently so
+        // total transport benchmarking takes ~1 timeout instead of serial waves.
         let mut cf_candidates = coerce_domain_list(&self.cfg.cf_proxy_domain);
         for d in default_cf_domains() {
             if !cf_candidates.iter().any(|existing| existing == &d) {
@@ -1969,40 +2033,6 @@ impl TransportManager {
                     (authority.clone(), 443, true)
                 };
 
-                let t0 = Instant::now();
-                let h2_res = tokio::time::timeout(
-                    timeout,
-                    this.dial_h2_lane(&authority, &h2_host, h2_port, h2_check),
-                )
-                .await;
-                let h2_lat = t0.elapsed().as_millis() as u64;
-                let h2_item = match h2_res {
-                    Ok(Ok(_lane)) => TgProbeItem {
-                        tier: "cf_h2".to_string(),
-                        target: authority.clone(),
-                        domain: Some(domain.clone()),
-                        ok: true,
-                        latency_ms: h2_lat,
-                        error: None,
-                    },
-                    Ok(Err(e)) => TgProbeItem {
-                        tier: "cf_h2".to_string(),
-                        target: authority.clone(),
-                        domain: Some(domain.clone()),
-                        ok: false,
-                        latency_ms: h2_lat,
-                        error: Some(e.to_string()),
-                    },
-                    Err(_) => TgProbeItem {
-                        tier: "cf_h2".to_string(),
-                        target: authority.clone(),
-                        domain: Some(domain.clone()),
-                        ok: false,
-                        latency_ms: h2_lat,
-                        error: Some("timeout".to_string()),
-                    },
-                };
-
                 let (ws_host, ws_port, ws_sec, ws_check) = if let Some(ref ep_str) = this.overrides.cf_ws_endpoint {
                     if let Ok(ep) = ParsedEndpoint::parse(ep_str, 443, true) {
                         (ep.host, ep.port, ep.secure, false)
@@ -2013,56 +2043,106 @@ impl TransportManager {
                     (authority.clone(), 443, true, true)
                 };
 
-                let t1 = Instant::now();
-                let ws_res = RawWebSocket::connect(
-                    this.connector.as_ref(),
-                    &this.tls,
-                    WsConnectParams {
-                        target_host: &ws_host,
-                        target_port: ws_port,
-                        host_header: &authority,
-                        path: "/apiws",
-                        sni: ws_sec.then_some(authority.as_str()),
-                        secure: ws_sec,
-                        check_hostname: ws_check,
-                        bypass_mark: this.cfg.bypass_mark,
+                let h2_fut = async {
+                    let t0 = Instant::now();
+                    let h2_res = tokio::time::timeout(
                         timeout,
-                    },
-                )
-                .await;
-                let ws_lat = t1.elapsed().as_millis() as u64;
-                let ws_item = match ws_res {
-                    Ok(ws) => {
-                        tokio::spawn(async move { ws.close().await });
-                        TgProbeItem {
-                            tier: "cf_ws".to_string(),
-                            target: authority,
-                            domain: Some(domain),
+                        this.dial_h2_lane(&authority, &h2_host, h2_port, h2_check),
+                    )
+                    .await;
+                    let h2_lat = t0.elapsed().as_millis() as u64;
+                    match h2_res {
+                        Ok(Ok(_lane)) => TgProbeItem {
+                            tier: "cf_h2".to_string(),
+                            target: authority.clone(),
+                            domain: Some(domain.clone()),
                             ok: true,
-                            latency_ms: ws_lat,
+                            latency_ms: h2_lat,
                             error: None,
-                        }
+                        },
+                        Ok(Err(e)) => TgProbeItem {
+                            tier: "cf_h2".to_string(),
+                            target: authority.clone(),
+                            domain: Some(domain.clone()),
+                            ok: false,
+                            latency_ms: h2_lat,
+                            error: Some(e.to_string()),
+                        },
+                        Err(_) => TgProbeItem {
+                            tier: "cf_h2".to_string(),
+                            target: authority.clone(),
+                            domain: Some(domain.clone()),
+                            ok: false,
+                            latency_ms: h2_lat,
+                            error: Some("timeout".to_string()),
+                        },
                     }
-                    Err(e) => TgProbeItem {
-                        tier: "cf_ws".to_string(),
-                        target: authority,
-                        domain: Some(domain),
-                        ok: false,
-                        latency_ms: ws_lat,
-                        error: Some(e.to_string()),
-                    },
                 };
-                (h2_item, ws_item)
+
+                let ws_fut = async {
+                    let t1 = Instant::now();
+                    let ws_res = RawWebSocket::connect(
+                        this.connector.as_ref(),
+                        &this.tls,
+                        WsConnectParams {
+                            target_host: &ws_host,
+                            target_port: ws_port,
+                            host_header: &authority,
+                            path: "/apiws",
+                            sni: ws_sec.then_some(authority.as_str()),
+                            secure: ws_sec,
+                            check_hostname: ws_check,
+                            bypass_mark: this.cfg.bypass_mark,
+                            timeout,
+                        },
+                    )
+                    .await;
+                    let ws_lat = t1.elapsed().as_millis() as u64;
+                    match ws_res {
+                        Ok(ws) => {
+                            tokio::spawn(async move { ws.close().await });
+                            TgProbeItem {
+                                tier: "cf_ws".to_string(),
+                                target: authority.clone(),
+                                domain: Some(domain.clone()),
+                                ok: true,
+                                latency_ms: ws_lat,
+                                error: None,
+                            }
+                        }
+                        Err(e) => TgProbeItem {
+                            tier: "cf_ws".to_string(),
+                            target: authority.clone(),
+                            domain: Some(domain.clone()),
+                            ok: false,
+                            latency_ms: ws_lat,
+                            error: Some(e.to_string()),
+                        },
+                    }
+                };
+
+                tokio::join!(h2_fut, ws_fut)
             });
         }
 
-        let mut cf_items = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            if let Ok((h2_item, ws_item)) = joined {
-                cf_items.push(h2_item);
-                cf_items.push(ws_item);
+        let cf_collect = async {
+            let mut cf_items = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                if let Ok((h2_item, ws_item)) = joined {
+                    cf_items.push(h2_item);
+                    cf_items.push(ws_item);
+                }
             }
-        }
+            cf_items
+        };
+
+        let (direct_item, front_item, mut cf_items) = tokio::join!(
+            probe_tier("direct_ws", host_hdr.clone(), wss_check_host),
+            probe_tier("front_ws", "sprinthost.ru".to_string(), false),
+            cf_collect,
+        );
+        items.push(direct_item);
+        items.push(front_item);
         cf_items.sort_by(|a, b| {
             b.ok.cmp(&a.ok)
                 .then_with(|| a.latency_ms.cmp(&b.latency_ms))
@@ -2732,7 +2812,7 @@ mod tests {
         // Pin TLS preference low so hedged racing connects plain WS against the local mock server.
         tm.cf_plain_wins.store(10, Ordering::Relaxed);
         {
-            let mut sticky = tm.cf_sticky_dc.lock().await;
+            let mut sticky = tm.cf_sticky_dc.lock().unwrap_or_else(|p| p.into_inner());
             sticky.insert(2, "bad1.co.uk".to_string());
         }
 

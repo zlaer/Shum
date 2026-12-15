@@ -1375,6 +1375,23 @@ fn auto_hostlist_config_compiler_and_list_roundtrip() {
     assert!(enabled_plan.conf_content.contains("--hostlist-auto-fail-threshold=4"));
     assert!(enabled_plan.conf_content.contains("--hostlist-auto-fail-time=90"));
     assert!(enabled_plan.conf_content.contains("--hostlist=/var/run/shum/list-auto.txt"));
+    assert!(enabled_plan.conf_content.contains("--hostlist-exclude-domains=googlevideo.com"));
+    let gv_pos = enabled_plan
+        .conf_content
+        .find("--hostlist-domains=googlevideo.com")
+        .expect("googlevideo profile");
+    let auto_pos = enabled_plan
+        .conf_content
+        .find("--hostlist-auto=/var/run/shum/list-auto.txt")
+        .expect("hostlist-auto profile");
+    assert!(
+        gv_pos < auto_pos,
+        "googlevideo isolation profile must precede --hostlist-auto"
+    );
+
+    let backup = shum_core::default_ipset_backup();
+    assert!(backup.lines().count() > 20_000);
+    assert!(backup.contains('/'));
 
     let mut invalid = cfg.clone();
     invalid.zapret.auto_hostlist_fail_threshold = 0;
@@ -1391,4 +1408,46 @@ fn auto_hostlist_config_compiler_and_list_roundtrip() {
     assert_eq!(lm.read_list(ListKind::ListAuto).unwrap(), "blocked.example\n");
     lm.write_list(ListKind::ListAuto, "").unwrap();
     assert_eq!(lm.read_list(ListKind::ListAuto).unwrap(), "");
+}
+
+#[test]
+fn client_filter_and_lists_auto_update_config_roundtrip() {
+    let mut cfg = ShumConfig::default();
+    assert_eq!(cfg.global.client_filter_mode, shum_core::ClientFilterMode::All);
+    assert_eq!(cfg.global.lists_update_interval_hours, 0);
+
+    cfg.global.client_filter_mode = shum_core::ClientFilterMode::Include;
+    cfg.global.client_ips = vec![
+        "192.168.1.50".to_string(),
+        "192.168.2.0/24".to_string(),
+        "fd00::/64".to_string(),
+    ];
+    cfg.global.client_macs = vec!["AA-BB-CC-DD-EE-FF".to_string()];
+    cfg.global.lists_update_interval_hours = 24;
+    cfg.validate().unwrap();
+
+    let uci = cfg.to_uci();
+    let reparsed = ShumConfig::from_uci_str(&uci).unwrap();
+    reparsed.validate().unwrap();
+    assert_eq!(
+        reparsed.global.client_filter_mode,
+        shum_core::ClientFilterMode::Include
+    );
+    assert_eq!(reparsed.global.client_ips.len(), 3);
+    assert_eq!(reparsed.global.client_macs, vec!["AA-BB-CC-DD-EE-FF"]);
+    assert_eq!(reparsed.global.lists_update_interval_hours, 24);
+    assert_eq!(
+        shum_core::normalize_mac("AA-BB-CC-DD-EE-FF").as_deref(),
+        Some("aa:bb:cc:dd:ee:ff")
+    );
+
+    let mut bad = cfg.clone();
+    bad.global.client_ips = vec!["not-an-ip".to_string()];
+    assert!(bad.validate().is_err());
+    let mut bad_mac = cfg.clone();
+    bad_mac.global.client_macs = vec!["11:22:33".to_string()];
+    assert!(bad_mac.validate().is_err());
+    let mut bad_hrs = cfg;
+    bad_hrs.global.lists_update_interval_hours = 200;
+    assert!(bad_hrs.validate().is_err());
 }

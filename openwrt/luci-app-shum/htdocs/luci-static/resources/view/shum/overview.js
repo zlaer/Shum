@@ -41,28 +41,18 @@ return view.extend({
 			el.className = 'shum-pill ' + (state === 'ok' ? 'shum-pill-ok' : (state === 'off' ? 'shum-pill-off' : 'shum-pill-muted'));
 		}
 
-		const styles = E('style', {}, [
+		const extraCss = [
 			'.shum-overview-wrap { padding-bottom: 1.5rem; margin-bottom: 0.75rem; }',
 			'.shum-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 0.9rem; margin: 0.75rem 0 1rem; }',
 			'.shum-cards-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0.9rem; margin: 1rem 0 1.45rem; }',
-			'.shum-card { border: 1px solid rgba(127,127,127,0.24); border-radius: 8px; padding: 0.95rem 1.05rem; background: rgba(127,127,127,0.05); display: flex; flex-direction: column; justify-content: space-between; gap: 0.65rem; }',
 			'.shum-card-danger { border-color: rgba(239,68,68,0.34); background: rgba(239,68,68,0.04); }',
 			'.shum-card-form { margin-bottom: 0; }',
 			'.shum-card-form .cbi-map { margin: 0; padding: 0; }',
 			'.shum-lang-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding-bottom: 0.65rem; border-bottom: 1px solid rgba(127,127,127,0.18); }',
 			'.shum-lang-label { font-weight: 600; font-size: 0.92rem; }',
-			'.shum-card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }',
-			'.shum-card-title { font-size: 1rem; font-weight: 600; margin: 0; }',
-			'.shum-pill { font-size: 0.78rem; font-weight: 600; padding: 0.18rem 0.55rem; border-radius: 999px; white-space: nowrap; }',
-			'.shum-pill-ok { background: rgba(34,197,94,0.16); color: #16a34a; border: 1px solid rgba(34,197,94,0.35); }',
-			'.shum-pill-off { background: rgba(239,68,68,0.14); color: #dc2626; border: 1px solid rgba(239,68,68,0.32); }',
-			'.shum-pill-muted { background: rgba(127,127,127,0.14); color: inherit; opacity: 0.8; border: 1px solid rgba(127,127,127,0.28); }',
-			'.shum-card-meta { font-size: 0.88rem; line-height: 1.45; opacity: 0.9; }',
-			'.shum-card-line { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.14rem 0; }',
-			'.shum-card-label { opacity: 0.72; }',
-			'.shum-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; margin-top: 0.2rem; }',
 			'.shum-confirm-box { display: none; flex-direction: column; gap: 0.5rem; padding: 0.65rem 0.75rem; border-radius: 6px; border: 1px solid rgba(239,68,68,0.35); background: rgba(239,68,68,0.08); font-size: 0.86rem; }'
-		].join('\n'));
+		].join('\n');
+		const styles = (i18n && typeof i18n.commonStyles === 'function') ? i18n.commonStyles(extraCss) : E('style', {}, extraCss);
 
 		// Card 1: Shum Daemon
 		const svcPill = E('span', {}, '');
@@ -116,6 +106,21 @@ return view.extend({
 		}
 		renderCards(data.status);
 
+		function waitUntilState(wantRunning, remaining) {
+			return callStatus().then(function(st) {
+				if (st && (Boolean(st.running) === wantRunning || remaining <= 0))
+					return st;
+				return new Promise(function(resolve) {
+					setTimeout(function() { resolve(waitUntilState(wantRunning, remaining - 1)); }, 600);
+				});
+			}).catch(function() {
+				if (remaining <= 0) return null;
+				return new Promise(function(resolve) {
+					setTimeout(function() { resolve(waitUntilState(wantRunning, remaining - 1)); }, 600);
+				});
+			});
+		}
+
 		const actionBtns = [ 'start', 'stop', 'restart' ].map(function(op) {
 			const label = op.charAt(0).toUpperCase() + op.slice(1);
 			const btn = E('button', {
@@ -130,10 +135,8 @@ return view.extend({
 						serviceMessage.textContent = String(res.error || tr('Action failed'));
 						return;
 					}
-					return callStatus().then(function(st) {
-						renderCards(st);
-						serviceMessage.textContent = tr('Done');
-					}).catch(function() {
+					return waitUntilState(op !== 'stop', 8).then(function(st) {
+						if (st) renderCards(st);
 						serviceMessage.textContent = tr('Done');
 					});
 				}).catch(function(err) {
@@ -237,6 +240,15 @@ return view.extend({
 			'class': 'btn cbi-button cbi-button-apply',
 			style: 'display: none;'
 		}, tr('Update now'));
+		const reloadPageBtn = E('button', {
+			'class': 'btn cbi-button cbi-button-action',
+			style: 'display: none;'
+		}, tr('Reload page'));
+		reloadPageBtn.addEventListener('click', function(ev) {
+			ev.preventDefault();
+			if (typeof window !== 'undefined' && window.location && typeof window.location.reload === 'function')
+				window.location.reload();
+		});
 
 		let targetVersion = '';
 		let pollTimer = null;
@@ -272,6 +284,7 @@ return view.extend({
 				if (st && st.current_version)
 					versionBadge.textContent = String(st.current_version);
 				updateBtn.style.display = 'none';
+				reloadPageBtn.style.display = '';
 				checkMessage.textContent = tr('Updated to ') + String((st && st.current_version) || targetVersion) + tr('. Reload the page to see the new version.');
 				return;
 			}
@@ -376,7 +389,7 @@ return view.extend({
 				]),
 				E('div', { style: 'margin-top: 0.5rem;' }, [ checkMessage ])
 			]),
-			E('div', { 'class': 'shum-card-actions' }, [ checkBtn, updateBtn ])
+			E('div', { 'class': 'shum-card-actions' }, [ checkBtn, updateBtn, reloadPageBtn ])
 		]);
 
 		// Full uninstall card with explicit two-step confirmation

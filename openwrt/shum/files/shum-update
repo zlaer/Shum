@@ -90,12 +90,16 @@ json_escape() {
 # A single-line JSON object is atomically replaced so the UI can poll it while
 # the (potentially multi-minute) download and install run in the background.
 STATE_FILE="${SHUM_UPDATE_STATE:-}"
+_STATE_DIR_READY=0
 
 state_write() {
 	[ -n "$STATE_FILE" ] || return 0
 	# --check is a one-shot CLI/cached call; only real installs publish progress.
 	[ "$MODE" = "update" ] || return 0
-	mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+	if [ "$_STATE_DIR_READY" -eq 0 ]; then
+		mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+		_STATE_DIR_READY=1
+	fi
 	printf '%s\n' "$1" > "$STATE_FILE.tmp" 2>/dev/null || return 0
 	mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || true
 	return 0
@@ -119,14 +123,15 @@ normalize_ver() {
 
 detect_current_version() {
 	ver=""
-	if command -v shumd >/dev/null 2>&1; then
+	if [ -r /usr/share/shum/VERSION ]; then
+		IFS= read -r ver < /usr/share/shum/VERSION 2>/dev/null || ver=""
+		ver=$(printf '%s' "$ver" | tr -d ' \t\r\n')
+	fi
+	if [ -z "$ver" ] && command -v shumd >/dev/null 2>&1; then
 		ver=$(shumd --version 2>/dev/null | awk 'NR==1 {print $NF}')
 	fi
 	if [ -z "$ver" ] && command -v shumctl >/dev/null 2>&1; then
 		ver=$(shumctl --version 2>/dev/null | awk 'NR==1 {print $NF}')
-	fi
-	if [ -z "$ver" ] && [ -f /usr/share/shum/VERSION ]; then
-		ver=$(sed -n '1p' /usr/share/shum/VERSION | tr -d ' \t\r\n')
 	fi
 	normalize_ver "${ver:-0.0.0}"
 }
@@ -204,9 +209,13 @@ TAG_NAME=""
 HTML_URL=""
 PUBLISHED_AT=""
 if command -v jsonfilter >/dev/null 2>&1; then
-	TAG_NAME=$(jsonfilter -i "$REL_JSON" -e '@.tag_name' 2>/dev/null || true)
-	HTML_URL=$(jsonfilter -i "$REL_JSON" -e '@.html_url' 2>/dev/null || true)
-	PUBLISHED_AT=$(jsonfilter -i "$REL_JSON" -e '@.published_at' 2>/dev/null || true)
+	{
+		IFS= read -r TAG_NAME || true
+		IFS= read -r HTML_URL || true
+		IFS= read -r PUBLISHED_AT || true
+	} <<EOF
+$(jsonfilter -i "$REL_JSON" -e '@.tag_name' -e '@.html_url' -e '@.published_at' 2>/dev/null || true)
+EOF
 fi
 if [ -z "$TAG_NAME" ]; then
 	TAG_NAME=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REL_JSON" | sed -n '1p')
@@ -288,12 +297,13 @@ else
 fi
 
 LUCI_INSTALLED=0
-if [ "$PKG_MGR" = "apk" ]; then
+if [ -f /usr/libexec/rpcd/luci.shum ]; then
+	LUCI_INSTALLED=1
+elif [ "$PKG_MGR" = "apk" ]; then
 	apk info -e luci-app-shum >/dev/null 2>&1 && LUCI_INSTALLED=1 || true
 else
 	opkg status luci-app-shum 2>/dev/null | grep -q "Status:.*installed" && LUCI_INSTALLED=1 || true
 fi
-[ -f /usr/libexec/rpcd/luci.shum ] && LUCI_INSTALLED=1
 
 # Large assets may take minutes on a throttled mobile uplink, so the caller
 # surfaces byte progress through the state channel while this runs.
@@ -329,7 +339,8 @@ fetch_release_asset_progress() {
 	prog_dest="$2"
 	prog_done="${3:-0}"
 	rm -f "$prog_dest"
-	state_write "{\"state\":\"downloading\",\"asset\":\"$(json_escape "$prog_asset")\",\"bytes\":0,\"completed\":$prog_done}"
+	prog_asset_esc=$(json_escape "$prog_asset")
+	state_write "{\"state\":\"downloading\",\"asset\":\"$prog_asset_esc\",\"bytes\":0,\"completed\":$prog_done}"
 	( fetch_release_asset "$prog_asset" "$prog_dest" ) &
 	prog_pid=$!
 	while kill -0 "$prog_pid" 2>/dev/null; do
@@ -339,10 +350,13 @@ fetch_release_asset_progress() {
 		# "can't open ...: no such file" on every tick regardless of 2>/dev/null.
 		prog_bytes=0
 		if [ -f "$prog_dest" ]; then
-			prog_bytes=$(wc -c < "$prog_dest" 2>/dev/null | tr -d ' \t' || true)
-			case "$prog_bytes" in ''|*[!0-9]*) prog_bytes=0 ;; esac
+			prog_bytes=$(wc -c < "$prog_dest" 2>/dev/null || echo 0)
+			case "$prog_bytes" in
+				''|*[!0-9\ \	]*) prog_bytes=0 ;;
+				*) prog_bytes=$((prog_bytes + 0)) ;;
+			esac
 		fi
-		state_write "{\"state\":\"downloading\",\"asset\":\"$(json_escape "$prog_asset")\",\"bytes\":$prog_bytes,\"completed\":$prog_done}"
+		state_write "{\"state\":\"downloading\",\"asset\":\"$prog_asset_esc\",\"bytes\":$prog_bytes,\"completed\":$prog_done}"
 		sleep 1
 	done
 	if wait "$prog_pid"; then
@@ -362,8 +376,8 @@ verify_asset() {
 	fpath="$2"
 	[ -f "$SUMS_FILE" ] || json_error "SHA256SUMS for $TAG_NAME is missing"
 	[ -f "$fpath" ] || json_error "$fname was not downloaded"
-	expected=$(awk -v f="$fname" '
-		$2 == f || $2 == ("*" f) || $2 == ("aarch64/" f) || $2 == ("*aarch64/" f) {
+	expected=$(awk -v f="$fname" -v pfx="${REL_SUBDIR}/" '
+		$2 == f || $2 == ("*" f) || $2 == (pfx f) || $2 == ("*" pfx f) {
 			print tolower($1); exit
 		}
 	' "$SUMS_FILE")
