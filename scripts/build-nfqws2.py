@@ -26,7 +26,10 @@ TARBALLS = {
     "zlib": (
         "zlib-1.3.1.tar.gz",
         "zlib-1.3.1",
-        "https://zlib.net/fossils/zlib-1.3.1.tar.gz",
+        (
+            "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+            "https://zlib.net/fossils/zlib-1.3.1.tar.gz",
+        ),
         "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
     ),
     "mnl": (
@@ -73,22 +76,32 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def ensure_tarball(dl_dir: Path, src_dir: Path, spec: tuple[str, str, str, str]) -> Path:
-    filename, dirname, url, expected_sha = spec
+def ensure_tarball(dl_dir: Path, src_dir: Path, spec: tuple[str, str, str | tuple[str, ...], str]) -> Path:
+    filename, dirname, urls, expected_sha = spec
+    url_list = (urls,) if isinstance(urls, str) else urls
     dest = dl_dir / filename
     if dest.is_file() and sha256_file(dest) == expected_sha:
         pass
     else:
-        if dest.is_file():
-            dest.unlink()
-        print(f"Downloading {url} -> {dest}")
-        req = urllib.request.Request(url, headers={"User-Agent": "shum-build"})
-        with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
-            shutil.copyfileobj(resp, out)
-        actual = sha256_file(dest)
-        if actual != expected_sha:
+        last_err: Exception | None = None
+        for url in url_list:
             dest.unlink(missing_ok=True)
-            raise RuntimeError(f"SHA256 mismatch for {filename}: {actual} != {expected_sha}")
+            print(f"Downloading {url} -> {dest}")
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "shum-build"})
+                with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+                    shutil.copyfileobj(resp, out)
+                actual = sha256_file(dest)
+                if actual == expected_sha:
+                    last_err = None
+                    break
+                dest.unlink(missing_ok=True)
+                last_err = RuntimeError(f"SHA256 mismatch for {filename}: {actual} != {expected_sha}")
+            except Exception as exc:
+                dest.unlink(missing_ok=True)
+                last_err = exc
+        if last_err is not None:
+            raise last_err
 
     extracted = src_dir / dirname
     if not extracted.is_dir():
