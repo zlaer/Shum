@@ -1,0 +1,473 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m Downloading[0m crates ...
+[1m[92m  Downloaded[0m thread_local v1.1.10
+[1m[92m  Downloaded[0m bytes v1.12.2
+[1m[92m  Downloaded[0m itoa v1.0.19
+[1m[92m  Downloaded[0m rustls-webpki v0.103.17
+[1m[92m  Downloaded[0m ipnet v2.12.2
+[1m[92m  Downloaded[0m anstyle v1.0.14
+[1m[92m  Downloaded[0m log v0.4.35
+[1m[92m  Downloaded[0m lazy_static v1.5.1
+[1m[92m  Downloaded[0m serde_derive v1.0.229
+[1m[92m  Downloaded[0m base64 v0.22.1
+[1m[92m  Downloaded[0m quote v1.0.47
+[1m[92m  Downloaded[0m miniz_oxide v0.8.9
+[1m[92m  Downloaded[0m heck v0.5.0
+[1m[92m  Downloaded[0m tracing-core v0.1.36
+[1m[92m  Downloaded[0m rustls-pki-types v1.16.0
+[1m[92m  Downloaded[0m sharded-slab v0.1.7
+[1m[92m  Downloaded[0m webpki-roots v1.0.12
+[1m[92m  Downloaded[0m thiserror v2.0.21
+[1m[92m  Downloaded[0m anyhow v1.0.105
+[1m[92m  Downloaded[0m tracing-subscriber v0.3.23
+[1m[92m  Downloaded[0m clap_lex v1.1.2
+[1m[92m  Downloaded[0m memchr v2.8.3
+[1m[92m  Downloaded[0m mio v1.2.5
+[1m[92m  Downloaded[0m inout v0.1.4
+[1m[92m  Downloaded[0m clap v4.6.10
+[1m[92m  Downloaded[0m smallvec v1.16.6
+[1m[92m  Downloaded[0m aho-corasick v1.1.5
+[1m[92m  Downloaded[0m matchers v0.2.0
+[1m[92m  Downloaded[0m tokio-macros v2.7.2
+[1m[92m  Downloaded[0m find-msvc-tools v0.1.15
+[1m[92m  Downloaded[0m subtle v2.6.1
+[1m[92m  Downloaded[0m adler2 v2.0.1
+[1m[92m  Downloaded[0m tracing-attributes v0.1.31
+[1m[92m  Downloaded[0m futures-core v0.3.34
+[1m[92m  Downloaded[0m windows-targets v0.52.6
+[1m[92m  Downloaded[0m indexmap v2.14.2
+[1m[92m  Downloaded[0m cpufeatures v0.2.17
+[1m[92m  Downloaded[0m rand_chacha v0.3.1
+[1m[92m  Downloaded[0m hmac v0.12.1
+[1m[92m  Downloaded[0m zeroize v1.9.2
+[1m[92m  Downloaded[0m sha1 v0.10.7
+[1m[92m  Downloaded[0m tracing v0.1.44
+[1m[92m  Downloaded[0m getrandom v0.2.17
+[1m[92m  Downloaded[0m block-buffer v0.10.4
+[1m[92m  Downloaded[0m clap_builder v4.6.10
+[1m[92m  Downloaded[0m shlex v2.0.1
+[1m[92m  Downloaded[0m ctr v0.9.2
+[1m[92m  Downloaded[0m clap_derive v4.6.9
+[1m[92m  Downloaded[0m aes v0.8.4
+[1m[92m  Downloaded[0m serde_core v1.0.229
+[1m[92m  Downloaded[0m socket2 v0.6.5
+[1m[92m  Downloaded[0m proc-macro2 v1.0.107
+[1m[92m  Downloaded[0m futures-sink v0.3.34
+[1m[92m  Downloaded[0m atomic-waker v1.1.2
+[1m[92m  Downloaded[0m tokio-util v0.7.20
+[1m[92m  Downloaded[0m cc v1.11.3
+[1m[92m  Downloaded[0m zerocopy-derive v0.8.66
+[1m[92m  Downloaded[0m h2 v0.4.21
+[1m[92m  Downloaded[0m tracing-log v0.2.0
+[1m[92m  Downloaded[0m regex-syntax v0.8.12
+[1m[92m  Downloaded[0m sha2 v0.10.9
+[1m[92m  Downloaded[0m slab v0.4.12
+[1m[92m  Downloaded[0m valuable v0.1.1
+[1m[92m  Downloaded[0m zmij v1.0.23
+[1m[92m  Downloaded[0m fnv v1.0.7
+[1m[92m  Downloaded[0m signal-hook-registry v1.4.8
+[1m[92m  Downloaded[0m cipher v0.4.4
+[1m[92m  Downloaded[0m once_cell v1.21.4
+[1m[92m  Downloaded[0m serde v1.0.229
+[1m[92m  Downloaded[0m windows-link v0.2.1
+[1m[92m  Downloaded[0m errno v0.3.15
+[1m[92m  Downloaded[0m rand v0.8.8
+[1m[92m  Downloaded[0m unicode-ident v1.0.27
+[1m[92m  Downloaded[0m digest v0.10.7
+[1m[92m  Downloaded[0m cfg-if v1.0.5
+[1m[92m  Downloaded[0m wasi v0.11.1+wasi-snapshot-preview1
+[1m[92m  Downloaded[0m thiserror-impl v2.0.21
+[1m[92m  Downloaded[0m generic-array v0.14.7
+[1m[92m  Downloaded[0m version_check v0.9.5
+[1m[92m  Downloaded[0m equivalent v1.0.3
+[1m[92m  Downloaded[0m pin-project-lite v0.2.18
+[1m[92m  Downloaded[0m tokio-rustls v0.26.6
+[1m[92m  Downloaded[0m crypto-common v0.1.7
+[1m[92m  Downloaded[0m rand_core v0.6.4
+[1m[92m  Downloaded[0m nu-ansi-term v0.50.3
+[1m[92m  Downloaded[0m ppv-lite86 v0.2.21
+[1m[92m  Downloaded[0m httparse v1.10.1
+[1m[92m  Downloaded[0m rustls v0.23.46
+[1m[92m  Downloaded[0m typenum v1.20.1
+[1m[92m  Downloaded[0m windows_i686_gnullvm v0.52.6
+[1m[92m  Downloaded[0m untrusted v0.9.0
+[1m[92m  Downloaded[0m serde_json v1.0.154
+[1m[92m  Downloaded[0m http v1.5.0
+[1m[92m  Downloaded[0m syn v3.0.10
+[1m[92m  Downloaded[0m zerocopy v0.8.66
+[1m[92m  Downloaded[0m syn v2.0.119
+[1m[92m  Downloaded[0m regex-automata v0.4.19
+[1m[92m  Downloaded[0m hashbrown v0.17.2
+[1m[92m  Downloaded[0m windows_x86_64_gnu v0.52.6
+[1m[92m  Downloaded[0m windows_aarch64_gnullvm v0.52.6
+[1m[92m  Downloaded[0m windows_x86_64_gnullvm v0.52.6
+[1m[92m  Downloaded[0m windows_x86_64_msvc v0.52.6
+[1m[92m  Downloaded[0m windows_aarch64_msvc v0.52.6
+[1m[92m  Downloaded[0m windows_i686_gnu v0.52.6
+[1m[92m  Downloaded[0m windows_i686_msvc v0.52.6
+[1m[92m  Downloaded[0m libc v0.2.191
+[1m[92m  Downloaded[0m tokio v1.54.1
+[1m[92m  Downloaded[0m ring v0.17.14
+[1m[92m  Downloaded[0m windows-sys v0.61.2
+[1m[92m  Downloaded[0m windows-sys v0.52.0
+[1m[92m   Compiling[0m proc-macro2 v1.0.107
+[1m[92m   Compiling[0m unicode-ident v1.0.27
+[1m[92m   Compiling[0m quote v1.0.47
+[1m[92m   Compiling[0m libc v0.2.191
+[1m[92m   Compiling[0m cfg-if v1.0.5
+[1m[92m   Compiling[0m version_check v0.9.5
+[1m[92m   Compiling[0m generic-array v0.14.7
+[1m[92m   Compiling[0m typenum v1.20.1
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m find-msvc-tools v0.1.15
+[1m[92m   Compiling[0m shlex v2.0.1
+[1m[92m   Compiling[0m cc v1.11.3
+[1m[92m   Compiling[0m crypto-common v0.1.7
+[1m[92m   Compiling[0m syn v3.0.10
+[1m[92m   Compiling[0m once_cell v1.21.4
+[1m[92m   Compiling[0m getrandom v0.2.17
+[1m[92m   Compiling[0m adler2 v2.0.1
+[1m[92m   Compiling[0m miniz_oxide v0.8.9
+[1m[92m   Compiling[0m ring v0.17.14
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m   Compiling[0m subtle v2.6.1
+[1m[92m   Compiling[0m thiserror v2.0.21
+[1m[92m   Compiling[0m pin-project-lite v0.2.18
+[1m[92m   Compiling[0m shum-core v0.6.0 (/home/runner/work/Shum/Shum/crates/shum-core)
+[1m[92m   Compiling[0m errno v0.3.15
+[1m[92m   Compiling[0m zerocopy v0.8.66
+[1m[92m   Compiling[0m zeroize v1.9.2
+[1m[92m   Compiling[0m bytes v1.12.2
+[1m[92m   Compiling[0m rustls-pki-types v1.16.0
+[1m[92m   Compiling[0m signal-hook-registry v1.4.8
+[1m[92m   Compiling[0m socket2 v0.6.5
+[1m[92m   Compiling[0m mio v1.2.5
+[1m[92m   Compiling[0m tracing-core v0.1.36
+[1m[92m   Compiling[0m thiserror-impl v2.0.21
+[1m[92m   Compiling[0m serde_derive v1.0.229
+[1m[92m   Compiling[0m tokio-macros v2.7.2
+[1m[92m   Compiling[0m syn v2.0.119
+[1m[92m   Compiling[0m block-buffer v0.10.4
+[1m[92m   Compiling[0m ipnet v2.12.2
+[1m[92m   Compiling[0m untrusted v0.9.0
+[1m[92m   Compiling[0m digest v0.10.7
+[1m[92m   Compiling[0m tokio v1.54.1
+[1m[92m   Compiling[0m tracing-attributes v0.1.31
+[1m[92m   Compiling[0m inout v0.1.4
+[1m[92m   Compiling[0m itoa v1.0.19
+[1m[92m   Compiling[0m cpufeatures v0.2.17
+[1m[92m   Compiling[0m rustls v0.23.46
+[1m[92m   Compiling[0m cipher v0.4.4
+[1m[92m   Compiling[0m ppv-lite86 v0.2.21
+[1m[92m   Compiling[0m tracing v0.1.44
+[1m[92m   Compiling[0m rand_core v0.6.4
+[1m[92m   Compiling[0m futures-sink v0.3.34
+[1m[92m   Compiling[0m hashbrown v0.17.2
+[1m[92m   Compiling[0m httparse v1.10.1
+[1m[92m   Compiling[0m futures-core v0.3.34
+[1m[92m   Compiling[0m zmij v1.0.23
+[1m[92m   Compiling[0m equivalent v1.0.3
+[1m[92m   Compiling[0m indexmap v2.14.2
+[1m[92m   Compiling[0m tokio-util v0.7.20
+[1m[92m   Compiling[0m rand_chacha v0.3.1
+[1m[92m   Compiling[0m http v1.5.0
+[1m[92m   Compiling[0m serde_json v1.0.154
+[1m[92m   Compiling[0m fnv v1.0.7
+[1m[92m   Compiling[0m atomic-waker v1.1.2
+[1m[92m   Compiling[0m slab v0.4.12
+[1m[92m   Compiling[0m rand v0.8.8
+[1m[92m   Compiling[0m h2 v0.4.21
+[1m[92m   Compiling[0m aes v0.8.4
+[1m[92m   Compiling[0m ctr v0.9.2
+[1m[92m   Compiling[0m sha2 v0.10.9
+[1m[92m   Compiling[0m hmac v0.12.1
+[1m[92m   Compiling[0m webpki-roots v1.0.12
+[1m[92m   Compiling[0m base64 v0.22.1
+[1m[92m   Compiling[0m memchr v2.8.3
+[1m[92m   Compiling[0m regex-syntax v0.8.12
+[1m[92m   Compiling[0m rustls-webpki v0.103.17
+[1m[92m   Compiling[0m regex-automata v0.4.19
+[1m[92m   Compiling[0m anyhow v1.0.105
+[1m[92m   Compiling[0m anstyle v1.0.14
+[1m[92m   Compiling[0m heck v0.5.0
+[1m[92m   Compiling[0m lazy_static v1.5.1
+[1m[92m   Compiling[0m clap_lex v1.1.2
+[1m[92m   Compiling[0m log v0.4.35
+[1m[92m   Compiling[0m tracing-log v0.2.0
+[1m[92m   Compiling[0m clap_builder v4.6.10
+[1m[92m   Compiling[0m sharded-slab v0.1.7
+[1m[92m   Compiling[0m matchers v0.2.0
+[1m[92m   Compiling[0m clap_derive v4.6.9
+[1m[92m   Compiling[0m thread_local v1.1.10
+[1m[92m   Compiling[0m nu-ansi-term v0.50.3
+[1m[92m   Compiling[0m smallvec v1.16.6
+[1m[92m   Compiling[0m tokio-rustls v0.26.6
+[1m[92m   Compiling[0m shum-tg-proxy v0.6.0 (/home/runner/work/Shum/Shum/crates/shum-tg-proxy)
+[1m[92m   Compiling[0m tracing-subscriber v0.3.23
+[1m[92m   Compiling[0m clap v4.6.10
+[1m[92m   Compiling[0m sha1 v0.10.7
+[1m[92m   Compiling[0m shumd v0.6.0 (/home/runner/work/Shum/Shum/crates/shumd)
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 28.99s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/shum-core/f331c55d7117f591/out/shum_core-f331c55d7117f591)
+
+running 1 test
+test lists::tests::test_ensure_defaults_appends_required_google_domains ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests/shum_core_tests.rs (target/debug/build/shum-core/db8dded4ad0192b2/out/shum_core_tests-db8dded4ad0192b2)
+
+running 20 tests
+test atomic_write_bytes_cleans_up_tmp_file_on_rename_error ... ok
+test assets_verify_21_blobs_sha256_and_staging ... ok
+test catalog_has_all_22_unique_presets ... ok
+test client_filter_and_lists_auto_update_config_roundtrip ... ok
+test auto_hostlist_config_compiler_and_list_roundtrip ... ok
+test compiler_rejects_hash_comments_and_safely_quotes_wordexp_metacharacters ... ok
+test block_google_quic_toggle_and_backup_bundle_roundtrip ... ok
+test compiler_supports_active_fakes_extra_args_custom_profiles_and_size_limit ... ok
+test list_general_required_domains_appended_on_upgrade_without_overwriting ... ok
+test list_manager_names_validation_edges_and_clean_tmp_files ... ok
+test media_boost_mode_roundtrip_and_profiles ... ok
+test preset_name_normalization_and_shum_extras_altorder_parity ... ok
+test uci_file_edge_cases_and_additional_validation_paths ... ok
+test uci_roundtrip_and_validation ... ok
+test uci_single_quotes_newlines_whitespace_paths_and_plus_ports ... ok
+test all_cli_payload_flags_use_valid_l7payload_names_without_tilde ... ok
+test validate_accepts_all_mtproto_secret_forms ... ok
+test verify_exact_strategies_for_all_22_presets ... ok
+test compile_all_22_presets_across_game_filter_and_ipset_modes ... ok
+test list_manager_atomic_validation_and_ipset_modes ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/shum-tg-proxy/370d39d48eabdfb8/out/shum_tg_proxy-370d39d48eabdfb8)
+
+running 36 tests
+test fake_tls::tests::test_replay_cache_capacity_and_241s_expiry ... ok
+test metrics::tests::test_censor_domains_preserves_telegram_and_redacts_others ... ok
+test fake_tls::tests::test_fake_tls_verify_client_hello_and_timestamp_window ... ok
+test metrics::tests::test_ring_buffer_capacity_and_recent_limit ... ok
+test mtproto::tests::test_encode_mtproto_error_reply_and_pop_h2_packet ... ok
+test metrics::tests::test_metrics_counters_and_snapshot_json ... ok
+test fake_tls::tests::test_fake_tls_stream_ccs_skip_and_chunking ... ok
+test mtproto::tests::test_ip_to_dc_mapping_and_passthrough_safety ... ok
+test fake_tls::tests::test_server_hello_mimicry_x25519_and_mlkem768 ... ok
+test mtproto::tests::test_parse_secret_formats ... ok
+test mtproto::tests::test_plausible_dc_idx_rejects_client_padding ... ok
+test mtproto::tests::test_msg_splitter_abridged_intermediate_padded_and_invalid ... ok
+test mtproto::tests::test_probe_plain_mtproto_framing ... ok
+test mtproto::tests::test_obfs2_raw_transparent_vs_dd_secret_roundtrip ... ok
+test platform::tests::test_connect_host_races_past_stalled_ip ... ok
+test platform::tests::test_dual_stack_bind_v4_and_v6_only ... ok
+test platform::tests::test_endpoint_parse ... ok
+test platform::tests::test_self_loop_and_ipv4_mapped_normalization ... ok
+test router::tests::test_looks_like_tls_client_hello_requires_6_bytes_and_handshake_type ... ok
+test mtproto::tests::test_relay_init_reserved_bytes_and_dc_encoding ... ok
+test transport::tests::test_cf_plain_ws_win_does_not_disable_cf_h2 ... ok
+test platform::tests::test_dns_cache_hits_then_invalidates ... ok
+test transport::tests::test_decode_all_20_cfproxy_domains ... ok
+test transport::tests::test_cf_domain_ewma_ranking_respects_manual_best_and_sorts_by_rtt ... ok
+test transport::tests::test_cf_ws_single_domain_non_timeout_falls_back_to_plain_port_80 ... ok
+test transport::tests::test_passthrough_cooldown_marks_and_tracks_addr ... ok
+test transport::tests::test_media_early_death_does_not_bench_control_ws ... ok
+test transport::tests::test_ws_domains_and_coerce_domain_list ... ok
+test ws_client::tests::test_pooled_socket_probe_detects_reaped_upgrade ... ok
+test ws_client::tests::test_raw_websocket_302_handshake_error ... ok
+test ws_client::tests::test_raw_websocket_upgrade_ping_pong_and_fragmentation ... ok
+test ws_client::tests::test_send_binary_batch_masks_multiple_frames_including_tail_bytes ... ok
+test transport::tests::test_tcp_fallback_cancel_mid_connect_clears_guard_without_backoff ... ok
+test ws_client::tests::test_ws_reader_cancel_safe_across_select_mid_frame ... ok
+test transport::tests::test_happy_eyeballs_race_prefers_fast_cf_when_direct_stalls ... ok
+test transport::tests::test_hedged_cf_ws_beats_stalled_domain_quickly ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+[1m[92m     Running[0m tests/integration_tests.rs (target/debug/build/shum-tg-proxy/1af7ebb52725035b/out/integration_tests-1af7ebb52725035b)
+
+running 10 tests
+test test_f06_transparent_ipv6_dual_stack_and_self_loop_rejection ... ok
+test test_f06_transparent_raw_obfs2_ip_to_dc_and_passthrough ... ok
+test test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes ... ok
+test test_f07_explicit_ee_faketls_dd_antireplay_and_masking ... ok
+test test_f08_msg_splitter_trickle_fragmentation_ping_and_invalid_rejection ... ok
+test test_f10_all_transports_exhausted_metrics_and_ring_buffer_redaction ... ok
+test test_mobile_plain_mtproto_workerless_cascade_and_blackhole_ip_cooldown ... ok
+test test_f09_real_tls_fronting_h2_media_cf_ws_and_tcp_fallback ... ok
+test test_f09_h2_replay_history_recovers_after_empty_200_ok_and_single_domain_retry ... ok
+test test_cf_h2_hol_bypass_flushes_ready_reply_when_head_seq_stalls ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.30s
+
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/shumd/bc2ccc7637b6ed00/out/shumd-bc2ccc7637b6ed00)
+
+running 10 tests
+test tester::tests::extract_googlevideo_host_finds_rr_cdn ... ok
+test tester::tests::build_isolated_test_config_overrides_qnum_and_disables_game_filter ... ok
+test tester::tests::parse_extra_target_strips_scheme_and_validates ... ok
+test tester::tests::rank_results_prefers_higher_passed_then_lower_latency ... ok
+test tester::tests::render_test_nft_uses_isolated_queue_and_bypass_mark ... ok
+test tester::tests::render_test_nft_workers_emits_distinct_worker_queues_and_marks ... ok
+test tester::tests::cdn_cache_roundtrip_and_ttl_expiry ... ok
+test ctl::tests::cli_parses_multicall_and_new_subcommands ... ok
+test tests::test_render_nft_local_out_shum_tg_and_tg_cidrs_sync ... ok
+test tests::test_tester_top_and_normalize_upstream_list ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m     Running[0m unittests src/bin/shumctl.rs (target/debug/build/shumd/566fa9e384fcec23/out/shumctl-566fa9e384fcec23)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m unittests src/bin/shumd.rs (target/debug/build/shumd/ff45e04832dac52d/out/shumd-ff45e04832dac52d)
+
+running 4 tests
+test tests::restart_backoff_doubles_caps_and_resets ... ok
+test tests::resolve_ctl_args_handles_symlink_and_ctl_subcommand ... ok
+test tests::extract_qnum_and_parse_nfqueue_work ... ok
+test tests::update_uci_preset_updates_only_zapret_section ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m   Doc-tests[0m shum_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+[1m[92m   Doc-tests[0m shum_tg_proxy
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m   Doc-tests[0m shumd
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+==> cargo build --release --target aarch64-unknown-linux-musl
+[1m[92m   Compiling[0m proc-macro2 v1.0.107
+[1m[92m   Compiling[0m libc v0.2.191
+[1m[92m   Compiling[0m unicode-ident v1.0.27
+[1m[92m   Compiling[0m quote v1.0.47
+[1m[92m   Compiling[0m version_check v0.9.5
+[1m[92m   Compiling[0m cfg-if v1.0.5
+[1m[92m   Compiling[0m typenum v1.20.1
+[1m[92m   Compiling[0m generic-array v0.14.7
+[1m[92m   Compiling[0m shlex v2.0.1
+[1m[92m   Compiling[0m find-msvc-tools v0.1.15
+[1m[92m   Compiling[0m cc v1.11.3
+[1m[92m   Compiling[0m syn v3.0.10
+[1m[92m   Compiling[0m getrandom v0.2.17
+[1m[92m   Compiling[0m once_cell v1.21.4
+[1m[92m   Compiling[0m pin-project-lite v0.2.18
+[1m[92m   Compiling[0m errno v0.3.15
+[1m[92m   Compiling[0m crypto-common v0.1.7
+[1m[92m   Compiling[0m bytes v1.12.2
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m zerocopy v0.8.66
+[1m[92m   Compiling[0m ring v0.17.14
+[1m[92m   Compiling[0m subtle v2.6.1
+[1m[92m   Compiling[0m zeroize v1.9.2
+[1m[92m   Compiling[0m rustls-pki-types v1.16.0
+[1m[92m   Compiling[0m signal-hook-registry v1.4.8
+[1m[92m   Compiling[0m tracing-core v0.1.36
+[1m[92m   Compiling[0m socket2 v0.6.5
+[1m[92m   Compiling[0m mio v1.2.5
+[1m[92m   Compiling[0m syn v2.0.119
+[1m[92m   Compiling[0m adler2 v2.0.1
+[1m[92m   Compiling[0m untrusted v0.9.0
+[1m[92m   Compiling[0m miniz_oxide v0.8.9
+[1m[92m   Compiling[0m tokio-macros v2.7.2
+[1m[92m   Compiling[0m tokio v1.54.1
+[1m[92m   Compiling[0m tracing-attributes v0.1.31
+[1m[92m   Compiling[0m inout v0.1.4
+[1m[92m   Compiling[0m block-buffer v0.10.4
+[1m[92m   Compiling[0m itoa v1.0.19
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m   Compiling[0m rustls v0.23.46
+[1m[92m   Compiling[0m thiserror v2.0.21
+[1m[92m   Compiling[0m tracing v0.1.44
+[1m[92m   Compiling[0m digest v0.10.7
+[1m[92m   Compiling[0m cipher v0.4.4
+[1m[92m   Compiling[0m rustls-webpki v0.103.17
+[1m[92m   Compiling[0m thiserror-impl v2.0.21
+[1m[92m   Compiling[0m serde_derive v1.0.229
+[1m[92m   Compiling[0m ppv-lite86 v0.2.21
+[1m[92m   Compiling[0m shum-core v0.6.0 (/home/runner/work/Shum/Shum/crates/shum-core)
+[1m[92m   Compiling[0m rand_core v0.6.4
+[1m[92m   Compiling[0m cpufeatures v0.2.17
+[1m[92m   Compiling[0m futures-sink v0.3.34
+[1m[92m   Compiling[0m zmij v1.0.23
+[1m[92m   Compiling[0m regex-syntax v0.8.12
+[1m[92m   Compiling[0m httparse v1.10.1
+[1m[92m   Compiling[0m equivalent v1.0.3
+[1m[92m   Compiling[0m hashbrown v0.17.2
+[1m[92m   Compiling[0m futures-core v0.3.34
+[1m[92m   Compiling[0m tokio-util v0.7.20
+[1m[92m   Compiling[0m regex-automata v0.4.19
+[1m[92m   Compiling[0m indexmap v2.14.2
+[1m[92m   Compiling[0m rand_chacha v0.3.1
+[1m[92m   Compiling[0m http v1.5.0
+[1m[92m   Compiling[0m anstyle v1.0.14
+[1m[92m   Compiling[0m ipnet v2.12.2
+[1m[92m   Compiling[0m heck v0.5.0
+[1m[92m   Compiling[0m slab v0.4.12
+[1m[92m   Compiling[0m anyhow v1.0.105
+[1m[92m   Compiling[0m serde_json v1.0.154
+[1m[92m   Compiling[0m clap_lex v1.1.2
+[1m[92m   Compiling[0m lazy_static v1.5.1
+[1m[92m   Compiling[0m log v0.4.35
+[1m[92m   Compiling[0m fnv v1.0.7
+[1m[92m   Compiling[0m atomic-waker v1.1.2
+[1m[92m   Compiling[0m tracing-log v0.2.0
+[1m[92m   Compiling[0m h2 v0.4.21
+[1m[92m   Compiling[0m clap_builder v4.6.10
+[1m[92m   Compiling[0m sharded-slab v0.1.7
+[1m[92m   Compiling[0m clap_derive v4.6.9
+[1m[92m   Compiling[0m tokio-rustls v0.26.6
+[1m[92m   Compiling[0m matchers v0.2.0
+[1m[92m   Compiling[0m rand v0.8.8
+[1m[92m   Compiling[0m sha2 v0.10.9
+[1m[92m   Compiling[0m aes v0.8.4
+[1m[92m   Compiling[0m ctr v0.9.2
+[1m[92m   Compiling[0m hmac v0.12.1
+[1m[92m   Compiling[0m webpki-roots v1.0.12
+[1m[92m   Compiling[0m thread_local v1.1.10
+[1m[92m   Compiling[0m smallvec v1.16.6
+[1m[92m   Compiling[0m memchr v2.8.3
+[1m[92m   Compiling[0m nu-ansi-term v0.50.3
+[1m[92m   Compiling[0m base64 v0.22.1
+[1m[92m   Compiling[0m shum-tg-proxy v0.6.0 (/home/runner/work/Shum/Shum/crates/shum-tg-proxy)
+[1m[92m   Compiling[0m tracing-subscriber v0.3.23
+[1m[92m   Compiling[0m clap v4.6.10
+[1m[92m   Compiling[0m shumd v0.6.0 (/home/runner/work/Shum/Shum/crates/shumd)
+[1m[33mwarning[0m[1m: linker stderr: In file included from /opt/zig-linux-x86_64-0.13.0/lib/libc/musl/crt/rcrt1.c:3:[0m
+         [1m/opt/zig-linux-x86_64-0.13.0/lib/libc/musl/crt/../ldso/dlstart.c:146:20: a function declaration without a prototype is deprecated in all versions of C and is treated as a zero-parameter prototype in C23, conflicting with a subsequent definition [-Wdeprecated-non-prototype][0m
+         [1m  146 |         GETFUNCSYM(&dls2, __dls2, base+dyn[DT_PLTGOT]);[0m
+         [1m      |                           ^[0m
+         [1m/opt/zig-linux-x86_64-0.13.0/lib/libc/musl/crt/rcrt1.c:11:13: note: conflicting prototype is here[0m
+         [1m   11 | hidden void __dls2(unsigned char *base, size_t *sp)[0m
+         [1m      |             ^[0m
+         [1m1 warning generated.[0m
+  [1m[94m|[0m
+  [1m[94m= [0m[1mnote[0m: `#[warn(linker_messages)]` on by default
+
+[1m[33mwarning[0m: `shumd` (bin "shumd") generated 1 warning
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 45.01s
+==> building static nfqws2 for aarch64-linux-musl
+Downloading https://zlib.net/fossils/zlib-1.3.1.tar.gz -> /home/runner/work/Shum/Shum/target/nfqws2-build/dl/zlib-1.3.1.tar.gz
+Traceback (most recent call last):
+  File "/home/runner/work/Shum/Shum/scripts/build-nfqws2.py", line 384, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/home/runner/work/Shum/Shum/scripts/build-nfqws2.py", line 234, in main
+    zlib_dir = ensure_tarball(dl_dir, src_dir, TARBALLS["zlib"])
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/runner/work/Shum/Shum/scripts/build-nfqws2.py", line 91, in ensure_tarball
+    raise RuntimeError(f"SHA256 mismatch for {filename}: {actual} != {expected_sha}")
+RuntimeError: SHA256 mismatch for zlib-1.3.1.tar.gz: 9966c9a8e0ee13ddd101c0233af9e31faf1a70fbfeb28ece95c13179e7b2524f != 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
