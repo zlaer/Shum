@@ -53,6 +53,8 @@ def main() -> None:
     parser.add_argument("--version", required=True)
     parser.add_argument("--arch", required=True)
     parser.add_argument("--description", default="Shum OpenWrt service")
+    parser.add_argument("--depends", action="append", default=[], help="IPK dependency; may be repeated")
+    parser.add_argument("--conffile", action="append", default=[], help="Conffile path; defaults to etc/config/* in staging root")
     args = parser.parse_args()
     if not args.name.strip() or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9+_.-]*", args.name):
         fail("invalid or empty package name")
@@ -65,6 +67,7 @@ def main() -> None:
         fail(f"staging root does not exist: {root}")
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
     files: list[tuple[str, bytes, int]] = []
+    auto_conffiles: list[str] = []
     for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
         if path.is_symlink():
             fail(f"symlinks are not supported by this packer: {path}")
@@ -72,13 +75,20 @@ def main() -> None:
             rel = path.relative_to(root).as_posix()
             mode = 0o755 if rel.startswith(("usr/bin/", "usr/libexec/rpcd/", "etc/init.d/", "etc/hotplug.d/")) else 0o644
             files.append(("./" + rel, path.read_bytes(), mode))
+            if rel.startswith("etc/config/"):
+                auto_conffiles.append("/" + rel)
     if not files:
         fail("staging root contains no files")
+    depends_line = f"Depends: {', '.join(args.depends)}\n" if args.depends else ""
     control = (
         f"Package: {args.name}\nVersion: {args.version}\nArchitecture: {args.arch}\n"
+        f"{depends_line}"
         f"Maintainer: Shum Contributors\nDescription: {args.description}\nSection: net\nPriority: optional\n"
     ).encode()
-    control_files = [("./control", control, 0o644), ("./conffiles", b"/etc/config/shum\n", 0o644)]
+    control_files = [("./control", control, 0o644)]
+    conffiles = args.conffile if args.conffile else auto_conffiles
+    if conffiles:
+        control_files.append(("./conffiles", ("\n".join(conffiles) + "\n").encode(), 0o644))
     control_tar = make_tar_gz(control_files, epoch)
     data_tar = make_tar_gz(files, epoch)
     payload = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + ar_member("control.tar.gz", control_tar) + ar_member("data.tar.gz", data_tar)

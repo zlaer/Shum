@@ -42,12 +42,13 @@ return view.extend({
 			const list = Array.isArray(arr) ? arr : [];
 			countPill.textContent = list.length + ' ' + tr('lines');
 			if (list.length === 0) {
+				output.textContent = '';
 				output.replaceChildren(E('div', { style: 'opacity: 0.65;' }, tr('No log entries')));
 				return;
 			}
-			output.replaceChildren(...list.map(function(line) {
-				return E('div', {}, String(line));
-			}));
+			if (output.children && output.children.length > 0)
+				output.replaceChildren();
+			output.textContent = list.join('\n');
 		}
 		renderLines(lines);
 

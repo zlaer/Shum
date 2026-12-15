@@ -205,25 +205,42 @@ const dicts = {
 		'Controls parallel HTTP/2 media lanes, pipelining depth, and socket buffers for Telegram downloads.': 'Управляет числом параллельных H2-каналов, глубиной пайплайна и размером буферов для скачивания медиа в Telegram.',
 		'Economy (low RAM)': 'Экономный (минимум RAM)',
 		'Balanced (recommended)': 'Сбалансированный (рекомендуется)',
-		'Extreme (max speed)': 'Экстремальный (максимум скорости)'
+		'Extreme (max speed)': 'Экстремальный (максимум скорости)',
+		'Auto-detect blocked sites': 'Авто-детект заблокированных сайтов',
+		'Automatically detects DPI-blocked domains (retransmissions, RST, redirects) and appends them to list-auto.txt.': 'Автоматически определяет заблокированные DPI домены (ретрансмиссии, RST, редиректы) и добавляет их в list-auto.txt.',
+		'Auto-detect failure threshold': 'Порог сбоев для авто-детекта',
+		'Failed connection attempts within the time window before adding a domain (1-20).': 'Число неудачных попыток за окно времени до добавления домена в список (1-20).',
+		'Auto-detect time window (seconds)': 'Окно времени авто-детекта (сек)',
+		'Time window in seconds in which failed attempts are counted (5-600).': 'Интервал в секундах для подсчёта сбоев одного домена (5-600).',
+		'DPI Bypass • Auto-Detected Domains': 'Обход DPI • Авто-найденные домены',
+		'Domains automatically discovered by nfqws2 on DPI failure (also active when auto-detect is off). Editable; Clear empties the list.': 'Домены, автоматически найденные nfqws2 при сбоях DPI (работают и при выключенном детекторе). Можно редактировать или очистить.',
+		'Clear': 'Очистить'
 	},
 	en: {}
 };
 
+let cachedLang = null;
+
 return baseclass.extend({
 	getLang: function() {
+		if (cachedLang)
+			return cachedLang;
 		try {
 			if (typeof localStorage !== 'undefined') {
 				const saved = localStorage.getItem(STORAGE_KEY);
-				if (saved === 'en' || saved === 'ru')
+				if (saved === 'en' || saved === 'ru') {
+					cachedLang = saved;
 					return saved;
+				}
 			}
 		} catch (e) {}
+		cachedLang = 'ru';
 		return 'ru';
 	},
 
 	setLang: function(lang) {
 		const next = (lang === 'en') ? 'en' : 'ru';
+		cachedLang = next;
 		try {
 			if (typeof localStorage !== 'undefined')
 				localStorage.setItem(STORAGE_KEY, next);

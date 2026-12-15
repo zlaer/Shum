@@ -43,11 +43,7 @@ fi
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "==> cargo build --release --target $TARGET"
-    export CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}"
-    export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
-    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
-    export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}"
-    cargo_args=(build --release --offline --target "$TARGET" -p shumd --bin shumd)
+    cargo_args=(build --release --offline --locked --target "$TARGET" -p shumd --bin shumd)
     if [[ -n "${LINKER:-}" ]]; then
         export "CARGO_TARGET_${TARGET_ENV}_LINKER=$LINKER"
         # A foreign linker already provides musl crt objects and libc; letting
@@ -117,10 +113,12 @@ LUCI_APK="$DIST_ARCH/luci-app-shum-$VERSION-all.apk"
 
 echo "==> building .ipk packages"
 python3 "$REPO_ROOT/scripts/pack-ipk.py" --root "$STAGE" --output "$IPK" \
-    --name shum --version "$VERSION" --arch "$ARCH"
+    --name shum --version "$VERSION" --arch "$ARCH" \
+    --depends nftables --depends kmod-nft-queue --depends kmod-nft-nat
 python3 "$REPO_ROOT/scripts/pack-ipk.py" --root "$LUCI_STAGE" --output "$LUCI_IPK" \
     --name luci-app-shum --version "$VERSION" --arch all \
-    --description "LuCI control panel for Shum"
+    --description "LuCI control panel for Shum" \
+    --depends shum --depends luci-base --depends rpcd-mod-ucode --depends ucode
 
 echo "==> building .apk packages"
 apk_args=()

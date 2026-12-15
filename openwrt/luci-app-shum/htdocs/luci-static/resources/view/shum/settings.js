@@ -62,6 +62,25 @@ return view.extend({
 			blockQuic.rmempty = false;
 			blockQuic.default = '1';
 		}
+		const autoHost = zapret.option(form.Flag, 'auto_hostlist', tr('Auto-detect blocked sites'), tr('Automatically detects DPI-blocked domains (retransmissions, RST, redirects) and appends them to list-auto.txt.'));
+		if (autoHost) {
+			autoHost.rmempty = false;
+			autoHost.default = '0';
+		}
+		const autoThresh = zapret.option(form.Value, 'auto_hostlist_fail_threshold', tr('Auto-detect failure threshold'), tr('Failed connection attempts within the time window before adding a domain (1-20).'));
+		if (autoThresh) {
+			autoThresh.datatype = 'range(1, 20)';
+			autoThresh.default = '3';
+			if (typeof autoThresh.depends === 'function')
+				autoThresh.depends('auto_hostlist', '1');
+		}
+		const autoTime = zapret.option(form.Value, 'auto_hostlist_fail_time', tr('Auto-detect time window (seconds)'), tr('Time window in seconds in which failed attempts are counted (5-600).'));
+		if (autoTime) {
+			autoTime.datatype = 'range(5, 600)';
+			autoTime.default = '60';
+			if (typeof autoTime.depends === 'function')
+				autoTime.depends('auto_hostlist', '1');
+		}
 		const wdEnabled = zapret.option(form.Flag, 'watchdog_enabled', tr('Auto-failover Watchdog'), tr('Periodically probes targets and switches to a working preset if DPI bypass stops working twice in a row.'));
 		if (wdEnabled) {
 			wdEnabled.rmempty = false;

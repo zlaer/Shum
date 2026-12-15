@@ -1,12 +1,11 @@
 use std::path::PathBuf;
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use shum_core::ListManager;
 use shum_tg_proxy::{TgProxyMetrics, start as start_tg_proxy};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -47,14 +46,14 @@ fn main() -> Result<()> {
 
 async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
     let args = Args::parse_from(raw_args);
+    let cfg = shumd::load_config(&args.config)?;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cfg.global.log_level.as_str()));
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+        .with_env_filter(filter)
         .with_target(false)
         .init();
-    let cfg = shumd::load_config(&args.config)?;
-    let (conf_path, nft_path) = shumd::prepare_check(&cfg)?;
+    let (plan, conf_path, nft_path) = shumd::prepare_check_plan(&cfg, args.check)?;
     info!(
         "validated Shum config; rendered {} and {}",
         conf_path.display(),
@@ -64,7 +63,7 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
         return Ok(());
     }
     if !cfg.global.enabled {
-        remove_managed_nft();
+        remove_managed_nft().await;
         return Ok(());
     }
     if args.tg_proxy_only && cfg.zapret.enabled {
@@ -76,11 +75,12 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
     #[cfg(unix)]
-    let (mut terminate, mut hangup) = {
+    let (mut terminate, mut hangup, mut usr1) = {
         use tokio::signal::unix::{SignalKind, signal};
         (
             signal(SignalKind::terminate()).context("register SIGTERM handler")?,
             signal(SignalKind::hangup()).context("register SIGHUP handler")?,
+            signal(SignalKind::user_defined1()).context("register SIGUSR1 handler")?,
         )
     };
 
@@ -99,17 +99,16 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
     let mut supervisor = None;
     let mut shutting_down = false;
     if cfg.zapret.enabled && !args.tg_proxy_only {
-        let plan = shumd::compile_plan(&cfg)?;
         let executable = std::env::var_os("SHUM_NFQWS2")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/usr/bin/nfqws2"));
-        let args = plan.args;
+        let nfq_args = plan.args;
         let stop = cancel.clone();
         let pid = nfqws2_pid.clone();
         let nft = nft_path.clone();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         supervisor = Some(tokio::spawn(async move {
-            supervise_nfqws2(executable, args, stop, pid, nft, Some(ready_tx)).await;
+            supervise_nfqws2(executable, nfq_args, stop, pid, nft, Some(ready_tx)).await;
         }));
         // Do not install queue rules until nfqws2 is demonstrably running:
         // a queued packet without a live queue handler is dropped by nftables,
@@ -133,6 +132,7 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
                 _ = &mut ctrl_c => { shutting_down = true; }
                 _ = terminate.recv() => { info!("received SIGTERM during startup; shutting down"); shutting_down = true; }
                 _ = hangup.recv() => { info!("received SIGHUP during startup; shutting down"); shutting_down = true; }
+                _ = usr1.recv() => {}
             }
         }
         #[cfg(not(unix))]
@@ -159,16 +159,16 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
             if let Some(task) = supervisor {
                 let _ = task.await;
             }
-            remove_managed_nft();
+            remove_managed_nft().await;
             let stopped = shumd::DaemonStatus::stopped(&cfg);
-            let _ = shumd::atomic_write(
+            let _ = shumd::atomic_write_nosync(
                 &layout.run_dir.join("status.json"),
                 serde_json::to_string(&stopped)?.as_bytes(),
             );
             anyhow::bail!("nfqws2 startup aborted or failed; firewall rules were not applied");
         }
     } else if !args.tg_proxy_only {
-        if let Err(error) = apply_nft(&nft_path) {
+        if let Err(error) = apply_nft(&nft_path).await {
             cancel.cancel();
             if let Some(handle) = proxy {
                 handle.join().await;
@@ -188,12 +188,17 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
     status.fw4_active = !args.tg_proxy_only && (cfg.zapret.enabled || cfg.tg_proxy.transparent_enabled);
     status.tg_stats = serde_json::to_value(metrics.snapshot()).unwrap_or_default();
     let mut last_stats_key = (metrics.stats_seq(), nfqws2_pid.load(Ordering::Relaxed));
-    shumd::atomic_write(
+    shumd::atomic_write_nosync(
         &layout.run_dir.join("status.json"),
         serde_json::to_string(&status)?.as_bytes(),
     )?;
     let mut last_log_seq = 0u64;
-    write_recent_logs(&metrics, &layout.run_dir, Some(&mut last_log_seq))?;
+    let mut last_auto_sig = cfg
+        .zapret
+        .auto_hostlist
+        .then(|| shumd::auto_hostlist_file_sig(&layout.run_dir.join("list-auto.txt")))
+        .flatten();
+    write_recent_logs(&metrics, &layout.run_dir, Some(&mut last_log_seq)).await?;
     let watchdog = if cfg.zapret.watchdog_enabled && cfg.zapret.enabled && !args.tg_proxy_only {
         Some(tokio::spawn(run_watchdog(
             cfg.clone(),
@@ -214,14 +219,25 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
                 },
                 _ = terminate.recv() => { info!("received SIGTERM; shutting down"); break; },
                 _ = hangup.recv() => { info!("received SIGHUP; shutting down for procd restart"); break; },
-                _ = refresh.tick() => refresh_status(
-                    &mut status,
-                    &metrics,
-                    &nfqws2_pid,
-                    &layout.run_dir,
-                    &mut last_stats_key,
-                    &mut last_log_seq,
-                )?,
+                _ = usr1.recv() => {
+                    if !args.tg_proxy_only {
+                        info!("received SIGUSR1; resyncing nftables rules");
+                        if let Err(e) = apply_nft(&nft_path).await {
+                            warn!("nftables resync failed: {e}");
+                        }
+                    }
+                },
+                _ = refresh.tick() => {
+                    refresh_status(
+                        &mut status,
+                        &metrics,
+                        &nfqws2_pid,
+                        &layout.run_dir,
+                        &mut last_stats_key,
+                        &mut last_log_seq,
+                    ).await?;
+                    sync_auto_hostlist_if_changed(&cfg, &mut last_auto_sig).await;
+                },
             }
         }
     }
@@ -232,14 +248,17 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
                 if let Err(e) = result { warn!("signal handler error: {e}"); }
                 break;
             },
-            _ = refresh.tick() => refresh_status(
-                &mut status,
-                &metrics,
-                &nfqws2_pid,
-                &layout.run_dir,
-                &mut last_stats_key,
-                &mut last_log_seq,
-            )?,
+            _ = refresh.tick() => {
+                refresh_status(
+                    &mut status,
+                    &metrics,
+                    &nfqws2_pid,
+                    &layout.run_dir,
+                    &mut last_stats_key,
+                    &mut last_log_seq,
+                ).await?;
+                sync_auto_hostlist_if_changed(&cfg, &mut last_auto_sig).await;
+            },
         }
     }
     cancel.cancel();
@@ -255,15 +274,15 @@ async fn async_main(raw_args: Vec<std::ffi::OsString>) -> Result<()> {
         let _ = task.await;
     }
     if !args.tg_proxy_only {
-        remove_managed_nft();
+        remove_managed_nft().await;
     }
-    let _ = ListManager::new(&layout.lists_dir).ensure_defaults();
+    sync_auto_hostlist_if_changed(&cfg, &mut last_auto_sig).await;
     let stopped = shumd::DaemonStatus::stopped(&cfg);
-    shumd::atomic_write(
+    shumd::atomic_write_nosync(
         &layout.run_dir.join("status.json"),
         serde_json::to_string(&stopped)?.as_bytes(),
     )?;
-    write_recent_logs(&metrics, &layout.run_dir, None)?;
+    write_recent_logs(&metrics, &layout.run_dir, None).await?;
     Ok(())
 }
 
@@ -329,7 +348,7 @@ async fn supervise_nfqws2(
                 }
                 Ok(None) => {
                     if let Some(q) = expected_qnum {
-                        if nfqueue_ready(q) {
+                        if shumd::nfqueue_ready(q) {
                             break;
                         }
                     } else if step >= 2 {
@@ -357,7 +376,7 @@ async fn supervise_nfqws2(
         if let Some(status) = startup_exit {
             pid.store(0, Ordering::Relaxed);
             warn!("nfqws2 exited during startup ({status}); firewall rules left unapplied");
-            remove_managed_nft();
+            remove_managed_nft().await;
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(backoff) => {
@@ -367,9 +386,9 @@ async fn supervise_nfqws2(
             }
         }
 
-        if let Err(e) = apply_nft(&nft_path) {
+        if let Err(e) = apply_nft(&nft_path).await {
             warn!("nfqws2 is running but applying firewall rules failed: {e}");
-            remove_managed_nft();
+            remove_managed_nft().await;
             let _ = child.kill().await;
             let _ = child.wait().await;
             pid.store(0, Ordering::Relaxed);
@@ -398,10 +417,8 @@ async fn supervise_nfqws2(
         pid.store(0, Ordering::Relaxed);
         // Fail open: if nfqws2 dies, remove the queue rules immediately so
         // packet forwarding is not blackholed while it is restarting.
-        remove_managed_nft();
-        if started_at.elapsed() >= Duration::from_secs(30) {
-            backoff = Duration::from_secs(1);
-        }
+        remove_managed_nft().await;
+        backoff = next_restart_backoff(backoff, started_at.elapsed());
         if let Err(e) = result {
             warn!("error waiting for nfqws2: {e}");
         } else if !cancel.is_cancelled() {
@@ -409,15 +426,41 @@ async fn supervise_nfqws2(
         }
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(backoff) => {
-                backoff = next_restart_backoff(backoff, Duration::ZERO);
-            }
+            _ = tokio::time::sleep(backoff) => {}
         }
     }
-    remove_managed_nft();
+    remove_managed_nft().await;
 }
 
-fn refresh_status(
+async fn sync_auto_hostlist_if_changed(
+    cfg: &shum_core::ShumConfig,
+    last_sig: &mut Option<(u64, std::time::SystemTime)>,
+) {
+    if !cfg.zapret.auto_hostlist {
+        return;
+    }
+    let live_auto = cfg.global.run_dir.join("list-auto.txt");
+    let Some(cur_sig) = shumd::auto_hostlist_file_sig(&live_auto) else {
+        return;
+    };
+    if *last_sig == Some(cur_sig) {
+        return;
+    }
+    let cfg_clone = cfg.clone();
+    let mut sig_copy = *last_sig;
+    match tokio::task::spawn_blocking(move || {
+        let res = shumd::sync_auto_hostlist_to_flash(&cfg_clone, &mut sig_copy);
+        (res, sig_copy)
+    })
+    .await
+    {
+        Ok((Ok(_), updated_sig)) => *last_sig = updated_sig,
+        Ok((Err(e), _)) => warn!("failed to sync list-auto.txt to flash: {e}"),
+        Err(e) => warn!("list-auto sync task failed: {e}"),
+    }
+}
+
+async fn refresh_status(
     status: &mut shumd::DaemonStatus,
     metrics: &TgProxyMetrics,
     pid: &AtomicU32,
@@ -431,15 +474,18 @@ fn refresh_status(
         status.nfqws2_running = cur_pid != 0;
         status.nfqws2_pid = (cur_pid != 0).then_some(cur_pid);
         status.tg_stats = serde_json::to_value(metrics.snapshot())?;
-        let serialized = serde_json::to_string(status)?;
-        shumd::atomic_write(&run_dir.join("status.json"), serialized.as_bytes())?;
+        let serialized = serde_json::to_vec(status)?;
+        let status_path = run_dir.join("status.json");
+        tokio::task::spawn_blocking(move || shumd::atomic_write_nosync(&status_path, &serialized))
+            .await
+            .context("joining status writer task")??;
         *last_stats_key = stats_key;
     }
-    write_recent_logs(metrics, run_dir, Some(last_log_seq))?;
+    write_recent_logs(metrics, run_dir, Some(last_log_seq)).await?;
     Ok(())
 }
 
-fn write_recent_logs(
+async fn write_recent_logs(
     metrics: &TgProxyMetrics,
     run_dir: &std::path::Path,
     last_log_seq: Option<&mut u64>,
@@ -452,30 +498,35 @@ fn write_recent_logs(
         }
     }
     let entries = metrics.recent_logs(1024);
-    let mut text = String::with_capacity(entries.len() * 64);
-    for (idx, entry) in entries.iter().enumerate() {
-        use std::fmt::Write as _;
-        if idx > 0 {
-            text.push('\n');
-        }
-        let _ = write!(
-            text,
-            "{} {} [{}] {}",
-            entry.timestamp_ms, entry.level, entry.target, entry.message
-        );
-    }
     if let Some(prev) = last_log_seq {
         *prev = cur_seq;
     }
-    shumd::atomic_write(&log_path, text.as_bytes())
+    tokio::task::spawn_blocking(move || {
+        use std::fmt::Write as _;
+        let mut text = String::with_capacity(entries.len() * 64);
+        for (idx, entry) in entries.iter().enumerate() {
+            if idx > 0 {
+                text.push('\n');
+            }
+            let _ = write!(
+                text,
+                "{} {} [{}] {}",
+                entry.timestamp_ms, entry.level, entry.target, entry.message
+            );
+        }
+        shumd::atomic_write_nosync(&log_path, text.as_bytes())
+    })
+    .await
+    .context("joining log writer task")?
 }
 
-fn apply_nft(path: &std::path::Path) -> Result<()> {
-    remove_managed_nft();
-    let status = StdCommand::new("nft")
+async fn apply_nft(path: &std::path::Path) -> Result<()> {
+    remove_managed_nft().await;
+    let status = Command::new("nft")
         .arg("-f")
         .arg(path)
         .status()
+        .await
         .context("applying generated nftables rules")?;
     if status.success() {
         return Ok(());
@@ -485,15 +536,20 @@ fn apply_nft(path: &std::path::Path) -> Result<()> {
     // apply the standalone `shum_zapret` + `shum_tg` tables without `add rule inet fw4 dstnat`
     // so transparent interception and DPI bypass still come up cleanly.
     if let Ok(content) = std::fs::read_to_string(path) {
-        let filtered: String = content
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("add rule inet fw4 dstnat "))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        if filtered != content {
+        let mut filtered = String::with_capacity(content.len());
+        let mut changed = false;
+        for line in content.lines() {
+            if line.trim_start().starts_with("add rule inet fw4 dstnat ") {
+                changed = true;
+            } else {
+                filtered.push_str(line);
+                filtered.push('\n');
+            }
+        }
+        if changed {
             let fallback_path = path.with_extension("nofw4.nft");
-            if shumd::atomic_write(&fallback_path, filtered.as_bytes()).is_ok() {
-                let fb_status = StdCommand::new("nft").arg("-f").arg(&fallback_path).status();
+            if shumd::atomic_write_nosync(&fallback_path, filtered.as_bytes()).is_ok() {
+                let fb_status = Command::new("nft").arg("-f").arg(&fallback_path).status().await;
                 let _ = std::fs::remove_file(&fallback_path);
                 if let Ok(st) = fb_status {
                     if st.success() {
@@ -510,18 +566,40 @@ fn apply_nft(path: &std::path::Path) -> Result<()> {
     anyhow::bail!("nft -f {} exited with {status}", path.display());
 }
 
-fn remove_managed_nft() {
-    for table in ["shum_zapret", "shum_tg", "shum_disabled"] {
-        let _ = StdCommand::new("nft")
-            .args(["delete", "table", "inet", table])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+async fn remove_managed_nft() {
+    use std::fmt::Write as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let (tables_res, dstnat_res) = tokio::join!(
+        Command::new("nft").args(["list", "tables"]).output(),
+        Command::new("nft")
+            .args(["-a", "list", "chain", "inet", "fw4", "dstnat"])
+            .output(),
+    );
+
+    let mut batch = String::new();
+    if let Ok(out) = tables_res {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for table in ["shum_zapret", "shum_tg", "shum_disabled"] {
+                let needle = format!("table inet {table}");
+                if text.lines().any(|l| l.trim() == needle) {
+                    let _ = writeln!(batch, "delete table inet {table}");
+                }
+            }
+        }
+    } else {
+        for table in ["shum_zapret", "shum_tg", "shum_disabled"] {
+            let _ = Command::new("nft")
+                .args(["delete", "table", "inet", table])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
     }
-    if let Ok(existing) = StdCommand::new("nft")
-        .args(["-a", "list", "chain", "inet", "fw4", "dstnat"])
-        .output()
-    {
+
+    if let Ok(existing) = dstnat_res {
         if existing.status.success() {
             let text = String::from_utf8_lossy(&existing.stdout);
             for line in text
@@ -529,13 +607,24 @@ fn remove_managed_nft() {
                 .filter(|line| line.contains("shum_tg_v4") || line.contains("shum_tg_v6"))
             {
                 if let Some(handle) = line.rsplit_once("# handle ").map(|(_, h)| h.trim()) {
-                    let _ = StdCommand::new("nft")
-                        .args(["delete", "rule", "inet", "fw4", "dstnat", "handle", handle])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    let _ = writeln!(batch, "delete rule inet fw4 dstnat handle {handle}");
                 }
             }
+        }
+    }
+
+    if !batch.is_empty() {
+        if let Ok(mut child) = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(batch.as_bytes()).await;
+            }
+            let _ = child.wait().await;
         }
     }
 }
@@ -572,22 +661,6 @@ fn extract_qnum_arg(args: &[String]) -> Option<u16> {
     args.iter()
         .find_map(|a| a.strip_prefix("--qnum="))
         .and_then(|v| v.parse::<u16>().ok())
-}
-
-fn parse_nfqueue_has_id(content: &str, qnum: u16) -> bool {
-    content.lines().any(|line| {
-        line.split_whitespace()
-            .next()
-            .and_then(|tok| tok.parse::<u16>().ok())
-            == Some(qnum)
-    })
-}
-
-fn nfqueue_ready(qnum: u16) -> bool {
-    let Ok(content) = std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue") else {
-        return false;
-    };
-    parse_nfqueue_has_id(&content, qnum)
 }
 
 async fn run_watchdog(
@@ -634,7 +707,7 @@ async fn run_watchdog(
                         "watchdog switched preset '{}' -> '{}'; reloading service",
                         cfg.zapret.preset, new_preset
                     );
-                    let _ = StdCommand::new("/etc/init.d/shum").arg("reload").status();
+                    let _ = Command::new("/etc/init.d/shum").arg("reload").status().await;
                     break;
                 }
                 consecutive_failures = 0;
@@ -698,7 +771,7 @@ fn update_uci_preset(config_path: &std::path::Path, preset: &str) -> Result<()> 
                 out.push_str(&format!("\toption preset '{preset}'\n"));
                 replaced = true;
             }
-            in_zapret = trimmed == "config zapret 'zapret'" || trimmed.starts_with("config zapret ");
+            in_zapret = trimmed == "config zapret" || trimmed.starts_with("config zapret ");
         }
         if in_zapret && trimmed.starts_with("option preset ") {
             out.push_str(&format!("\toption preset '{preset}'\n"));
@@ -753,8 +826,8 @@ mod tests {
         let args = vec!["--qnum=200".to_string(), "--fwmark=0x40000000".to_string()];
         assert_eq!(extract_qnum_arg(&args), Some(200));
         let proc_sample = "  200   4123     0 2 65531     0     0        0  1\n";
-        assert!(parse_nfqueue_has_id(proc_sample, 200));
-        assert!(!parse_nfqueue_has_id(proc_sample, 201));
+        assert!(shumd::nfqueue_ready_in(proc_sample, 200));
+        assert!(!shumd::nfqueue_ready_in(proc_sample, 201));
     }
 
     #[test]

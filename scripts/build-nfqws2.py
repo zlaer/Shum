@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import os
 import re
@@ -99,6 +100,16 @@ def ensure_tarball(dl_dir: Path, src_dir: Path, spec: tuple[str, str, str, str])
     return extracted
 
 
+def _compile_many(jobs: list[list[str]]) -> None:
+    if not jobs:
+        return
+    workers = min(len(jobs), os.cpu_count() or 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_checked, cmd) for cmd in jobs]
+        for fut in futures:
+            fut.result()
+
+
 def compile_static_lib(
     target: str,
     arch_flags: list[str],
@@ -112,17 +123,18 @@ def compile_static_lib(
     lib_obj_dir = obj_root / lib_name
     lib_obj_dir.mkdir(parents=True, exist_ok=True)
     objs: list[str] = []
+    jobs: list[list[str]] = []
     for src in sources:
         obj = lib_obj_dir / f"{src.parent.name}_{src.stem}.o"
         objs.append(str(obj))
         if not obj.is_file() or src.stat().st_mtime > obj.stat().st_mtime:
-            cmd = [
+            jobs.append([
                 "zig",
                 "cc",
                 "-target",
                 target,
                 *arch_flags,
-                "-O2",
+                "-Os",
                 "-ffunction-sections",
                 "-fdata-sections",
                 "-c",
@@ -130,8 +142,8 @@ def compile_static_lib(
                 "-o",
                 str(obj),
                 *cflags,
-            ]
-            run_checked(cmd)
+            ])
+    _compile_many(jobs)
     if lib_out.is_file():
         lib_out.unlink()
     run_checked(["zig", "ar", "rcs", str(lib_out), *objs])
@@ -301,7 +313,7 @@ def main() -> int:
         args.target,
         *arch_flags,
         "-std=gnu99",
-        "-O2",
+        "-Os",
         "-ffunction-sections",
         "-fdata-sections",
         "-Wno-date-time",
@@ -316,11 +328,13 @@ def main() -> int:
         f"-I{lua_src}",
     ]
     nfq2_objs: list[str] = []
+    nfq2_jobs: list[list[str]] = []
     for src in nfq2_sources:
         obj = nfq2_obj_dir / f"{src.parent.name}_{src.stem}.o"
         nfq2_objs.append(str(obj))
         if not obj.is_file() or src.stat().st_mtime > obj.stat().st_mtime:
-            run_checked(["zig", "cc", *nfq2_cflags, "-c", str(src), "-o", str(obj)])
+            nfq2_jobs.append(["zig", "cc", *nfq2_cflags, "-c", str(src), "-o", str(obj)])
+    _compile_many(nfq2_jobs)
 
     out_bin = out_dir / "nfqws2"
     run_checked([

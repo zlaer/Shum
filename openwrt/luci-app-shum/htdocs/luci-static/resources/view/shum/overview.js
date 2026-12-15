@@ -240,6 +240,7 @@ return view.extend({
 
 		let targetVersion = '';
 		let pollTimer = null;
+		let overviewWrap = null;
 
 		function stopPolling() {
 			if (pollTimer) {
@@ -284,6 +285,10 @@ return view.extend({
 
 		function pollUpdate(remaining) {
 			pollTimer = setTimeout(function() {
+				if (typeof document !== 'undefined' && overviewWrap && overviewWrap.isConnected === false) {
+					stopPolling();
+					return;
+				}
 				callUpdateStatus().then(function(st) {
 					const state = String((st && st.state) || '');
 					if (state === 'done' && !(st && st.ok === false)) {
@@ -446,7 +451,8 @@ return view.extend({
 				children.push(E('p', { 'class': 'alert-message' }, String(data.error)));
 			const quickCard = E('div', { 'class': 'shum-card shum-card-form' }, [ langRow, node ]);
 			children.push(cardsGrid, quickCard, bottomGrid);
-			return E('div', { 'class': 'cbi-map shum-overview-wrap' }, children);
+			overviewWrap = E('div', { 'class': 'cbi-map shum-overview-wrap' }, children);
+			return overviewWrap;
 		});
 	}
 });

@@ -1,6 +1,30 @@
 #!/bin/sh
 
 [ "$ACTION" = "ifup" ] || [ "$ACTION" = "reload" ] || exit 0
+[ "${INTERFACE:-}" = "loopback" ] && exit 0
+case "$(uci -q get shum.global.enabled || echo 1)" in
+	0|false|no|off) exit 0 ;;
+esac
+
+LOCK_DIR="/tmp/shum-hotplug.lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+	old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+	if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+		rm -rf "$LOCK_DIR" 2>/dev/null || true
+		mkdir "$LOCK_DIR" 2>/dev/null || exit 0
+	else
+		exit 0
+	fi
+fi
+printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT HUP INT TERM
+
+pid=$(pidof shumd 2>/dev/null || pgrep -f '/usr/bin/shumd' 2>/dev/null || true)
+pid=${pid%% *}
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+	kill -USR1 "$pid" 2>/dev/null && exit 0
+fi
+
 [ -x /etc/init.d/shum ] || exit 0
-/etc/init.d/shum reload >/dev/null 2>&1
+/etc/init.d/shum start >/dev/null 2>&1 || true
 exit 0

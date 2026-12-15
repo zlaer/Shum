@@ -246,6 +246,7 @@ pub struct WsReader {
     inner: ReadHalf<WsStream>,
     buf: BytesMut,
     writer: Arc<Mutex<WsWriter>>,
+    fragmented: Option<Vec<u8>>,
     closed: bool,
 }
 
@@ -375,6 +376,7 @@ impl RawWebSocket {
             inner: read_half,
             buf: resp_buf,
             writer: writer.clone(),
+            fragmented: None,
             closed: false,
         };
 
@@ -513,15 +515,16 @@ impl WsWriter {
 }
 
 impl WsReader {
+    /// Cancel-safe under `tokio::select!`: partial TCP segments stay inside
+    /// `self.buf` and pending fragments stay on `self.fragmented` until complete.
     pub async fn recv_message(&mut self) -> Result<Option<Vec<u8>>> {
         if self.closed {
             return Ok(None);
         }
 
-        let mut fragmented: Option<Vec<u8>> = None;
-
         loop {
             let Some((fin, opcode, payload)) = self.read_frame().await? else {
+                self.fragmented = None;
                 self.closed = true;
                 return Ok(None);
             };
@@ -533,6 +536,7 @@ impl WsReader {
                 }
                 OP_PONG => {}
                 OP_CLOSE => {
+                    self.fragmented = None;
                     self.closed = true;
                     let mut w = self.writer.lock().await;
                     if !w.closed {
@@ -549,7 +553,8 @@ impl WsReader {
                     return Ok(None);
                 }
                 OP_BINARY | OP_TEXT => {
-                    if fragmented.is_some() {
+                    if self.fragmented.is_some() {
+                        self.fragmented = None;
                         return Err(TgProxyError::WsProtocol(
                             "unexpected new data frame while fragmented message pending".into(),
                         ));
@@ -557,25 +562,27 @@ impl WsReader {
                     if fin {
                         return Ok(Some(payload));
                     }
-                    fragmented = Some(payload);
+                    self.fragmented = Some(payload);
                 }
                 OP_CONT => {
-                    let Some(ref mut acc) = fragmented else {
+                    let Some(ref mut acc) = self.fragmented else {
                         return Err(TgProxyError::WsProtocol(
                             "unexpected continuation frame without initial data frame".into(),
                         ));
                     };
                     if acc.len().saturating_add(payload.len()) > WS_MAX_MESSAGE_LEN {
+                        self.fragmented = None;
                         return Err(TgProxyError::WsProtocol(format!(
                             "fragmented WS message exceeds {WS_MAX_MESSAGE_LEN} bytes"
                         )));
                     }
                     acc.extend_from_slice(&payload);
                     if fin {
-                        return Ok(fragmented.take());
+                        return Ok(self.fragmented.take());
                     }
                 }
                 other => {
+                    self.fragmented = None;
                     return Err(TgProxyError::WsProtocol(format!(
                         "unsupported WebSocket opcode 0x{other:02x}"
                     )));
@@ -616,90 +623,81 @@ impl WsReader {
     }
 
     async fn read_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>> {
-        let mut hdr = [0u8; 2];
-        if !self.read_exact_buf(&mut hdr).await? {
-            return Ok(None);
-        }
-
-        let fin = (hdr[0] & 0x80) != 0;
-        let opcode = hdr[0] & 0x0F;
-        let masked = (hdr[1] & 0x80) != 0;
-        let len7 = hdr[1] & 0x7F;
-
-        let payload_len: usize = if len7 < 126 {
-            len7 as usize
-        } else if len7 == 126 {
-            let mut ext = [0u8; 2];
-            if !self.read_exact_buf(&mut ext).await? {
-                return Ok(None);
-            }
-            u16::from_be_bytes(ext) as usize
-        } else {
-            let mut ext = [0u8; 8];
-            if !self.read_exact_buf(&mut ext).await? {
-                return Ok(None);
-            }
-            let len64 = u64::from_be_bytes(ext);
-            if len64 > WS_MAX_MESSAGE_LEN as u64 {
-                return Err(TgProxyError::WsProtocol(format!(
-                    "WS frame length {len64} exceeds {WS_MAX_MESSAGE_LEN}"
-                )));
-            }
-            len64 as usize
-        };
-
-        if payload_len > WS_MAX_MESSAGE_LEN {
-            return Err(TgProxyError::WsProtocol(format!(
-                "WS frame length {payload_len} exceeds {WS_MAX_MESSAGE_LEN}"
-            )));
-        }
-
-        let mask_key = if masked {
-            let mut mk = [0u8; 4];
-            if !self.read_exact_buf(&mut mk).await? {
-                return Ok(None);
-            }
-            Some(mk)
-        } else {
-            None
-        };
-
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 && !self.read_exact_buf(&mut payload).await? {
-            return Ok(None);
-        }
-
-        if let Some(mk) = mask_key {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mk[i & 3];
-            }
-        }
-
-        Ok(Some((fin, opcode, payload)))
-    }
-
-    async fn read_exact_buf(&mut self, dst: &mut [u8]) -> Result<bool> {
-        let mut filled = 0usize;
-        while filled < dst.len() {
-            if !self.buf.is_empty() {
-                let take = (dst.len() - filled).min(self.buf.len());
-                dst[filled..filled + take].copy_from_slice(&self.buf[..take]);
-                self.buf.advance(take);
-                filled += take;
-                continue;
+        loop {
+            if let Some(frame) = try_take_frame(&mut self.buf)? {
+                return Ok(Some(frame));
             }
             let n = self.inner.read_buf(&mut self.buf).await?;
             if n == 0 {
-                if filled == 0 {
-                    return Ok(false);
+                if !self.buf.is_empty() {
+                    return Err(TgProxyError::WsProtocol(
+                        "unexpected EOF inside WebSocket frame".into(),
+                    ));
                 }
-                return Err(TgProxyError::WsProtocol(
-                    "unexpected EOF inside WebSocket frame".into(),
-                ));
+                return Ok(None);
             }
         }
-        Ok(true)
     }
+}
+
+fn try_take_frame(buf: &mut BytesMut) -> Result<Option<(bool, u8, Vec<u8>)>> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let fin = (buf[0] & 0x80) != 0;
+    let opcode = buf[0] & 0x0F;
+    let masked = (buf[1] & 0x80) != 0;
+    let len7 = buf[1] & 0x7F;
+
+    let mut hdr_len = 2usize;
+    let payload_len: usize = if len7 < 126 {
+        len7 as usize
+    } else if len7 == 126 {
+        if buf.len() < 4 {
+            return Ok(None);
+        }
+        hdr_len = 4;
+        u16::from_be_bytes([buf[2], buf[3]]) as usize
+    } else {
+        if buf.len() < 10 {
+            return Ok(None);
+        }
+        hdr_len = 10;
+        let len64 = u64::from_be_bytes(buf[2..10].try_into().expect("8B ext len"));
+        if len64 > WS_MAX_MESSAGE_LEN as u64 {
+            return Err(TgProxyError::WsProtocol(format!(
+                "WS frame length {len64} exceeds {WS_MAX_MESSAGE_LEN}"
+            )));
+        }
+        len64 as usize
+    };
+
+    if payload_len > WS_MAX_MESSAGE_LEN {
+        return Err(TgProxyError::WsProtocol(format!(
+            "WS frame length {payload_len} exceeds {WS_MAX_MESSAGE_LEN}"
+        )));
+    }
+
+    let mask_offset = hdr_len;
+    if masked {
+        hdr_len += 4;
+    }
+    let total_len = hdr_len.saturating_add(payload_len);
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+
+    let mask_key = masked.then(|| [buf[mask_offset], buf[mask_offset + 1], buf[mask_offset + 2], buf[mask_offset + 3]]);
+    let mut payload = buf[hdr_len..total_len].to_vec();
+    buf.advance(total_len);
+
+    if let Some(mk) = mask_key {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mk[i & 3];
+        }
+    }
+
+    Ok(Some((fin, opcode, payload)))
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
@@ -1015,5 +1013,82 @@ mod tests {
         }
         let got = srv.await.unwrap();
         assert_eq!(got, vec![b"1234567".to_vec(), b"ab".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn test_ws_reader_cancel_safe_across_select_mid_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx_step, mut rx_step) = tokio::sync::mpsc::channel::<()>(4);
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = vec![0u8; 2048];
+            let mut total = 0;
+            loop {
+                let n = sock.read(&mut req[total..]).await.unwrap();
+                total += n;
+                if req[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            // Send first fragment header + partial payload (with a 0x07 byte inside payload that would fail if desynced!)
+            let part1 = [0x07u8; 32];
+            let part2 = [0x04u8; 32];
+            sock.write_all(&[0x02, 32]).await.unwrap();
+            sock.write_all(&part1[..10]).await.unwrap();
+            let _ = rx_step.recv().await;
+            sock.write_all(&part1[10..]).await.unwrap();
+            let _ = rx_step.recv().await;
+            // Send second fragment header + partial continuation payload
+            sock.write_all(&[0x80, 32]).await.unwrap();
+            sock.write_all(&part2[..12]).await.unwrap();
+            let _ = rx_step.recv().await;
+            sock.write_all(&part2[12..]).await.unwrap();
+            sock.write_all(&[0x88, 0x02, 0x03, 0xE8]).await.unwrap();
+            (part1, part2)
+        });
+
+        let connector = Socket2OutboundConnector::default();
+        let tls = TlsContexts::new(&[]).unwrap();
+        let ws = RawWebSocket::connect(
+            &connector,
+            &tls,
+            WsConnectParams {
+                target_host: "127.0.0.1",
+                target_port: addr.port(),
+                host_header: "kws2.web.telegram.org",
+                path: "/apiws",
+                sni: None,
+                secure: false,
+                check_hostname: false,
+                bypass_mark: 0,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (mut reader, _writer) = ws.split();
+        for step in 0..3 {
+            let res = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(30)) => None,
+                msg = reader.recv_message() => Some(msg),
+            };
+            assert!(res.is_none(), "step {step} should cancel mid-frame/mid-fragment");
+            let _ = tx_step.send(()).await;
+        }
+        let msg = reader.recv_message().await.unwrap().unwrap();
+        let (p1, p2) = srv.await.unwrap();
+        let mut expected = p1.to_vec();
+        expected.extend_from_slice(&p2);
+        assert_eq!(msg, expected);
+        assert_eq!(reader.recv_message().await.unwrap(), None);
     }
 }

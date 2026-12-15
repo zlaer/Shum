@@ -3,7 +3,8 @@ param(
     [string]$Target = "aarch64-unknown-linux-musl",
     [string]$ArchFamily = "",
     [ValidateSet("debug", "release")][string]$Profile = "release",
-    [string]$Linker = ""
+    [string]$Linker = "",
+    [switch]$SkipHost
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,15 +17,17 @@ if (-not $ArchFamily) {
 }
 $cargo = Get-Command cargo -ErrorAction Stop
 $rustup = Get-Command rustup -ErrorAction SilentlyContinue
-& $cargo.Source build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --release -p shumd --bins
-if ($LASTEXITCODE -ne 0) { throw "Native host build failed" }
-if ($env:OS -eq "Windows_NT") {
-    $hostOut = Join-Path $RepoRoot "dist\host"
-    New-Item -ItemType Directory -Path $hostOut -Force | Out-Null
-    foreach ($name in @("shumd", "shumctl")) {
-        $hostBinary = Join-Path $RepoRoot "target\release\$name.exe"
-        if (-not (Test-Path -LiteralPath $hostBinary)) { throw "Expected host executable was not produced: $hostBinary" }
-        Copy-Item -LiteralPath $hostBinary -Destination $hostOut -Force
+if (-not $SkipHost) {
+    & $cargo.Source build --manifest-path (Join-Path $RepoRoot "Cargo.toml") --release -p shumd --bins
+    if ($LASTEXITCODE -ne 0) { throw "Native host build failed" }
+    if ($env:OS -eq "Windows_NT") {
+        $hostOut = Join-Path $RepoRoot "dist\host"
+        New-Item -ItemType Directory -Path $hostOut -Force | Out-Null
+        foreach ($name in @("shumd", "shumctl")) {
+            $hostBinary = Join-Path $RepoRoot "target\release\$name.exe"
+            if (-not (Test-Path -LiteralPath $hostBinary)) { throw "Expected host executable was not produced: $hostBinary" }
+            Copy-Item -LiteralPath $hostBinary -Destination $hostOut -Force
+        }
     }
 }
 if ($rustup) {

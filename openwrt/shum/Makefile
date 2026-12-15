@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=shum
-PKG_VERSION:=0.4.3
+PKG_VERSION:=0.5.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
@@ -24,13 +24,14 @@ Rust daemon and LuCI support for zapret2 strategies and transparent Telegram rou
 endef
 
 define Build/Prepare
-	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	$(INSTALL_DIR) $(PKG_BUILD_DIR) $(PKG_BUILD_DIR)/dist
 	$(CP) $(PROJECT_ROOT)/VERSION $(PROJECT_ROOT)/Cargo.toml $(PROJECT_ROOT)/Cargo.lock $(PKG_BUILD_DIR)/
-	$(CP) $(PROJECT_ROOT)/crates $(PROJECT_ROOT)/vendor $(PROJECT_ROOT)/dist $(PROJECT_ROOT)/lua $(PKG_BUILD_DIR)/
+	$(CP) $(PROJECT_ROOT)/crates $(PROJECT_ROOT)/vendor $(PROJECT_ROOT)/lua $(PKG_BUILD_DIR)/
+	$(CP) $(PROJECT_ROOT)/dist/$(RUST_ARCH) $(PKG_BUILD_DIR)/dist/
 endef
 
 define Build/Compile
-	cd $(PKG_BUILD_DIR) && cargo build --release --target $(RUST_TARGET)
+	cd $(PKG_BUILD_DIR) && cargo build --release --locked --target $(RUST_TARGET) -p shumd --bin shumd
 endef
 
 define Package/shum/install

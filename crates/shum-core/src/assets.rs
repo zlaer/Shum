@@ -1,9 +1,12 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Result, ShumError};
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy)]
 pub struct FakeBlobInfo {
@@ -149,33 +152,50 @@ pub fn find_fake_blob(filename: &str) -> Option<&'static FakeBlobInfo> {
 }
 
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    atomic_write_bytes_inner(path, data, true)
+}
+
+/// Atomic temp-file write + rename without `fsync`, suitable for tmpfs runtime
+/// status/logs or transient benchmark state files.
+pub fn atomic_write_bytes_nosync(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_bytes_inner(path, data, false)
+}
+
+fn atomic_write_bytes_inner(path: &Path, data: &[u8], sync: bool) -> Result<()> {
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{nanos}"));
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+    let open_tmp = || fs::File::create(&tmp_path);
+    let mut f = match open_tmp() {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            open_tmp()?
+        }
+        Err(err) => return Err(err.into()),
+    };
     let write_res = (|| -> Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
         f.write_all(data)?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         // Runtime files (nfqws2.conf, Lua, fake blobs, hostlists) are read by
         // nfqws2, which may run without root privileges. Do not let a root umask
         // of 0077 turn them into unreadable 0600 files.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))?;
+            f.set_permissions(fs::Permissions::from_mode(0o644))?;
         }
         Ok(())
     })();
+    drop(f);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -185,6 +205,16 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
         return Err(err.into());
     }
     Ok(())
+}
+
+fn file_matches_bytes(path: &Path, expected: &[u8]) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() != expected.len() as u64 {
+        return false;
+    }
+    fs::read(path).is_ok_and(|existing| existing == expected)
 }
 
 pub fn ensure_bin_assets(bin_dir: &Path, discord_fake: &str, game_fake: &str) -> Result<()> {
@@ -197,24 +227,21 @@ pub fn ensure_bin_assets(bin_dir: &Path, discord_fake: &str, game_fake: &str) ->
 
     for blob in FAKE_BLOBS {
         let dest = bin_dir.join(blob.filename);
-        if !dest.exists() {
+        let needs_write = fs::metadata(&dest)
+            .map(|m| m.len() != blob.bytes.len() as u64)
+            .unwrap_or(true);
+        if needs_write {
             atomic_write_bytes(&dest, blob.bytes)?;
         }
     }
 
     let active_discord = bin_dir.join("ACTIVE_DISCORD_UDP.bin");
-    let update_discord = fs::read(&active_discord)
-        .map(|existing| existing != discord_blob.bytes)
-        .unwrap_or(true);
-    if update_discord {
+    if !file_matches_bytes(&active_discord, discord_blob.bytes) {
         atomic_write_bytes(&active_discord, discord_blob.bytes)?;
     }
 
     let active_game = bin_dir.join("ACTIVE_GAME_UDP.bin");
-    let update_game = fs::read(&active_game)
-        .map(|existing| existing != game_blob.bytes)
-        .unwrap_or(true);
-    if update_game {
+    if !file_matches_bytes(&active_game, game_blob.bytes) {
         atomic_write_bytes(&active_game, game_blob.bytes)?;
     }
 
@@ -232,12 +259,18 @@ pub fn ensure_lua_assets(lua_dir: &Path) -> Result<()> {
     ];
     for (name, content) in files {
         let dest = lua_dir.join(name);
-        let needs_write = fs::read_to_string(&dest)
-            .map(|existing| existing != content)
-            .unwrap_or(true);
-        if needs_write {
+        if !file_matches_bytes(&dest, content.as_bytes()) {
             atomic_write_bytes(&dest, content.as_bytes())?;
         }
     }
     Ok(())
+}
+
+pub fn normalize_slash_path(path: &Path) -> Cow<'_, str> {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    if raw.contains('\\') {
+        return Cow::Owned(raw.replace('\\', "/"));
+    }
+    raw
 }

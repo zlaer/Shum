@@ -4,10 +4,10 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
-use shum_core::{IpSetMode, ListKind, ListManager, PresetCatalog};
+use shum_core::{IpSetMode, ListKind, ListManager, PresetCatalog, ShumConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -163,7 +163,8 @@ where
             }
         }
         Command::Status { json: as_json } => {
-            let cfg = crate::load_config(&cli.config)?;
+            let cfg = ShumConfig::from_uci(&cli.config)
+                .with_context(|| format!("reading config {}", cli.config.display()))?;
             let path = cfg.global.run_dir.join("status.json");
             let mut value = if path.is_file() {
                 match fs::read_to_string(&path)
@@ -224,8 +225,13 @@ where
                     name,
                     json: as_json,
                 }) => {
-                    lm.ensure_defaults()?;
-                    let content = crate::list_text(&cfg, &name)?;
+                    let content = match crate::list_text(&cfg, &name) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            lm.ensure_defaults()?;
+                            crate::list_text(&cfg, &name)?
+                        }
+                    };
                     if as_json {
                         let line_count = content
                             .lines()
@@ -262,11 +268,12 @@ where
                     }
                 }
                 None if as_json => {
-                    lm.ensure_defaults()?;
+                    if !lm.path_for(ListKind::ListGeneral).is_file() {
+                        lm.ensure_defaults()?;
+                    }
                     println!("{}", serde_json::to_string(&crate::list_payload(&cfg)?)?)
                 }
                 None => {
-                    lm.ensure_defaults()?;
                     for kind in ListKind::all() {
                         println!("{}", kind.filename());
                     }
@@ -282,53 +289,55 @@ where
             // Clamp instead of rejecting: the LuCI RPC already caps at 10000 and
             // automation commonly passes an unbounded sentinel value.
             let limit = limit.min(10_000);
-            let path = cfg.global.run_dir.join("shum.log");
-            let mut lines = if let Ok(output) = StdCommand::new("logread").output() {
-                if output.status.success() {
-                    String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .filter(|line| {
-                            line.to_ascii_lowercase().contains("shum")
-                                || line.to_ascii_lowercase().contains("nfqws2")
-                        })
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                } else if path.is_file() {
-                    fs::read_to_string(path)?
-                        .lines()
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                }
-            } else if path.is_file() {
-                fs::read_to_string(path)?
-                    .lines()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
             let source = source.as_deref().unwrap_or("all");
             if !["all", "shumd", "nfqws2", "tg", "logread"].contains(&source) {
                 anyhow::bail!("unknown log source {source:?}");
             }
-            if source != "all" {
-                lines.retain(|line| match source {
-                    "shumd" => line.contains("shumd"),
-                    "nfqws2" => line.contains("nfqws2"),
-                    "tg" => line.contains("[tg]") || line.contains("tg_proxy"),
-                    "logread" => true,
-                    _ => false,
-                });
+            let matches_source = |line: &str| match source {
+                "all" | "logread" => true,
+                "shumd" => line.contains("shumd"),
+                "nfqws2" => line.contains("nfqws2"),
+                "tg" => line.contains("[tg]") || line.contains("tg_proxy"),
+                _ => false,
+            };
+            let push_bounded = |ring: &mut std::collections::VecDeque<String>, line: &str| {
+                if limit == 0 {
+                    return;
+                }
+                if ring.len() >= limit {
+                    ring.pop_front();
+                }
+                ring.push_back(line.to_string());
+            };
+            let path = cfg.global.run_dir.join("shum.log");
+            let mut ring = std::collections::VecDeque::with_capacity(limit.min(256));
+            let mut used_logread = false;
+            if let Ok(output) = StdCommand::new("logread").output() {
+                if output.status.success() {
+                    used_logread = true;
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    for line in text.lines() {
+                        if (contains_ascii_ci(line, "shum") || contains_ascii_ci(line, "nfqws2"))
+                            && matches_source(line)
+                        {
+                            push_bounded(&mut ring, line);
+                        }
+                    }
+                }
             }
-            if limit < lines.len() {
-                lines = lines.split_off(lines.len() - limit);
+            if !used_logread && path.is_file() {
+                let text = fs::read_to_string(path)?;
+                for line in text.lines() {
+                    if matches_source(line) {
+                        push_bounded(&mut ring, line);
+                    }
+                }
             }
             if as_json {
+                let lines: Vec<String> = ring.into_iter().collect();
                 println!("{}", serde_json::to_string(&json!({"lines": lines}))?);
             } else {
-                for line in lines {
+                for line in ring {
                     println!("{line}");
                 }
             }
@@ -513,7 +522,19 @@ mod tests {
                 action: BackupAction::Export { .. }
             }
         ));
+        assert!(contains_ascii_ci("INFO SHUMD[12]: ready", "shum"));
+        assert!(!contains_ascii_ci("kernel: link up", "nfqws2"));
     }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn run_updater(

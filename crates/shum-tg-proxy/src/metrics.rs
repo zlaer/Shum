@@ -87,12 +87,15 @@ pub struct TgProxyStats {
 }
 
 #[derive(Debug, Default)]
-struct AtomicDcCounters {
+pub struct AtomicDcCounters {
     connections: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     errors: AtomicU64,
 }
+
+#[derive(Clone)]
+pub struct DcCounterHandle(std::sync::Arc<AtomicDcCounters>);
 
 pub struct TgProxyMetrics {
     intercepted: AtomicU64,
@@ -363,6 +366,28 @@ impl TgProxyMetrics {
         self.bump_stats();
     }
 
+    pub fn dc_handle(&self, dc_key: i16) -> DcCounterHandle {
+        DcCounterHandle(self.dc_entry(dc_key))
+    }
+
+    pub fn add_bytes_in_handle(&self, handle: &DcCounterHandle, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.bytes_in.fetch_add(n, Ordering::Relaxed);
+        handle.0.bytes_in.fetch_add(n, Ordering::Relaxed);
+        self.bump_stats();
+    }
+
+    pub fn add_bytes_out_handle(&self, handle: &DcCounterHandle, n: u64) {
+        if n == 0 {
+            return;
+        }
+        self.bytes_out.fetch_add(n, Ordering::Relaxed);
+        handle.0.bytes_out.fetch_add(n, Ordering::Relaxed);
+        self.bump_stats();
+    }
+
     pub fn add_bytes_in(&self, dc_key: Option<i16>, n: u64) {
         if n == 0 {
             return;
@@ -494,7 +519,7 @@ pub fn censor_domains(input: &str) -> String {
             }
             let token = &input[start..i];
             if should_censor_domain(token) {
-                out.push_str(&mask_domain(token));
+                write_masked_domain(token, &mut out);
             } else {
                 out.push_str(token);
             }
@@ -516,51 +541,56 @@ fn should_censor_domain(token: &str) -> bool {
     if !token.contains('.') || token.starts_with('.') || token.ends_with('.') {
         return false;
     }
-    let labels: Vec<&str> = token.split('.').collect();
-    if labels.len() < 2 {
+    let mut labels = token.split('.');
+    let mut count = 0usize;
+    let mut prev_has_alpha = false;
+    let mut last_label = "";
+    for l in labels.by_ref() {
+        if l.is_empty() || l.starts_with('-') || l.ends_with('-') {
+            return false;
+        }
+        if count > 0 {
+            prev_has_alpha |= last_label.bytes().any(|b| b.is_ascii_alphabetic());
+        }
+        last_label = l;
+        count += 1;
+    }
+    if count < 2 || !prev_has_alpha {
         return false;
     }
-    // Skip IPv4 / version numbers / empty labels
-    if labels
-        .iter()
-        .any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-'))
-    {
-        return false;
-    }
-    let tld = labels[labels.len() - 1].to_ascii_lowercase();
-    if tld.len() < 2 || !tld.bytes().any(|b| b.is_ascii_alphabetic()) {
+    if last_label.len() < 2 || !last_label.bytes().any(|b| b.is_ascii_alphabetic()) {
         return false;
     }
     // Exempt telegram.org (and subdomains) and .log (matching Flowseal/tg-ws-proxy)
-    let lower = token.to_ascii_lowercase();
-    if lower == "telegram.org" || lower.ends_with(".telegram.org") || lower.ends_with(".log") {
-        return false;
-    }
-    // At least one non-TLD label must contain an ASCII letter (avoid masking IP-like strings)
-    labels[..labels.len() - 1]
-        .iter()
-        .any(|l| l.bytes().any(|b| b.is_ascii_alphabetic()))
+    let ends_ci = |suffix: &str| {
+        token.len() >= suffix.len()
+            && token.as_bytes()[token.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    };
+    !(token.eq_ignore_ascii_case("telegram.org") || ends_ci(".telegram.org") || ends_ci(".log"))
 }
 
-fn mask_domain(token: &str) -> String {
-    let labels: Vec<&str> = token.split('.').collect();
-    let last_idx = labels.len() - 1;
-    let mut masked = Vec::with_capacity(labels.len());
-    for (idx, label) in labels.iter().enumerate() {
-        if idx == last_idx {
-            masked.push((*label).to_string());
+fn write_masked_domain(token: &str, out: &mut String) {
+    let mut it = token.split('.').peekable();
+    let mut first = true;
+    while let Some(label) = it.next() {
+        if !first {
+            out.push('.');
+        }
+        first = false;
+        if it.peek().is_none() {
+            out.push_str(label);
         } else {
-            let chars: Vec<char> = label.chars().collect();
-            let half = chars.len() / 2;
-            let keep = chars.len() - half;
-            let mut s: String = chars[..keep].iter().collect();
-            for _ in 0..half {
-                s.push('*');
+            let char_count = label.chars().count();
+            let half = char_count / 2;
+            let keep = char_count - half;
+            for ch in label.chars().take(keep) {
+                out.push(ch);
             }
-            masked.push(s);
+            for _ in 0..half {
+                out.push('*');
+            }
         }
     }
-    masked.join(".")
 }
 
 #[cfg(test)]
@@ -611,8 +641,9 @@ mod tests {
         m.inc_tcp_fallback();
         m.inc_masked();
         m.record_dc_connection(2);
-        m.add_bytes_in(Some(2), 120);
-        m.add_bytes_out(Some(2), 240);
+        let h2 = m.dc_handle(2);
+        m.add_bytes_in_handle(&h2, 120);
+        m.add_bytes_out_handle(&h2, 240);
         m.dec_active();
 
         let snap = m.snapshot();

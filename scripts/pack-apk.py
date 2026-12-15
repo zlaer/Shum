@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
+
+
+def ensure_apkpack_bin(helper_dir: Path, go: str) -> Path:
+    suffix = ".exe" if os.name == "nt" else ""
+    bin_path = helper_dir.parent.parent / "target" / f"apkpack{suffix}"
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    sources = [helper_dir / "main.go", helper_dir / "go.mod", helper_dir / "go.sum"]
+    newest_src = max(p.stat().st_mtime for p in sources if p.is_file())
+    if not bin_path.is_file() or bin_path.stat().st_mtime < newest_src:
+        res = subprocess.run([go, "build", "-o", str(bin_path), "."], cwd=helper_dir, check=False)
+        if res.returncode:
+            bin_path.unlink(missing_ok=True)
+            fail(f"failed to build Go APKv3 packager (exit {res.returncode})")
+    return bin_path
 
 
 def fail(message: str) -> "NoReturn":
@@ -56,13 +71,14 @@ def main() -> None:
         if not go:
             fail("Go is required to build APKv3 without an OpenWrt SDK apk binary")
         helper_dir = Path(__file__).resolve().parent / "apkpack"
-        command = [go, "run", ".", "--root", str(root), "--output", str(output),
+        apkpack_bin = ensure_apkpack_bin(helper_dir, go)
+        command = [str(apkpack_bin), "--root", str(root), "--output", str(output),
                    "--name", args.name, "--version", args.version, "--arch", args.arch,
                    "--description", args.description, "--license", args.license]
         for dep in args.depends:
             command.extend(["--depends", dep])
         try:
-            result = subprocess.run(command, cwd=helper_dir, check=False)
+            result = subprocess.run(command, check=False)
         except OSError as exc:
             fail(f"cannot run Go APKv3 packager: {exc}")
         if result.returncode:

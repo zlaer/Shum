@@ -2,8 +2,9 @@
 'require rpc';
 'require view.shum.i18n as i18n';
 
-const listNames = [ 'list-general-user', 'list-exclude-user', 'ipset-exclude-user', 'tg-cidrs' ];
+const listNames = [ 'list-general-user', 'list-auto', 'list-exclude-user', 'ipset-exclude-user', 'tg-cidrs' ];
 const getList = rpc.declare({ object: 'luci.shum', method: 'get_list', params: [ 'name' ] });
+const getLists = rpc.declare({ object: 'luci.shum', method: 'get_lists', expect: {} });
 const saveList = rpc.declare({ object: 'luci.shum', method: 'save_list', params: [ 'name', 'content' ] });
 const callUpdateLists = rpc.declare({ object: 'luci.shum', method: 'update_lists', expect: {} });
 
@@ -11,6 +12,10 @@ const listMeta = {
 	'list-general-user': {
 		role: 'DPI Bypass • Include Domains',
 		desc: 'Extra domains routed through zapret2 DPI bypass in addition to the built-in list-general. One domain per line.'
+	},
+	'list-auto': {
+		role: 'DPI Bypass • Auto-Detected Domains',
+		desc: 'Domains automatically discovered by nfqws2 on DPI failure (also active when auto-detect is off). Editable; Clear empties the list.'
 	},
 	'list-exclude-user': {
 		role: 'DPI Bypass • Exclude Domains',
@@ -40,10 +45,20 @@ function countEntries(text) {
 
 return view.extend({
 	load: function() {
-		return Promise.all(listNames.map(function(name) {
-			return getList(name).then(function(value) { return value || { name: name, content: '' }; })
-				.catch(function(error) { return { name: name, content: '', error: String(error) }; });
-		}));
+		return getLists().then(function(res) {
+			if (res && Array.isArray(res.lists) && res.lists.length > 0)
+				return res.lists;
+			return null;
+		}).catch(function() {
+			return null;
+		}).then(function(batch) {
+			if (batch)
+				return batch;
+			return Promise.all(listNames.map(function(name) {
+				return getList(name).then(function(value) { return value || { name: name, content: '' }; })
+					.catch(function(error) { return { name: name, content: '', error: String(error) }; });
+			}));
+		});
 	},
 
 	render: function(lists) {
@@ -84,18 +99,23 @@ return view.extend({
 
 			const message = E('span', { 'class': 'shum-list-message' }, hasErr ? String(item.error) : '');
 			const save = E('button', { 'class': 'btn cbi-button cbi-button-save' }, tr('Save'));
+			const isAuto = name === 'list-auto';
+			const clearBtn = isAuto
+				? E('button', { 'class': 'btn cbi-button cbi-button-reset', 'type': 'button' }, tr('Clear'))
+				: null;
 
-			save.addEventListener('click', function(event) {
-				event.preventDefault();
+			function persistContent(nextValue) {
 				save.disabled = true;
+				if (clearBtn) clearBtn.disabled = true;
 				message.textContent = tr('Saving...');
-				saveList(name, editor.value).then(function(result) {
+				saveList(name, nextValue).then(function(result) {
 					if (result && result.ok === false) {
 						message.textContent = String(result.error || tr('Save failed'));
 						return;
 					}
+					editor.value = nextValue;
 					pill.className = 'shum-pill shum-pill-ok';
-					pill.textContent = countEntries(editor.value) + ' ' + tr('entries');
+					pill.textContent = countEntries(nextValue) + ' ' + tr('entries');
 					message.textContent = (result && result.reloaded === false)
 						? tr('Saved (reload pending)')
 						: tr('Saved');
@@ -103,8 +123,22 @@ return view.extend({
 					message.textContent = String(error);
 				}).finally(function() {
 					save.disabled = false;
+					if (clearBtn) clearBtn.disabled = false;
 				});
+			}
+
+			save.addEventListener('click', function(event) {
+				event.preventDefault();
+				persistContent(editor.value);
 			});
+			if (clearBtn) {
+				clearBtn.addEventListener('click', function(event) {
+					event.preventDefault();
+					persistContent('');
+				});
+			}
+
+			const actionBtns = clearBtn ? [ save, clearBtn, message ] : [ save, message ];
 
 			return E('section', { 'class': 'shum-card' }, [
 				E('div', {}, [
@@ -116,7 +150,7 @@ return view.extend({
 					E('p', { 'class': 'shum-card-desc' }, tr(meta.desc))
 				]),
 				editor,
-				E('div', { 'class': 'shum-card-actions' }, [ save, message ])
+				E('div', { 'class': 'shum-card-actions' }, actionBtns)
 			]);
 		});
 

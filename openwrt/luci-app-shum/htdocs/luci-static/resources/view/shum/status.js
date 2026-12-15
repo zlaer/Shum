@@ -23,16 +23,19 @@ return view.extend({
 			return v + ' B';
 		}
 
-		function makePill(kind, text) {
+		function setPill(el, kind, text) {
 			const cls = kind === 'ok' ? 'shum-pill-ok' : (kind === 'off' ? 'shum-pill-off' : 'shum-pill-muted');
-			return E('span', { 'class': 'shum-pill ' + cls }, text);
+			el.className = 'shum-pill ' + cls;
+			el.textContent = text;
 		}
 
-		function makeLine(label, value) {
-			return E('div', { 'class': 'shum-card-line' }, [
+		function makeLine(label) {
+			const val = E('strong', {}, '-');
+			const row = E('div', { 'class': 'shum-card-line' }, [
 				E('span', { 'class': 'shum-card-label' }, label),
-				E('strong', {}, String(value))
+				val
 			]);
+			return { row: row, val: val };
 		}
 
 		const styles = E('style', {}, [
@@ -50,87 +53,142 @@ return view.extend({
 			'.shum-card-label { opacity: 0.72; }'
 		].join('\n'));
 
+		const svcPill = E('span', {}, '');
+		const svcVer = makeLine(tr('Version'));
+		const svcFw4 = makeLine('fw4');
+		const svcNfq = makeLine('nfqws2');
+		const svcTg = makeLine('tg_proxy');
+		const cardService = E('section', { 'class': 'shum-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 'shum-card-head' }, [
+					E('h4', { 'class': 'shum-card-title' }, tr('Service & Runtime')),
+					svcPill
+				]),
+				E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
+					svcVer.row, svcFw4.row, svcNfq.row, svcTg.row
+				])
+			])
+		]);
+
+		const dpiPill = E('span', {}, '');
+		const dpiPreset = makeLine(tr('Preset'));
+		const dpiIp = makeLine(tr('IP set mode'));
+		const dpiGf = makeLine(tr('Game filter'));
+		const cardDpi = E('section', { 'class': 'shum-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 'shum-card-head' }, [
+					E('h4', { 'class': 'shum-card-title' }, tr('DPI Configuration')),
+					dpiPill
+				]),
+				E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
+					dpiPreset.row, dpiIp.row, dpiGf.row
+				])
+			])
+		]);
+
+		const tgPill = E('span', {}, '');
+		const tgSess = makeLine(tr('Active / Total'));
+		const tgPassErr = makeLine(tr('Passthrough / Errors'));
+		const tgTraffic = makeLine(tr('Traffic (in / out)'));
+		const cardTg = E('section', { 'class': 'shum-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 'shum-card-head' }, [
+					E('h4', { 'class': 'shum-card-title' }, tr('Telegram Proxy')),
+					tgPill
+				]),
+				E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
+					tgSess.row, tgPassErr.row, tgTraffic.row
+				])
+			])
+		]);
+
+		const trPill = E('span', {}, '');
+		const trWs = makeLine('ws / front');
+		const trCf = makeLine('cf_ws / cf_h2');
+		const trTcp = makeLine('tcp fallback');
+		const cardTransports = E('section', { 'class': 'shum-card' }, [
+			E('div', {}, [
+				E('div', { 'class': 'shum-card-head' }, [
+					E('h4', { 'class': 'shum-card-title' }, tr('Telegram Transports')),
+					trPill
+				]),
+				E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
+					trWs.row, trCf.row, trTcp.row
+				])
+			])
+		]);
+
+		const errBanner = E('p', { 'class': 'alert-message', style: 'display: none;' }, '');
+		const dcCountPill = E('span', { 'class': 'shum-pill shum-pill-muted' }, '');
+		const dcBody = E('tbody', {}, []);
+		const dcCard = E('section', { 'class': 'shum-card', style: 'margin-bottom: 1.25rem; display: none;' }, [
+			E('div', { 'class': 'shum-card-head' }, [
+				E('h4', { 'class': 'shum-card-title' }, tr('Telegram per-DC stats')),
+				dcCountPill
+			]),
+			E('table', { 'class': 'table', style: 'margin: 0.25rem 0 0;' }, [ dcBody ])
+		]);
+
+		root.replaceChildren(
+			styles,
+			E('h2', {}, tr('Shum status')),
+			errBanner,
+			E('div', { 'class': 'shum-status-cards' }, [ cardService, cardDpi, cardTg, cardTransports ]),
+			dcCard
+		);
+
+		let lastDcSig = '';
+
 		const update = function(val) {
 			const value = val || {};
 			const stats = value.tg_stats || {};
 
-			const cardService = E('section', { 'class': 'shum-card' }, [
-				E('div', {}, [
-					E('div', { 'class': 'shum-card-head' }, [
-						E('h4', { 'class': 'shum-card-title' }, tr('Service & Runtime')),
-						makePill(value.running ? 'ok' : 'off', value.running ? tr('Running') : tr('Stopped'))
-					]),
-					E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
-						makeLine(tr('Version'), value.version || tr('unknown')),
-						makeLine('fw4', value.fw4_active ? tr('Active') : tr('Inactive')),
-						makeLine('nfqws2', value.nfqws2_running ? (tr('Running') + ' (PID ' + (value.nfqws2_pid || '?') + ')') : tr('Stopped')),
-						makeLine('tg_proxy', value.tg_proxy_running ? tr('Running') : tr('Stopped'))
-					])
-				])
-			]);
+			setPill(svcPill, value.running ? 'ok' : 'off', value.running ? tr('Running') : tr('Stopped'));
+			svcVer.val.textContent = value.version || tr('unknown');
+			svcFw4.val.textContent = value.fw4_active ? tr('Active') : tr('Inactive');
+			svcNfq.val.textContent = value.nfqws2_running ? (tr('Running') + ' (PID ' + (value.nfqws2_pid || '?') + ')') : tr('Stopped');
+			svcTg.val.textContent = value.tg_proxy_running ? tr('Running') : tr('Stopped');
 
 			const gfText = value.game_filter && value.game_filter !== 'disabled' ? String(value.game_filter) : tr('disabled');
 			const ipText = value.ipset_mode && value.ipset_mode !== 'none' ? String(value.ipset_mode) : tr('none');
-			const cardDpi = E('section', { 'class': 'shum-card' }, [
-				E('div', {}, [
-					E('div', { 'class': 'shum-card-head' }, [
-						E('h4', { 'class': 'shum-card-title' }, tr('DPI Configuration')),
-						makePill(value.nfqws2_running ? 'ok' : 'muted', value.nfqws2_running ? tr('Active') : tr('Idle'))
-					]),
-					E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
-						makeLine(tr('Preset'), value.preset || tr('unknown')),
-						makeLine(tr('IP set mode'), ipText),
-						makeLine(tr('Game filter'), gfText)
-					])
-				])
-			]);
+			setPill(dpiPill, value.nfqws2_running ? 'ok' : 'muted', value.nfqws2_running ? tr('Active') : tr('Idle'));
+			dpiPreset.val.textContent = value.preset || tr('unknown');
+			dpiIp.val.textContent = ipText;
+			dpiGf.val.textContent = gfText;
 
-			const cardTg = E('section', { 'class': 'shum-card' }, [
-				E('div', {}, [
-					E('div', { 'class': 'shum-card-head' }, [
-						E('h4', { 'class': 'shum-card-title' }, tr('Telegram Proxy')),
-						makePill(value.tg_proxy_running ? 'ok' : 'off', value.tg_proxy_running ? tr('Running') : tr('Stopped'))
-					]),
-					E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
-						makeLine(tr('Active / Total'), (stats.active_connections || 0) + ' / ' + (stats.intercepted || 0)),
-						makeLine(tr('Passthrough / Errors'), (stats.passthrough || 0) + ' / ' + (stats.errors || 0)),
-						makeLine(tr('Traffic (in / out)'), fmtBytes(stats.bytes_in) + ' / ' + fmtBytes(stats.bytes_out))
-					])
-				])
-			]);
+			setPill(tgPill, value.tg_proxy_running ? 'ok' : 'off', value.tg_proxy_running ? tr('Running') : tr('Stopped'));
+			tgSess.val.textContent = (stats.active_connections || 0) + ' / ' + (stats.intercepted || 0);
+			tgPassErr.val.textContent = (stats.passthrough || 0) + ' / ' + (stats.errors || 0);
+			tgTraffic.val.textContent = fmtBytes(stats.bytes_in) + ' / ' + fmtBytes(stats.bytes_out);
 
-			const cardTransports = E('section', { 'class': 'shum-card' }, [
-				E('div', {}, [
-					E('div', { 'class': 'shum-card-head' }, [
-						E('h4', { 'class': 'shum-card-title' }, tr('Telegram Transports')),
-						makePill('muted', 'pool ' + (stats.pool_hits || 0))
-					]),
-					E('div', { 'class': 'shum-card-meta', style: 'margin-top: 0.55rem;' }, [
-						makeLine('ws / front', (stats.ws_connections || 0) + ' / ' + (stats.front || 0)),
-						makeLine('cf_ws / cf_h2', (stats.cf_ws || 0) + ' / ' + (stats.cf_h2 || 0)),
-						makeLine('tcp fallback', String(stats.tcp_fallback || 0))
-					])
-				])
-			]);
+			setPill(trPill, 'muted', 'pool ' + (stats.pool_hits || 0));
+			trWs.val.textContent = (stats.ws_connections || 0) + ' / ' + (stats.front || 0);
+			trCf.val.textContent = (stats.cf_ws || 0) + ' / ' + (stats.cf_h2 || 0);
+			trTcp.val.textContent = String(stats.tcp_fallback || 0);
 
-			const children = [
-				styles,
-				E('h2', {}, tr('Shum status'))
-			];
-
-			if (value.error)
-				children.push(E('p', { 'class': 'alert-message' }, String(value.error)));
-
-			children.push(E('div', { 'class': 'shum-status-cards' }, [
-				cardService,
-				cardDpi,
-				cardTg,
-				cardTransports
-			]));
+			if (value.error) {
+				errBanner.style.display = '';
+				errBanner.textContent = String(value.error);
+			} else {
+				errBanner.style.display = 'none';
+				errBanner.textContent = '';
+			}
 
 			const perDc = stats.per_dc || {};
 			const dcKeys = Object.keys(perDc).sort(function(a, b) { return Number(a) - Number(b); });
-			if (dcKeys.length > 0) {
+			if (dcKeys.length === 0) {
+				dcCard.style.display = 'none';
+				lastDcSig = '';
+				return;
+			}
+			const sig = dcKeys.map(function(dc) {
+				const d = perDc[dc] || {};
+				return dc + ':' + (d.connections || 0) + ':' + (d.bytes_in || 0) + ':' + (d.bytes_out || 0) + ':' + (d.errors || 0);
+			}).join('|');
+			if (sig !== lastDcSig) {
+				lastDcSig = sig;
+				dcCard.style.display = '';
+				dcCountPill.textContent = dcKeys.length + ' DC';
 				const dcRows = [
 					E('tr', {}, [
 						E('th', {}, 'DC'),
@@ -150,22 +208,19 @@ return view.extend({
 						E('td', {}, String(d.errors || 0))
 					]));
 				});
-				children.push(E('section', { 'class': 'shum-card', style: 'margin-bottom: 1.25rem;' }, [
-					E('div', { 'class': 'shum-card-head' }, [
-						E('h4', { 'class': 'shum-card-title' }, tr('Telegram per-DC stats')),
-						makePill('muted', dcKeys.length + ' DC')
-					]),
-					E('table', { 'class': 'table', style: 'margin: 0.25rem 0 0;' }, [ E('tbody', {}, dcRows) ])
-				]));
+				dcBody.replaceChildren.apply(dcBody, dcRows);
 			}
-
-			root.replaceChildren.apply(root, children);
 		};
 
 		update(data || {});
-		poll.add(function() {
+		const pollFn = function() {
+			if (typeof document !== 'undefined' && root.isConnected === false) {
+				poll.remove(pollFn);
+				return Promise.resolve();
+			}
 			return callStatus().then(update).catch(function(error) { update({ error: String(error), tg_stats: {} }); });
-		}, 5);
+		};
+		poll.add(pollFn, 5);
 		poll.start();
 		return root;
 	}

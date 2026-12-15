@@ -48,7 +48,16 @@ if [ -z "$ARCH" ]; then
 	esac
 fi
 case "$ARCH" in
-	aarch64_cortex-a53|x86_64|arm_cortex-a7_neon-vfpv4)
+	aarch64_cortex-a53)
+		REL_SUBDIR="aarch64"
+		log "Using target architecture: $ARCH"
+		;;
+	x86_64)
+		REL_SUBDIR="x86_64"
+		log "Using target architecture: $ARCH"
+		;;
+	arm_cortex-a7_neon-vfpv4)
+		REL_SUBDIR="armv7"
 		log "Using target architecture: $ARCH"
 		;;
 	*)
@@ -105,7 +114,7 @@ fetch_asset() {
 	out="$2"
 	http_fetch "$DL_BASE/$TAG_NAME/$name" "$out" && [ -s "$out" ] && return 0
 	rm -f "$out"
-	http_fetch "$RAW_BASE/$TAG_NAME/dist/aarch64/$name" "$out" && [ -s "$out" ] && return 0
+	http_fetch "$RAW_BASE/$TAG_NAME/dist/$REL_SUBDIR/$name" "$out" && [ -s "$out" ] && return 0
 	rm -f "$out"
 	return 1
 }
@@ -141,19 +150,30 @@ if [ "$INSTALL_LUCI" -eq 1 ]; then
 	PKG_FILES="$PKG_FILES $LUCI_PATH"
 fi
 
-log "Installing runtime dependencies..."
+log "Checking runtime dependencies..."
 DEPS="nftables kmod-nft-queue kmod-nft-nat"
 if [ "$INSTALL_LUCI" -eq 1 ]; then
 	DEPS="$DEPS luci-base rpcd-mod-ucode ucode"
 fi
-if [ "$PKG_MGR" = "apk" ]; then
-	apk update >/dev/null 2>&1 || true
-	# shellcheck disable=SC2086
-	apk add $DEPS >/dev/null 2>&1 || true
-else
-	opkg update >/dev/null 2>&1 || true
-	# shellcheck disable=SC2086
-	opkg install $DEPS >/dev/null 2>&1 || true
+MISSING_DEPS=""
+for dep in $DEPS; do
+	if [ "$PKG_MGR" = "apk" ]; then
+		apk info -e "$dep" >/dev/null 2>&1 || MISSING_DEPS="$MISSING_DEPS $dep"
+	else
+		opkg status "$dep" 2>/dev/null | grep -q "Status:.*installed" || MISSING_DEPS="$MISSING_DEPS $dep"
+	fi
+done
+if [ -n "$MISSING_DEPS" ]; then
+	log "Installing missing dependencies:$MISSING_DEPS"
+	if [ "$PKG_MGR" = "apk" ]; then
+		apk update >/dev/null 2>&1 || true
+		# shellcheck disable=SC2086
+		apk add $MISSING_DEPS >/dev/null 2>&1 || die "failed to install runtime dependencies:$MISSING_DEPS"
+	else
+		opkg update >/dev/null 2>&1 || true
+		# shellcheck disable=SC2086
+		opkg install $MISSING_DEPS >/dev/null 2>&1 || die "failed to install runtime dependencies:$MISSING_DEPS"
+	fi
 fi
 
 # Preserve existing config & custom lists when upgrading
@@ -162,7 +182,7 @@ mkdir -p "$BACKUP_DIR"
 [ -f /etc/config/shum ] && cp -p /etc/config/shum "$BACKUP_DIR/shum.uci"
 if [ -d /etc/shum/lists ]; then
 	mkdir -p "$BACKUP_DIR/lists"
-	for f in list-general-user.txt list-exclude-user.txt ipset-exclude-user.txt tg-cidrs.txt; do
+	for f in list-general-user.txt list-auto.txt list-exclude-user.txt ipset-exclude-user.txt tg-cidrs.txt; do
 		[ -f "/etc/shum/lists/$f" ] && cp -p "/etc/shum/lists/$f" "$BACKUP_DIR/lists/$f"
 	done
 fi

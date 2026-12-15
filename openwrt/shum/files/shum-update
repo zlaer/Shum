@@ -157,13 +157,15 @@ http_fetch() {
 	url="$1"
 	dest="$2"
 	limit="${3:-20}"
+	idle_t=15
+	[ "$limit" -lt "$idle_t" ] 2>/dev/null && idle_t="$limit"
 	if command -v uclient-fetch >/dev/null 2>&1; then
-		uclient-fetch -q -T 15 -O "$dest" "$url" 2>/dev/null
+		uclient-fetch -q -T "$idle_t" -O "$dest" "$url" 2>/dev/null
 	elif command -v curl >/dev/null 2>&1; then
 		curl -fsSL --connect-timeout 8 --max-time "$limit" --retry 1 \
 			-H "User-Agent: shum-update" -o "$dest" "$url" 2>/dev/null
 	elif command -v wget >/dev/null 2>&1; then
-		wget -q -T 15 -O "$dest" "$url" 2>/dev/null
+		wget -q -T "$idle_t" -O "$dest" "$url" 2>/dev/null
 	else
 		return 127
 	fi
@@ -296,6 +298,11 @@ fi
 # Large assets may take minutes on a throttled mobile uplink, so the caller
 # surfaces byte progress through the state channel while this runs.
 ASSET_FETCH_TIMEOUT="${SHUM_UPDATE_ASSET_TIMEOUT:-900}"
+case "$ARCH" in
+	x86_64*) REL_SUBDIR="x86_64" ;;
+	arm_*)   REL_SUBDIR="armv7" ;;
+	*)       REL_SUBDIR="aarch64" ;;
+esac
 
 fetch_release_asset() {
 	asset_name="$1"
@@ -304,11 +311,11 @@ fetch_release_asset() {
 		return 0
 	fi
 	rm -f "$dest_path"
-	if http_fetch "$RAW_BASE/$TAG_NAME/dist/aarch64/$asset_name" "$dest_path" "$ASSET_FETCH_TIMEOUT" && [ -s "$dest_path" ]; then
+	if http_fetch "$RAW_BASE/$TAG_NAME/dist/$REL_SUBDIR/$asset_name" "$dest_path" "$ASSET_FETCH_TIMEOUT" && [ -s "$dest_path" ]; then
 		return 0
 	fi
 	rm -f "$dest_path"
-	if http_fetch "https://github.com/$REPO/raw/$TAG_NAME/dist/aarch64/$asset_name" "$dest_path" "$ASSET_FETCH_TIMEOUT" && [ -s "$dest_path" ]; then
+	if http_fetch "https://github.com/$REPO/raw/$TAG_NAME/dist/$REL_SUBDIR/$asset_name" "$dest_path" "$ASSET_FETCH_TIMEOUT" && [ -s "$dest_path" ]; then
 		return 0
 	fi
 	rm -f "$dest_path"
@@ -345,7 +352,8 @@ fetch_release_asset_progress() {
 }
 
 SUMS_FILE="$TMP_DIR/SHA256SUMS"
-if ! fetch_release_asset_progress "SHA256SUMS" "$SUMS_FILE" 0; then
+state_write "{\"state\":\"downloading\",\"asset\":\"SHA256SUMS\",\"bytes\":0,\"completed\":0}"
+if ! fetch_release_asset "SHA256SUMS" "$SUMS_FILE"; then
 	json_error "failed to download SHA256SUMS for $TAG_NAME"
 fi
 
@@ -384,7 +392,7 @@ mkdir -p "$BACKUP_DIR"
 [ -f /etc/config/shum ] && cp -p /etc/config/shum "$BACKUP_DIR/shum.uci"
 if [ -d /etc/shum/lists ]; then
 	mkdir -p "$BACKUP_DIR/lists"
-	for f in list-general-user.txt list-exclude-user.txt ipset-exclude-user.txt tg-cidrs.txt; do
+	for f in list-general-user.txt list-auto.txt list-exclude-user.txt ipset-exclude-user.txt tg-cidrs.txt; do
 		[ -f "/etc/shum/lists/$f" ] && cp -p "/etc/shum/lists/$f" "$BACKUP_DIR/lists/$f"
 	done
 fi
@@ -401,10 +409,6 @@ fi
 # Restore user config if package manager replaced it
 if [ -f "$BACKUP_DIR/shum.uci" ]; then
 	cp -p "$BACKUP_DIR/shum.uci" /etc/config/shum
-fi
-if command -v uci >/dev/null 2>&1; then
-	uci -q delete shum.tg_proxy.cf_worker_domains 2>/dev/null || true
-	uci -q commit shum 2>/dev/null || true
 fi
 if [ -d "$BACKUP_DIR/lists" ]; then
 	mkdir -p /etc/shum/lists

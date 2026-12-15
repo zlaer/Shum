@@ -1142,7 +1142,7 @@ impl TransportManager {
         if self.overrides.cf_h2_endpoint.is_some() {
             return true;
         }
-        !self.cf_domains.is_empty() && self.cfg.fallback_cfproxy && self.cf_prefers_tls()
+        !self.cf_domains.is_empty() && self.cfg.fallback_cfproxy
     }
 
     pub fn record_cf_domain_rtt(&self, domain_or_authority: &str, rtt: Duration) {
@@ -1248,7 +1248,9 @@ impl TransportManager {
                     match res {
                         Ok(lane) => {
                             let mut lanes = this.h2_lanes.lock().await;
-                            lanes.entry(auth).or_insert(lane);
+                            if lanes.get(&auth).is_none_or(|cur| cur.is_exhausted()) {
+                                lanes.insert(auth, lane);
+                            }
                         }
                         Err(_) => {
                             this.mark_h2_cooldown(&auth).await;
@@ -1314,68 +1316,36 @@ impl TransportManager {
 
             let wave_len = runnable.len().min(3);
             let rest = runnable.split_off(wave_len);
-            let mut wave = runnable.into_iter();
-            let mut set = JoinSet::new();
-
-            if let Some((auth0, host0, port0)) = wave.next() {
-                let tm = Arc::clone(self);
-                set.spawn(async move {
-                    let res = tm.dial_h2_lane(&auth0, &host0, port0, check_hostname).await;
-                    (auth0, res)
-                });
-            }
-
-            let delay = tokio::time::sleep(stagger);
-            tokio::pin!(delay);
-            let mut launch_wave = true;
-            tokio::select! {
-                _ = &mut delay => {}
-                joined = set.join_next() => {
-                    if let Some(Ok((auth, res))) = joined {
-                        match res {
-                            Ok(lane) => {
-                                let mut lanes = self.h2_lanes.lock().await;
-                                lanes.insert(auth, lane.clone());
-                                if target_lanes > 1 {
-                                    self.spawn_h2_pool_warm(dc, target_lanes);
-                                }
-                                return Ok(vec![lane]);
-                            }
-                            Err(e) => {
-                                self.mark_h2_cooldown(&auth).await;
-                                last_err = e;
-                            }
-                        }
-                    }
-                    launch_wave = true;
-                }
-            }
-            if launch_wave {
-                for (auth, host, port) in wave {
+            let winner = race_hedged_wave(
+                runnable.into_iter(),
+                stagger,
+                |(auth, host, port)| {
                     let tm = Arc::clone(self);
-                    set.spawn(async move {
+                    async move {
                         let res = tm.dial_h2_lane(&auth, &host, port, check_hostname).await;
                         (auth, res)
-                    });
-                }
-            }
-            while let Some(joined) = set.join_next().await {
-                let Ok((auth, res)) = joined else { continue };
-                match res {
-                    Ok(lane) => {
-                        set.abort_all();
-                        let mut lanes = self.h2_lanes.lock().await;
-                        lanes.insert(auth, lane.clone());
-                        if target_lanes > 1 {
-                            self.spawn_h2_pool_warm(dc, target_lanes);
-                        }
-                        return Ok(vec![lane]);
                     }
-                    Err(e) => {
-                        self.mark_h2_cooldown(&auth).await;
-                        last_err = e;
+                },
+                |auth, e| {
+                    let tm = Arc::clone(self);
+                    async move {
+                        tm.mark_h2_cooldown(&auth).await;
+                        e
                     }
+                },
+            )
+            .await;
+            match winner {
+                Ok((auth, lane)) => {
+                    let mut lanes = self.h2_lanes.lock().await;
+                    lanes.insert(auth, lane.clone());
+                    if target_lanes > 1 {
+                        self.spawn_h2_pool_warm(dc, target_lanes);
+                    }
+                    return Ok(vec![lane]);
                 }
+                Err(Some(e)) => last_err = e,
+                Err(None) => {}
             }
             runnable = rest;
         }
@@ -1426,8 +1396,12 @@ impl TransportManager {
 
     async fn mark_h2_cooldown(&self, authority: &str) {
         self.penalize_cf_domain_rtt(authority);
+        let now = Instant::now();
         let mut cd = self.h2_cooldowns.lock().await;
-        cd.insert(authority.to_string(), Instant::now() + H2_DOMAIN_COOLDOWN);
+        if cd.len() >= 128 {
+            cd.retain(|_, &mut until| now < until);
+        }
+        cd.insert(authority.to_string(), now + H2_DOMAIN_COOLDOWN);
     }
 
     pub async fn get_h2_domains(&self, dc: u16) -> Vec<(String, String, u16)> {
@@ -1452,8 +1426,12 @@ impl TransportManager {
             .collect()
     }
 
-    pub async fn h2_candidate_count(&self, dc: u16) -> usize {
-        self.get_h2_domains(dc).await.len()
+    pub async fn h2_candidate_count(&self, _dc: u16) -> usize {
+        if self.overrides.cf_h2_endpoint.is_some() {
+            1
+        } else {
+            self.cf_domains.len()
+        }
     }
 
     async fn dial_h2_lane(
@@ -1564,6 +1542,7 @@ impl TransportManager {
                 v.insert(authority.to_string());
             }
 
+            self.cf_tls_wins.fetch_add(1, Ordering::Relaxed);
             self.record_cf_domain_rtt(authority, started.elapsed());
             Ok(H2Lane {
                 host: authority.to_string(),
@@ -1589,33 +1568,32 @@ impl TransportManager {
             let guard = self.cf_sticky_dc.lock().await;
             guard.get(&dc).cloned()
         };
-        let rtts = self
-            .cf_domain_rtt
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let mut measured = Vec::new();
-        let mut unmeasured = Vec::new();
-        for dom in &self.cf_domains {
-            if self.pinned_cf_domain.as_ref() == Some(dom) {
-                continue;
+        let (mut measured, mut unmeasured) = {
+            let guard = self.cf_domain_rtt.lock().unwrap_or_else(|p| p.into_inner());
+            let mut measured = Vec::new();
+            let mut unmeasured = Vec::new();
+            for dom in &self.cf_domains {
+                if self.pinned_cf_domain.as_ref() == Some(dom) {
+                    continue;
+                }
+                if let Some(&rtt) = guard.get(dom) {
+                    measured.push((dom.clone(), rtt));
+                } else if Some(dom) != sticky.as_ref() {
+                    unmeasured.push(dom.clone());
+                }
             }
-            if let Some(&rtt) = rtts.get(dom) {
-                measured.push((dom.clone(), rtt));
-            } else if Some(dom) != sticky.as_ref() {
-                unmeasured.push(dom.clone());
-            }
-        }
-        measured.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            let sticky_measured = sticky.as_ref().is_some_and(|s| guard.contains_key(s));
+            ((measured, sticky_measured), unmeasured)
+        };
+        measured.0.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         unmeasured.shuffle(&mut rand::thread_rng());
 
         let mut out = Vec::with_capacity(self.cf_domains.len());
         if let Some(ref pinned) = self.pinned_cf_domain {
             out.push(pinned.clone());
         }
-        let sticky_measured = sticky.as_ref().is_some_and(|s| rtts.contains_key(s));
-        for (dom, _) in measured {
+        let (measured_list, sticky_measured) = measured;
+        for (dom, _) in measured_list {
             out.push(dom);
         }
         if !sticky_measured {
@@ -1807,72 +1785,46 @@ impl TransportManager {
                 .unwrap_or(HEDGED_DIAL_STAGGER);
             let wave_len = prepared.len().min(3);
             let rest = prepared.split_off(wave_len);
-            let mut wave = prepared.into_iter();
             let timeout = self
                 .overrides
                 .connect_timeout_override
                 .unwrap_or_else(|| Duration::from_secs(CF_CONNECT_TIMEOUTS_SECS[0]));
 
-            let mut set = JoinSet::new();
-            if let Some((dom0, host0, port0, tls0, chk0)) = wave.next() {
-                let tm = Arc::clone(self);
-                set.spawn(async move {
-                    let res = tm
-                        .dial_one_cf_ws_candidate(dc, &dom0, tls0, &host0, port0, chk0, timeout)
-                        .await;
-                    (dom0, tls0, res)
-                });
-            }
-
-            let delay = tokio::time::sleep(stagger);
-            tokio::pin!(delay);
-            tokio::select! {
-                _ = &mut delay => {}
-                joined = set.join_next() => {
-                    if let Some(Ok((dom, use_tls, res))) = joined {
-                        match res {
-                            Ok((ws, hh)) => {
-                                self.record_cf_ws_win(dc, &dom, use_tls).await;
-                                return Some((ws, hh));
-                            }
-                            Err(e) => {
-                                if e.is_timeout() {
-                                    timeouts += 1;
-                                    let mut cd = self.cf_ws_cooldowns.lock().await;
-                                    cd.insert((dom.clone(), use_tls), Instant::now() + CF_TIMEOUT_COOLDOWN);
-                                }
-                                self.metrics.log(LogLevel::Debug, "cf_ws", format!("CF WS kws{dc}.{dom} (tls={use_tls}) failed: {e}"));
-                            }
-                        }
+            let timeouts_cell = std::sync::atomic::AtomicUsize::new(0);
+            let winner = race_hedged_wave(
+                prepared.into_iter(),
+                stagger,
+                |(dom, host, port, use_tls, chk)| {
+                    let tm = Arc::clone(self);
+                    async move {
+                        let res = tm
+                            .dial_one_cf_ws_candidate(dc, &dom, use_tls, &host, port, chk, timeout)
+                            .await;
+                        ((dom, use_tls), res)
                     }
-                }
-            }
-            for (dom, host, port, use_tls, chk) in wave {
-                let tm = Arc::clone(self);
-                set.spawn(async move {
-                    let res = tm
-                        .dial_one_cf_ws_candidate(dc, &dom, use_tls, &host, port, chk, timeout)
-                        .await;
-                    (dom, use_tls, res)
-                });
-            }
-            while let Some(joined) = set.join_next().await {
-                let Ok((dom, use_tls, res)) = joined else { continue };
-                match res {
-                    Ok((ws, hh)) => {
-                        set.abort_all();
-                        self.record_cf_ws_win(dc, &dom, use_tls).await;
-                        return Some((ws, hh));
-                    }
-                    Err(e) => {
+                },
+                |(dom, use_tls), e| {
+                    let tm = Arc::clone(self);
+                    let tc = &timeouts_cell;
+                    async move {
                         if e.is_timeout() {
-                            timeouts += 1;
-                            let mut cd = self.cf_ws_cooldowns.lock().await;
-                            cd.insert((dom.clone(), use_tls), Instant::now() + CF_TIMEOUT_COOLDOWN);
+                            tc.fetch_add(1, Ordering::Relaxed);
+                            let now = Instant::now();
+                            let mut cd = tm.cf_ws_cooldowns.lock().await;
+                            if cd.len() >= 128 {
+                                cd.retain(|_, &mut u| now < u);
+                            }
+                            cd.insert((dom.clone(), use_tls), now + CF_TIMEOUT_COOLDOWN);
                         }
-                        self.metrics.log(LogLevel::Debug, "cf_ws", format!("CF WS kws{dc}.{dom} (tls={use_tls}) failed: {e}"));
+                        tm.metrics.log(LogLevel::Debug, "cf_ws", format!("CF WS kws{dc}.{dom} (tls={use_tls}) failed: {e}"));
                     }
-                }
+                },
+            )
+            .await;
+            timeouts += timeouts_cell.load(Ordering::Relaxed);
+            if let Ok(((dom, use_tls), (ws, hh))) = winner {
+                self.record_cf_ws_win(dc, &dom, use_tls).await;
+                return Some((ws, hh));
             }
             prepared = rest;
         }
@@ -1939,52 +1891,57 @@ impl TransportManager {
             };
 
         let host_hdr = format!("kws{dc}.web.telegram.org");
-        for (tier, sni, check_hostname) in [
-            ("direct_ws", host_hdr.as_str(), wss_check_host),
-            ("front_ws", "sprinthost.ru", false),
-        ] {
-            let started = Instant::now();
-            let res = RawWebSocket::connect(
-                self.connector.as_ref(),
-                &self.tls,
-                WsConnectParams {
-                    target_host: &wss_target,
-                    target_port: wss_port,
-                    host_header: &host_hdr,
-                    path: "/apiws",
-                    sni: Some(sni),
-                    secure: wss_secure,
-                    check_hostname,
-                    bypass_mark: self.cfg.bypass_mark,
-                    timeout,
-                },
-            )
-            .await;
-            let lat = started.elapsed().as_millis() as u64;
-            match res {
-                Ok(ws) => {
-                    tokio::spawn(async move { ws.close().await });
-                    items.push(TgProbeItem {
-                        tier: tier.to_string(),
-                        target: format!("{wss_target} ({sni})"),
-                        domain: None,
-                        ok: true,
-                        latency_ms: lat,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    items.push(TgProbeItem {
+        let probe_tier = |tier: &'static str, sni: String, check_hostname: bool| {
+            let wss_target = &wss_target;
+            let host_hdr = &host_hdr;
+            async move {
+                let started = Instant::now();
+                let res = RawWebSocket::connect(
+                    self.connector.as_ref(),
+                    &self.tls,
+                    WsConnectParams {
+                        target_host: wss_target,
+                        target_port: wss_port,
+                        host_header: host_hdr,
+                        path: "/apiws",
+                        sni: Some(sni.as_str()),
+                        secure: wss_secure,
+                        check_hostname,
+                        bypass_mark: self.cfg.bypass_mark,
+                        timeout,
+                    },
+                )
+                .await;
+                let lat = started.elapsed().as_millis() as u64;
+                match res {
+                    Ok(ws) => {
+                        tokio::spawn(async move { ws.close().await });
+                        TgProbeItem {
+                            tier: tier.to_string(),
+                            target: format!("{wss_target} ({sni})"),
+                            domain: None,
+                            ok: true,
+                            latency_ms: lat,
+                            error: None,
+                        }
+                    }
+                    Err(e) => TgProbeItem {
                         tier: tier.to_string(),
                         target: format!("{wss_target} ({sni})"),
                         domain: None,
                         ok: false,
                         latency_ms: lat,
                         error: Some(e.to_string()),
-                    });
+                    },
                 }
             }
-        }
+        };
+        let (direct_item, front_item) = tokio::join!(
+            probe_tier("direct_ws", host_hdr.clone(), wss_check_host),
+            probe_tier("front_ws", "sprinthost.ru".to_string(), false),
+        );
+        items.push(direct_item);
+        items.push(front_item);
 
         // Probe user domains first, then up to 8 built-in balancer domains concurrently.
         let mut cf_candidates = coerce_domain_list(&self.cfg.cf_proxy_domain);
@@ -2209,6 +2166,57 @@ impl TransportManager {
             }
         }
     }
+}
+
+/// Races item 0 up to `stagger` before launching the remaining candidates in parallel.
+async fn race_hedged_wave<C, K, R, OutErr, DialFn, DialFut, ErrFn, ErrFut>(
+    mut items: impl Iterator<Item = C>,
+    stagger: Duration,
+    dial: DialFn,
+    on_err: ErrFn,
+) -> std::result::Result<(K, R), Option<OutErr>>
+where
+    K: Send + 'static,
+    R: Send + 'static,
+    DialFn: Fn(C) -> DialFut,
+    DialFut: std::future::Future<Output = (K, Result<R>)> + Send + 'static,
+    ErrFn: Fn(K, TgProxyError) -> ErrFut,
+    ErrFut: std::future::Future<Output = OutErr>,
+{
+    let mut set = JoinSet::new();
+    if let Some(first) = items.next() {
+        set.spawn(dial(first));
+    }
+
+    let mut last_err: Option<OutErr> = None;
+    let delay = tokio::time::sleep(stagger);
+    tokio::pin!(delay);
+    tokio::select! {
+        _ = &mut delay => {}
+        joined = set.join_next() => {
+            if let Some(Ok((key, res))) = joined {
+                match res {
+                    Ok(val) => return Ok((key, val)),
+                    Err(e) => last_err = Some(on_err(key, e).await),
+                }
+            }
+        }
+    }
+
+    for item in items {
+        set.spawn(dial(item));
+    }
+    while let Some(joined) = set.join_next().await {
+        let Ok((key, res)) = joined else { continue };
+        match res {
+            Ok(val) => {
+                set.abort_all();
+                return Ok((key, val));
+            }
+            Err(e) => last_err = Some(on_err(key, e).await),
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(test)]
@@ -2791,5 +2799,28 @@ mod tests {
         pinned_tm.record_cf_domain_rtt("pinned.co.uk", Duration::from_millis(300));
         let pinned_order = pinned_tm.get_cf_domains_for_dc(2).await;
         assert_eq!(pinned_order.first().map(String::as_str), Some("pinned.co.uk"));
+    }
+
+    #[tokio::test]
+    async fn test_cf_plain_ws_win_does_not_disable_cf_h2() {
+        let tm = TransportManager::new(
+            TgProxyConfig {
+                cf_proxy_domain: "solo.co.uk".to_string(),
+                fallback_cfproxy: true,
+                ..TgProxyConfig::default()
+            },
+            TgProxyRuntimeOverrides::default(),
+            Arc::new(crate::platform::Socket2OutboundConnector::default()),
+            TlsContexts::new(&[]).unwrap(),
+            Arc::new(TgProxyMetrics::new(16)),
+        );
+        assert!(tm.should_try_cf_h2(true, false));
+
+        // Even if a plain port-80 CF WS race finishes first, CF H2 must stay enabled.
+        tm.record_cf_ws_win(2, "solo.co.uk", false).await;
+        assert!(!tm.cf_prefers_tls());
+        assert!(tm.should_try_cf_h2(true, false));
+        assert!(!tm.should_try_cf_h2(false, false));
+        assert!(!tm.should_try_cf_h2(true, true));
     }
 }

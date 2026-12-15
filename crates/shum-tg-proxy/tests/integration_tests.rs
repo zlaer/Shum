@@ -2272,3 +2272,164 @@ async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
     c1.cancel();
     c2.cancel();
 }
+
+#[tokio::test]
+async fn test_cf_h2_hol_bypass_flushes_ready_reply_when_head_seq_stalls() {
+    let cert = generate_test_cert(&["kws2.hol.co.uk"]);
+    let mut cfg_h2 = (*cert.server_cfg_h2).clone();
+    cfg_h2.alpn_protocols = vec![b"h2".to_vec()];
+    let h2_acc = TlsAcceptor::from(Arc::new(cfg_h2));
+
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    {
+        let c_bg = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = c_bg.cancelled() => break,
+                    res = l.accept() => {
+                        let Ok((tcp, _)) = res else { break };
+                        let acc = h2_acc.clone();
+                        tokio::spawn(async move {
+                            let Ok(tls) = acc.accept(tcp).await else { return };
+                            let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+                            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                                let method = req.method().clone();
+                                let mut bs = req.into_body();
+                                let mut body = Vec::new();
+                                while let Some(Ok(c)) = bs.data().await {
+                                    let _ = bs.flow_control().release_capacity(c.len());
+                                    body.extend_from_slice(&c);
+                                }
+                                if method == http::Method::HEAD {
+                                    let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                                    let _ = respond.send_response(resp, true);
+                                    continue;
+                                }
+                                tokio::spawn(async move {
+                                    // Stall p0 (and any replay of p0) for 2.4s so REORDER_HOL_BYPASS_TIMEOUT (1.5s) flushes p1 first.
+                                    if body.starts_with(b"HOLKEY00") {
+                                        tokio::time::sleep(Duration::from_millis(2400)).await;
+                                    }
+                                    let resp = Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/octet-stream")
+                                        .body(())
+                                        .unwrap();
+                                    if let Ok(mut send) = respond.send_response(resp, false) {
+                                        let _ = send.send_data(Bytes::from(body), true);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    struct HolConnector(SocketAddr);
+    impl OutboundConnector for HolConnector {
+        fn connect<'a>(
+            &'a self,
+            _addr: SocketAddr,
+            _bypass_mark: u32,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>> {
+            Box::pin(TcpStream::connect(self.0))
+        }
+        fn connect_host<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _bypass_mark: u32,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>> {
+            Box::pin(TcpStream::connect(self.0))
+        }
+    }
+
+    let metrics = Arc::new(TgProxyMetrics::new(32));
+    let cfg = TgProxyConfig {
+        cf_proxy_domain: "hol.co.uk".to_string(),
+        fallback_cfproxy: false,
+        tcp_fallback: false,
+        ..TgProxyConfig::default()
+    };
+    let ov = TgProxyRuntimeOverrides {
+        custom_ca_pem: cert.ca_pem.clone(),
+        cf_h2_endpoint: Some(format!("https://127.0.0.1:{}", addr.port())),
+        ..TgProxyRuntimeOverrides::default()
+    };
+    let tm = shum_tg_proxy::transport::TransportManager::new(
+        cfg,
+        ov,
+        Arc::new(HolConnector(addr)),
+        shum_tg_proxy::TlsContexts::new(&cert.ca_pem).unwrap(),
+        metrics.clone(),
+    );
+    tm.spawn_h2_pool_warm(2, 1);
+    for _ in 0..40 {
+        if !tm.cached_h2_lanes(2, 1).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tm.note_ws_session_end(true, false, Duration::from_millis(120), true, &metrics)
+        .await;
+
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let mut stream = TcpStream::connect(srv_addr).await.unwrap();
+    let (server_stream, _) = srv_listener.accept().await.unwrap();
+
+    let mut p0 = vec![0xAAu8; 24];
+    p0[0..8].copy_from_slice(b"HOLKEY00");
+    let mut p1 = vec![0xBBu8; 24];
+    p1[0..8].copy_from_slice(b"HOLKEY01");
+    let mut wire = encode_intermediate(&p0, false);
+    wire.extend_from_slice(&encode_intermediate(&p1, false));
+    stream.write_all(&wire).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let ctx = shum_tg_proxy::bridge::ClientBridgeContext {
+        stream: server_stream,
+        initial_plain: Vec::new(),
+        proto_tag: shum_tg_proxy::mtproto::ProtoTag::Intermediate,
+        dc: shum_tg_proxy::mtproto::DecodedDc {
+            dc_id: 2,
+            is_media: true,
+            is_test_dc: false,
+        },
+        orig_dst: None,
+        clt_dec: None,
+        clt_enc: None,
+    };
+    let bridge_task = tokio::spawn(async move {
+        shum_tg_proxy::bridge::dispatch_and_bridge(tm, metrics, ctx).await
+    });
+
+    // First reply delivered must be p1 (~1.5s, before p0 finishes at 2.4s).
+    let t0 = std::time::Instant::now();
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_millis(2200), stream.read_exact(&mut len_buf))
+        .await
+        .expect("p1 must flush before p0's 2.4s stall finishes")
+        .unwrap();
+    let len1 = (u32::from_le_bytes(len_buf) & 0x7FFF_FFFF) as usize;
+    let mut got1 = vec![0u8; len1];
+    stream.read_exact(&mut got1).await.unwrap();
+    assert_eq!(got1, p1);
+    assert!(t0.elapsed() >= Duration::from_millis(1300));
+
+    // Delayed p0 must still arrive right after it completes at 2.4s.
+    stream.read_exact(&mut len_buf).await.unwrap();
+    let len0 = (u32::from_le_bytes(len_buf) & 0x7FFF_FFFF) as usize;
+    let mut got0 = vec![0u8; len0];
+    stream.read_exact(&mut got0).await.unwrap();
+    assert_eq!(got0, p0);
+
+    let _ = stream.shutdown().await;
+    bridge_task.await.unwrap().unwrap();
+    cancel.cancel();
+}

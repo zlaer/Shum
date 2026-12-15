@@ -14,7 +14,7 @@ if (-not $Version) {
     $Version = (Get-Content -LiteralPath (Join-Path $RepoRoot "VERSION") -Raw).Trim()
 }
 $ArchFamily = if ($Arch -like "aarch64*") { "aarch64" } elseif ($Arch -like "x86_64*") { "x86_64" } elseif ($Arch -like "arm*") { "armv7" } else { throw "Unsupported Arch: $Arch" }
-& (Join-Path $PSScriptRoot "build-rust.ps1") -Target $Target -ArchFamily $ArchFamily -Profile release -Linker $Linker
+& (Join-Path $PSScriptRoot "build-rust.ps1") -Target $Target -ArchFamily $ArchFamily -Profile release -Linker $Linker -SkipHost
 if ($LASTEXITCODE -ne 0) { throw "Rust build failed" }
 $dist = Join-Path $RepoRoot "dist\$ArchFamily"
 python (Join-Path $PSScriptRoot "build-nfqws2.py") --target $NfqwsTarget --out-dir $dist
@@ -52,9 +52,9 @@ Copy-Item -LiteralPath (Join-Path $luciRoot "libexec\rpcd\luci.shum") -Destinati
 $env:SOURCE_DATE_EPOCH = if ($env:SOURCE_DATE_EPOCH) { $env:SOURCE_DATE_EPOCH } else { "1700000000" }
 $ipk = Join-Path $dist "shum-$Version-$Arch.ipk"
 $luciIpk = Join-Path $dist "luci-app-shum-$Version-$Arch.ipk"
-python (Join-Path $PSScriptRoot "pack-ipk.py") --root $stage --output $ipk --name shum --version $Version --arch $Arch
+python (Join-Path $PSScriptRoot "pack-ipk.py") --root $stage --output $ipk --name shum --version $Version --arch $Arch --depends nftables --depends kmod-nft-queue --depends kmod-nft-nat
 if ($LASTEXITCODE -ne 0) { throw "IPK packaging failed" }
-python (Join-Path $PSScriptRoot "pack-ipk.py") --root $luciStage --output $luciIpk --name luci-app-shum --version $Version --arch all --description "LuCI control panel for Shum"
+python (Join-Path $PSScriptRoot "pack-ipk.py") --root $luciStage --output $luciIpk --name luci-app-shum --version $Version --arch all --description "LuCI control panel for Shum" --depends shum --depends luci-base --depends rpcd-mod-ucode --depends ucode
 if ($LASTEXITCODE -ne 0) { throw "LuCI IPK packaging failed" }
 
 $apkCommand = if ($ApkTool) { $ApkTool } else { (Get-Command apk -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }

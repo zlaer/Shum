@@ -1,8 +1,8 @@
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as StdCommand, Stdio};
-use std::sync::Arc;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use shum_core::{GameFilterMode, ListManager, PathLayout, PresetCatalog, PresetCompiler, ShumConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
+use tokio::process::{Child, Command};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 
-use crate::{atomic_write, validate_config};
+use crate::{atomic_write, atomic_write_nosync, nfqueue_ready, validate_config};
 
 pub const TEST_PROBE_MARK: u32 = 0x1000_0000;
 const TEST_PROBE_MARK_ALT: u32 = 0x2000_0000;
@@ -123,7 +124,7 @@ pub fn parse_extra_target(raw: &str) -> Result<ProbeTargetSpec> {
 }
 
 pub async fn probe_default_targets_async(timeout_ms: u64) -> Result<(usize, usize)> {
-    let connector = Arc::new(make_tls_connector()?);
+    let connector = shared_tls_connector()?;
     let targets = default_targets();
     let total = targets.len();
     let timeout = Duration::from_millis(timeout_ms.max(1000));
@@ -252,6 +253,7 @@ pub fn build_isolated_test_config(base: &ShumConfig, preset_id: &str, test_qnum:
     cfg.zapret.preset = preset_id.to_string();
     cfg.zapret.qnum = test_qnum;
     cfg.zapret.game_filter = GameFilterMode::Disabled;
+    cfg.zapret.auto_hostlist = false;
     cfg.tg_proxy.transparent_enabled = false;
     cfg.tg_proxy.explicit_enabled = false;
     cfg
@@ -334,19 +336,23 @@ fn cleanup_test_nft() {
 struct ChildGuard(Option<Child>);
 
 impl ChildGuard {
-    fn kill_and_wait(&mut self) {
+    async fn shutdown(mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.kill_and_wait();
+        if let Some(mut child) = self.0.take() {
+            let _ = child.start_kill();
+        }
     }
 }
+
+static SHARED_TLS_CONNECTOR: OnceLock<Arc<TlsConnector>> = OnceLock::new();
 
 fn make_tls_connector() -> Result<TlsConnector> {
     let mut roots = RootCertStore::empty();
@@ -358,6 +364,14 @@ fn make_tls_connector() -> Result<TlsConnector> {
         .with_no_client_auth();
     tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsConnector::from(Arc::new(tls_cfg)))
+}
+
+fn shared_tls_connector() -> Result<Arc<TlsConnector>> {
+    if let Some(cached) = SHARED_TLS_CONNECTOR.get() {
+        return Ok(cached.clone());
+    }
+    let created = Arc::new(make_tls_connector()?);
+    Ok(SHARED_TLS_CONNECTOR.get_or_init(|| created).clone())
 }
 
 async fn resolve_v4_or_any(host: &str) -> Result<SocketAddr> {
@@ -406,6 +420,52 @@ fn parse_status_code(head: &str) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
+#[inline(never)]
+async fn read_watch_cdn_response(
+    tls: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+) -> Result<(u16, String)> {
+    // Stream watch HTML in a bounded rolling window (YouTube embeds CDN URLs ~860KB+ in).
+    let mut chunk = vec![0u8; 32_768];
+    let mut head = String::new();
+    let mut rolling = String::new();
+    let mut total = 0usize;
+    while total < 2_097_152 {
+        match tls.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                let piece = String::from_utf8_lossy(&chunk[..n]);
+                if head.len() < 4096 {
+                    let need = (4096 - head.len()).min(piece.len());
+                    head.push_str(&piece[..need]);
+                }
+                rolling.push_str(&piece);
+                if let Some(cdn) = extract_googlevideo_host(&rolling) {
+                    let status_line = head.lines().next().unwrap_or("HTTP/1.1 200 OK");
+                    let code = parse_status_code(status_line).unwrap_or(200);
+                    return Ok((code, format!("https://{cdn}")));
+                }
+                if rolling.len() > 256 {
+                    let keep_from = rolling.len() - 256;
+                    let aligned = rolling
+                        .char_indices()
+                        .find(|(i, _)| *i >= keep_from)
+                        .map(|(i, _)| i)
+                        .unwrap_or(rolling.len());
+                    rolling.drain(..aligned);
+                }
+            }
+            Err(e) if !head.is_empty() => {
+                let _ = e;
+                break;
+            }
+            Err(e) => return Err(e).context("HTTP read failed"),
+        }
+    }
+    let code = parse_status_code(&head).context("missing HTTP status line")?;
+    Ok((code, head))
+}
+
 async fn probe_https(
     connector: &TlsConnector,
     target: &ProbeTargetSpec,
@@ -428,58 +488,19 @@ async fn probe_https(
             target.path, target.host
         );
         tls.write_all(req.as_bytes()).await.context("HTTP write failed")?;
-        let is_watch = target.path.starts_with("/watch");
-        if is_watch {
-            // Stream watch HTML in a bounded rolling window (YouTube embeds CDN URLs ~860KB+ in).
-            let mut chunk = [0u8; 32_768];
-            let mut head = String::new();
-            let mut rolling = String::new();
-            let mut total = 0usize;
-            while total < 2_097_152 {
-                match tls.read(&mut chunk).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        total += n;
-                        let piece = String::from_utf8_lossy(&chunk[..n]);
-                        if head.len() < 4096 {
-                            let need = (4096 - head.len()).min(piece.len());
-                            head.push_str(&piece[..need]);
-                        }
-                        rolling.push_str(&piece);
-                        if let Some(cdn) = extract_googlevideo_host(&rolling) {
-                            let status_line = head.lines().next().unwrap_or("HTTP/1.1 200 OK");
-                            let code = parse_status_code(status_line).unwrap_or(200);
-                            return Ok::<(u16, String), anyhow::Error>((code, format!("https://{cdn}")));
-                        }
-                        if rolling.len() > 256 {
-                            let keep_from = rolling.len() - 256;
-                            let aligned = rolling
-                                .char_indices()
-                                .find(|(i, _)| *i >= keep_from)
-                                .map(|(i, _)| i)
-                                .unwrap_or(rolling.len());
-                            rolling.drain(..aligned);
-                        }
-                    }
-                    Err(e) if !head.is_empty() => {
-                        let _ = e;
-                        break;
-                    }
-                    Err(e) => return Err(e).context("HTTP read failed"),
-                }
-            }
-            let code = parse_status_code(&head).context("missing HTTP status line")?;
-            return Ok::<(u16, String), anyhow::Error>((code, head));
+        if target.path.starts_with("/watch") {
+            return read_watch_cdn_response(&mut tls).await;
         }
 
-        let mut buf = vec![0u8; 4096];
+        let mut buf = [0u8; 4096];
         let mut total = 0usize;
         while total < buf.len() {
             match tls.read(&mut buf[total..]).await {
                 Ok(0) => break,
                 Ok(n) => {
+                    let scan_from = total.saturating_sub(3);
                     total += n;
-                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    if buf[scan_from..total].windows(4).any(|w| w == b"\r\n\r\n") {
                         break;
                     }
                 }
@@ -490,9 +511,13 @@ async fn probe_https(
                 Err(e) => return Err(e).context("HTTP read failed"),
             }
         }
-        let text = String::from_utf8_lossy(&buf[..total]).into_owned();
-        let code = parse_status_code(&text).context("missing HTTP status line")?;
-        Ok::<(u16, String), anyhow::Error>((code, text))
+        let line_end = buf[..total]
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .unwrap_or(total);
+        let status_line = std::str::from_utf8(&buf[..line_end]).unwrap_or("");
+        let code = parse_status_code(status_line).context("missing HTTP status line")?;
+        Ok::<(u16, String), anyhow::Error>((code, String::new()))
     })
     .await;
 
@@ -549,19 +574,13 @@ async fn probe_https(
     }
 }
 
-fn wait_for_nfqueue(qnum: u16, timeout: Duration) -> bool {
+async fn wait_for_nfqueue_async(qnum: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
-    let needle = qnum.to_string();
     while Instant::now() < deadline {
-        if let Ok(text) = fs::read_to_string("/proc/net/netfilter/nfnetlink_queue") {
-            if text
-                .lines()
-                .any(|line| line.split_whitespace().next() == Some(needle.as_str()))
-            {
-                return true;
-            }
+        if nfqueue_ready(qnum) {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     false
 }
@@ -569,35 +588,33 @@ fn wait_for_nfqueue(qnum: u16, timeout: Duration) -> bool {
 fn write_state(path: Option<&Path>, report: &TestRunReport) {
     if let Some(p) = path {
         if let Ok(bytes) = serde_json::to_vec(report) {
-            let _ = atomic_write(p, &bytes);
+            let _ = atomic_write_nosync(p, &bytes);
         }
     }
 }
 
-fn spawn_nfqws2(bin: &Path, conf_path: &Path, qnum: u16) -> Result<ChildGuard> {
+async fn spawn_nfqws2_async(bin: &Path, conf_path: &Path, qnum: u16) -> Result<ChildGuard> {
     let conf_arg = format!("@{}", conf_path.display());
-    let mut command = StdCommand::new(bin);
+    let mut command = Command::new(bin);
     command
         .arg(&conf_arg)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
     let child = command
         .spawn()
         .with_context(|| format!("spawning {}", bin.display()))?;
     let mut guard = ChildGuard(Some(child));
-    if !wait_for_nfqueue(qnum, Duration::from_millis(1500)) {
+    if !wait_for_nfqueue_async(qnum, Duration::from_millis(1500)).await {
         if let Some(ch) = guard.0.as_mut() {
             if let Ok(Some(st)) = ch.try_wait() {
                 anyhow::bail!("nfqws2 exited prematurely with {st}");
@@ -680,11 +697,11 @@ async fn run_single_preset_worker(
         match PresetCompiler::compile(&tcfg, layout) {
             Ok(plan) => {
                 let conf_path = worker_dir.join("nfqws2.conf");
-                if let Err(e) = atomic_write(&conf_path, plan.conf_content.as_bytes()) {
+                if let Err(e) = atomic_write_nosync(&conf_path, plan.conf_content.as_bytes()) {
                     preset_err = Some(e.to_string());
                 } else {
-                    match spawn_nfqws2(&opts.nfqws2_bin, &conf_path, worker_qnum) {
-                        Ok(_proc_guard) => {
+                    match spawn_nfqws2_async(&opts.nfqws2_bin, &conf_path, worker_qnum).await {
+                        Ok(proc_guard) => {
                             let mut set = JoinSet::new();
                             for (idx, (tgt, addr)) in
                                 targets.iter().zip(resolved_addrs.iter()).enumerate()
@@ -705,6 +722,7 @@ async fn run_single_preset_worker(
                                     ordered[idx] = Some(r);
                                 }
                             }
+                            proc_guard.shutdown().await;
                             for item in ordered.into_iter().flatten() {
                                 target_results.push(item);
                             }
@@ -752,16 +770,21 @@ async fn discover_live_cdn(
 ) -> Option<String> {
     let worker_dir = opts.test_run_dir.join("worker-0");
     let _ = fs::create_dir_all(&worker_dir);
+    let mut tried = Vec::with_capacity(4);
     for preset_id in [cfg.zapret.preset.as_str(), "alt12", "general", "alt11"] {
+        if tried.contains(&preset_id) {
+            continue;
+        }
+        tried.push(preset_id);
         let tcfg = build_isolated_test_config(cfg, preset_id, test_qnum, &worker_dir);
         let Ok(plan) = PresetCompiler::compile(&tcfg, layout_base) else {
             continue;
         };
         let conf_path = worker_dir.join("nfqws2.conf");
-        if atomic_write(&conf_path, plan.conf_content.as_bytes()).is_err() {
+        if atomic_write_nosync(&conf_path, plan.conf_content.as_bytes()).is_err() {
             continue;
         }
-        let Ok(_proc) = spawn_nfqws2(&opts.nfqws2_bin, &conf_path, test_qnum) else {
+        let Ok(proc_guard) = spawn_nfqws2_async(&opts.nfqws2_bin, &conf_path, test_qnum).await else {
             continue;
         };
         let watch_target = ProbeTargetSpec {
@@ -773,6 +796,7 @@ async fn discover_live_cdn(
         let (res, body) =
             probe_https(connector, &watch_target, None, probe_mark, Duration::from_millis(4500))
                 .await;
+        proc_guard.shutdown().await;
         if res.ok {
             if let Some(html) = body {
                 if let Some(cdn) = extract_googlevideo_host(&html) {
@@ -814,9 +838,10 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
     let _nft_guard = NftGuard::install(&nft_rules, &opts.test_run_dir.join("shum_test.nft"))?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_count.max(1))
         .enable_all()
         .build()?;
-    let connector = Arc::new(make_tls_connector()?);
+    let connector = shared_tls_connector()?;
     let mut targets = default_targets();
     for raw in &opts.extra_targets {
         let extra = parse_extra_target(raw)?;
@@ -881,7 +906,7 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
         }
 
         let probe_timeout = Duration::from_millis(opts.timeout_ms.max(1000));
-        let mut results: Vec<PresetTestResult> = Vec::with_capacity(presets.len());
+        report.results.reserve(presets.len());
 
         report.current_preset = Some(
             presets
@@ -940,15 +965,13 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
         drop(tx);
 
         while let Some(res) = rx.recv().await {
-            results.push(res);
-            let mut sorted = results.clone();
-            let top3 = rank_results(&mut sorted, &cfg.zapret.preset);
-            report.completed = results.len();
-            let done_ids: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+            report.results.push(res);
+            let top3 = rank_results(&mut report.results, &cfg.zapret.preset);
+            report.completed = report.results.len();
             let remaining: Vec<&str> = presets
                 .iter()
                 .map(|p| p.id)
-                .filter(|id| !done_ids.contains(id))
+                .filter(|id| !report.results.iter().any(|r| r.id == *id))
                 .take(worker_count)
                 .collect();
             report.current_preset = if remaining.is_empty() {
@@ -956,7 +979,6 @@ pub fn run_test_presets(cfg: &ShumConfig, opts: &TestPresetsOptions) -> Result<T
             } else {
                 Some(remaining.join(", "))
             };
-            report.results = sorted;
             report.top3 = top3;
             write_state(opts.state_file.as_deref(), &report);
         }

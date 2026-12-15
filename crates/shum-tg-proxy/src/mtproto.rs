@@ -183,8 +183,8 @@ pub fn decode_client_dc_idx(dc_idx: i16, force_test_dc: bool) -> DecodedDc {
     }
     DecodedDc {
         dc_id: 0,
-        // The sign still distinguishes media-only sessions on most clients.
-        is_media: dc_idx < 0,
+        // Unrecognized padding bytes in [60..62] are random; never flip a coin into stateless CF H2.
+        is_media: false,
         is_test_dc: force_test_dc,
     }
 }
@@ -935,15 +935,15 @@ mod tests {
         assert_eq!(decode_client_dc_idx(-10004, false).dc_id, 4);
         assert!(decode_client_dc_idx(-10004, false).is_test_dc);
 
-        // Rejected values degrade to "resolve from the destination IP", while
-        // the sign still marks media-only sessions.
+        // Rejected values resolve from the destination IP and stay non-media so
+        // random padding never sends control connections to stateless CF H2.
         let bogus = decode_client_dc_idx(2049, false);
         assert_eq!(bogus.dc_id, 0);
         assert!(!bogus.is_media);
         assert!(!bogus.is_test_dc);
-        let bogus_media = decode_client_dc_idx(-1460, false);
-        assert_eq!(bogus_media.dc_id, 0);
-        assert!(bogus_media.is_media);
+        let bogus_neg = decode_client_dc_idx(-1460, false);
+        assert_eq!(bogus_neg.dc_id, 0);
+        assert!(!bogus_neg.is_media);
     }
 
     #[test]

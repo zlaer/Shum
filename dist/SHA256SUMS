@@ -1,7 +1,7 @@
-91aedc61b318b4f081e29eb01458c814fd40b0e7830c37c29d3ae7b0bb56d4e4  aarch64/shum-0.4.3-aarch64_cortex-a53.ipk
-844f663dfdf383a34f1a9fa4e1862d3e2a4e59e1dcdad83f5e690bbadb33c143  aarch64/luci-app-shum-0.4.3-aarch64_cortex-a53.ipk
-a490bbfbb9ed9ec8b21a9a6e21a71c8c117c4aff7c83aab9eefcf02f80798341  aarch64/shum-0.4.3-aarch64_cortex-a53.apk
-83b08587cd87c46719c2dc02dc86ea343a2de6f0d7fa32847f4d53d30b4bed15  aarch64/luci-app-shum-0.4.3-all.apk
-0cedd24f94146f06d9254cde796a02dc5912907862dce4282d32d2ff5418cd1d  aarch64/shumd
+0ece3f6698c459e9918fe0a8f748a9dc46d9e079724b77158625c881e393bce1  aarch64/shum-0.5.0-aarch64_cortex-a53.ipk
+42f376a0d87f3cbee52c50e2d665d8b4ee3c2e1e312e1bc8efc2c63ca2f7229d  aarch64/luci-app-shum-0.5.0-aarch64_cortex-a53.ipk
+f2e2c56087919b686bd27d02104f626c7d04415874534aa7824f46f40bd33527  aarch64/shum-0.5.0-aarch64_cortex-a53.apk
+05e499ee49bea0483671c1c06bb4fe23132d5649c0c1d8b1b1965a2013e28f2e  aarch64/luci-app-shum-0.5.0-all.apk
+f44db10e91cdb5739ddfe6721480f51ea04c60c13cbdb723c37de7929e2838d1  aarch64/shumd
 3e0cf4cc7726884c708cee8deef0daf274a3925c63bd2e90cb214581e432a875  aarch64/shumctl
 c9da8aa740ece623ee1a564ede7934aa813fca36cf90eafd0c9b6b4d2091b7bf  aarch64/nfqws2

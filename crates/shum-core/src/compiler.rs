@@ -286,9 +286,31 @@ impl<'a> PlanBuilder<'a> {
         format!("{flag}={}", fmt_path(&path))
     }
 
-    fn hostlist_gen(&mut self, prof: &mut Vec<String>) {
+    fn hostlist_gen_with_auto(&mut self, prof: &mut Vec<String>, enable_auto_writer: bool) {
         prof.push(self.list_arg("--hostlist", "list-general.txt"));
         prof.push(self.list_arg("--hostlist", "list-general-user.txt"));
+        if self.cfg.zapret.auto_hostlist {
+            let persist_auto = self.layout.lists_dir.join("list-auto.txt");
+            if !self.used_lists.contains(&persist_auto) {
+                self.used_lists.push(persist_auto);
+            }
+            let live_auto = self.layout.run_dir.join("list-auto.txt");
+            if enable_auto_writer {
+                prof.push(format!("--hostlist-auto={}", fmt_path(&live_auto)));
+                prof.push(format!(
+                    "--hostlist-auto-fail-threshold={}",
+                    self.cfg.zapret.auto_hostlist_fail_threshold
+                ));
+                prof.push(format!(
+                    "--hostlist-auto-fail-time={}",
+                    self.cfg.zapret.auto_hostlist_fail_time
+                ));
+            } else {
+                prof.push(format!("--hostlist={}", fmt_path(&live_auto)));
+            }
+        } else {
+            prof.push(self.list_arg("--hostlist", "list-auto.txt"));
+        }
         // Built-in workerless Telegram transport SNIs (`WsPool` fronting SNI `sprinthost.ru`
         // and `CfH2`/`CfWs` `*.co.uk` domains) so `shum-tg-proxy` outbound TLS/HTTP traffic
         // queued via `local_out` is desynced by `nfqws2` out-of-the-box without editing lists.
@@ -324,7 +346,7 @@ impl<'a> PlanBuilder<'a> {
         } else {
             p.push("--filter-udp=443".to_string());
         }
-        self.hostlist_gen(&mut p);
+        self.hostlist_gen_with_auto(&mut p, false);
         self.exclude_all(&mut p);
         self.exclude_quic_google(&mut p);
         let blob = self.use_blob("b_quic_google");
@@ -391,7 +413,7 @@ impl<'a> PlanBuilder<'a> {
 
     fn tcp_p5_header(&mut self) -> Vec<String> {
         let mut p = vec!["--filter-tcp=80,443".to_string()];
-        self.hostlist_gen(&mut p);
+        self.hostlist_gen_with_auto(&mut p, true);
         self.exclude_all(&mut p);
         p
     }
@@ -515,22 +537,24 @@ fn emit_fake_tls(
 }
 
 fn emit_fake_inner(b: &mut PlanBuilder<'_>, p: &mut Vec<String>, args: FakeArgs<'_>) {
+    use std::fmt::Write;
     let blob_ref = b.use_blob(args.blob);
-    let mut act = format!("--lua-desync=fake:blob={blob_ref}");
+    let mut act = String::with_capacity(64);
+    let _ = write!(act, "--lua-desync=fake:blob={blob_ref}");
     if let Some(tm) = args.tls_mod {
-        act.push_str(&format!(":tls_mod={tm}"));
+        let _ = write!(act, ":tls_mod={tm}");
     }
     if let Some(r) = args.repeats {
-        act.push_str(&format!(":repeats={r}"));
+        let _ = write!(act, ":repeats={r}");
     }
     if !args.fooling.is_empty() {
-        act.push_str(&format!(":{}", args.fooling));
+        let _ = write!(act, ":{}", args.fooling);
     }
     if args.ip_id_zero {
         act.push_str(":ip_id=zero");
     }
     if let Some(lp) = args.lua_payload {
-        act.push_str(&format!(":payload={lp}"));
+        let _ = write!(act, ":payload={lp}");
     }
     p.push(act);
 }
@@ -1511,12 +1535,12 @@ fn dedup_consecutive_payload(tokens: Vec<String>) -> Vec<String> {
     out
 }
 
-fn fmt_path(p: &std::path::Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
+fn fmt_path(p: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    crate::assets::normalize_slash_path(p)
 }
 
 fn render_conf(args: &[String]) -> String {
-    let mut lines = Vec::with_capacity(args.len());
+    let mut out = String::with_capacity(args.iter().map(|a| a.len() + 3).sum());
     for arg in args {
         if arg.chars().any(|c| {
             c.is_whitespace()
@@ -1544,14 +1568,20 @@ fn render_conf(args: &[String]) -> String {
                         | '"'
                 )
         }) {
-            let escaped = arg.replace('\'', "'\\''");
-            lines.push(format!("'{escaped}'"));
+            out.push('\'');
+            for ch in arg.chars() {
+                if ch == '\'' {
+                    out.push_str("'\\''");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('\'');
         } else {
-            lines.push(arg.clone());
+            out.push_str(arg);
         }
+        out.push('\n');
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
     out
 }
 

@@ -13,10 +13,11 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('shum').catch(function() { return {}; }),
-			callTestStatus().catch(function() { return null; })
+			callTestStatus().catch(function() { return null; }),
+			callTgTestStatus().catch(function() { return null; })
 		]).then(function(values) {
 			const preset = uci.get('shum', 'zapret', 'preset') || 'general';
-			return { currentPreset: String(preset), state: values[1] };
+			return { currentPreset: String(preset), state: values[1], tgState: values[2] };
 		});
 	},
 
@@ -67,6 +68,8 @@ return view.extend({
 		const allCard = E('section', { 'class': 'shum-card', style: 'display: none; margin-bottom: 1.25rem;' });
 
 		let lastState = data && data.state;
+		let lastRenderSig = '';
+		let rootWrap = null;
 
 		function waitUntilRunning(remaining) {
 			return callStatus().then(function(st) {
@@ -254,8 +257,14 @@ return view.extend({
 				progressTrack.style.display = 'none';
 			}
 
-			renderTop3(st.top3 || []);
-			renderAllTable(st.results || []);
+			const top3 = st.top3 || [];
+			const results = st.results || [];
+			const sig = activePreset + '|' + state + '|' + completed + '|' + top3.length + '|' + results.length;
+			if (sig !== lastRenderSig) {
+				lastRenderSig = sig;
+				renderTop3(top3);
+				renderAllTable(results);
+			}
 		}
 
 		function stopPolling() {
@@ -268,6 +277,10 @@ return view.extend({
 		function pollTest(remaining) {
 			stopPolling();
 			pollTimer = setTimeout(function() {
+				if (typeof document !== 'undefined' && rootWrap && rootWrap.isConnected === false) {
+					stopPolling();
+					return;
+				}
 				callTestStatus().then(function(st) {
 					renderState(st);
 					const active = Boolean(st && (st.running || st.state === 'running' || st.state === 'starting'));
@@ -426,6 +439,11 @@ return view.extend({
 		function pollTg(remaining) {
 			if (tgPollTimer) clearTimeout(tgPollTimer);
 			tgPollTimer = setTimeout(function() {
+				if (typeof document !== 'undefined' && rootWrap && rootWrap.isConnected === false) {
+					clearTimeout(tgPollTimer);
+					tgPollTimer = null;
+					return;
+				}
 				callTgTestStatus().then(function(st) {
 					renderTgReport(st);
 					if (st && st.running && remaining > 0) pollTg(remaining - 1);
@@ -464,7 +482,13 @@ return view.extend({
 			tgResultsWrap
 		]);
 
-		return E('div', { 'class': 'cbi-map shum-tester-wrap' }, [
+		if (data && data.tgState) {
+			renderTgReport(data.tgState);
+			if (data.tgState.running)
+				pollTg(60);
+		}
+
+		rootWrap = E('div', { 'class': 'cbi-map shum-tester-wrap' }, [
 			styles,
 			E('h2', {}, tr('Preset Auto-Tester')),
 			controlCard,
@@ -473,5 +497,6 @@ return view.extend({
 			allCard,
 			tgCard
 		]);
+		return rootWrap;
 	}
 });

@@ -79,7 +79,7 @@ const HAPPY_EYEBALLS_ADDR_STAGGER: Duration = Duration::from_millis(150);
 #[derive(Debug, Clone)]
 pub struct Socket2OutboundConnector {
     pub buffer_size: usize,
-    dns_cache: Arc<Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>>,
+    dns_cache: Arc<Mutex<HashMap<String, Vec<(u16, Vec<SocketAddr>, Instant)>>>>,
 }
 
 impl Default for Socket2OutboundConnector {
@@ -103,12 +103,17 @@ impl Socket2OutboundConnector {
         let now = Instant::now();
         {
             let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((addrs, expires_at)) = cache.get(&(host.to_string(), port)) {
-                if now < *expires_at {
-                    return Ok((addrs.clone(), true));
+            if let Some(entries) = cache.get(host) {
+                if let Some((_, addrs, expires_at)) = entries.iter().find(|(p, _, _)| *p == port) {
+                    if now < *expires_at {
+                        return Ok((addrs.clone(), true));
+                    }
                 }
             }
-            cache.retain(|_, (_, exp)| now < *exp);
+            cache.retain(|_, entries| {
+                entries.retain(|(_, _, exp)| now < *exp);
+                !entries.is_empty()
+            });
         }
         let mut addrs: Vec<SocketAddr> = lookup_host((host, port)).await?.collect();
         if addrs.is_empty() {
@@ -123,16 +128,25 @@ impl Socket2OutboundConnector {
         if cache.len() >= DNS_CACHE_MAX_ENTRIES {
             cache.clear();
         }
-        cache.insert(
-            (host.to_string(), port),
-            (addrs.clone(), Instant::now() + DNS_CACHE_TTL),
-        );
+        let exp = Instant::now() + DNS_CACHE_TTL;
+        let entries = cache.entry(host.to_string()).or_default();
+        if let Some(slot) = entries.iter_mut().find(|(p, _, _)| *p == port) {
+            slot.1 = addrs.clone();
+            slot.2 = exp;
+        } else {
+            entries.push((port, addrs.clone(), exp));
+        }
         Ok((addrs, false))
     }
 
     fn invalidate_dns(&self, host: &str, port: u16) {
         let mut cache = self.dns_cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.remove(&(host.to_string(), port));
+        if let Some(entries) = cache.get_mut(host) {
+            entries.retain(|(p, _, _)| *p != port);
+            if entries.is_empty() {
+                cache.remove(host);
+            }
+        }
     }
     async fn connect_one(&self, addr: SocketAddr, bypass_mark: u32) -> io::Result<TcpStream> {
         let sock = match addr.ip() {
@@ -182,7 +196,10 @@ impl Socket2OutboundConnector {
             _ = &mut delay => {}
             joined = set.join_next() => {
                 match joined {
-                    Some(Ok(Ok(stream))) => return Ok(stream),
+                    Some(Ok(Ok(stream))) => {
+                        set.abort_all();
+                        return Ok(stream);
+                    }
                     Some(Ok(Err(e))) => last_err = Some(e),
                     _ => {}
                 }

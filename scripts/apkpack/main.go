@@ -40,7 +40,7 @@ func main() {
 		} else if files[i].Mode.IsRegular() {
 			files[i].Mode = 0o644
 			if hasDirPrefix(files[i].Name, "usr/bin/") || hasDirPrefix(files[i].Name, "etc/init.d/") ||
-				hasDirPrefix(files[i].Name, "usr/libexec/rpcd/") {
+				hasDirPrefix(files[i].Name, "etc/hotplug.d/") || hasDirPrefix(files[i].Name, "usr/libexec/rpcd/") {
 				files[i].Mode = 0o755
 			}
 		}

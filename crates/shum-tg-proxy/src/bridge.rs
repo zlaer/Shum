@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use shum_core::MediaBoostProfile;
 
 use crate::error::{Result, TgProxyError};
-use crate::metrics::{LogLevel, TgProxyMetrics};
+use crate::metrics::{DcCounterHandle, LogLevel, TgProxyMetrics};
 use crate::mtproto::{
     Aes256Ctr, DecodedDc, MsgSplitter, ProtoTag, build_relay_init, encode_mtproto_reply,
     pop_h2_packet,
@@ -38,6 +38,8 @@ const MAX_CHANNEL_REPLAYS: usize = 2;
 const REPLAY_SLOT_SECONDS: Duration = Duration::from_secs(30);
 const REPLAY_RETRY_SECONDS: Duration = Duration::from_secs(2);
 const REPLAY_MAX_ATTEMPTS: usize = 3;
+/// Max time a stalled head-of-line packet can hold later pipelined replies hostage.
+const REORDER_HOL_BYPASS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub struct ClientBridgeContext<S> {
     pub stream: S,
@@ -131,6 +133,8 @@ where
                         dc_key,
                         metrics,
                         false,
+                        false,
+                        Some(cf_host),
                         redial,
                     )
                     .await;
@@ -176,6 +180,8 @@ where
                         dc_key,
                         metrics,
                         false,
+                        false,
+                        Some(cf_host),
                         redial,
                     )
                     .await;
@@ -225,7 +231,9 @@ where
                 Some(MsgSplitter::new(proto_tag)),
                 dc_key,
                 metrics,
+                true,
                 fronted,
+                None,
                 redial,
             )
             .await;
@@ -311,6 +319,8 @@ where
                     dc_key,
                     metrics,
                     false,
+                    false,
+                    Some(cf_host),
                     redial,
                 )
                 .await;
@@ -401,19 +411,32 @@ struct UpstreamLeg {
     writer: Arc<tokio::sync::Mutex<WsWriter>>,
     enc: Aes256Ctr,
     dec: Aes256Ctr,
+    /// True for Tier-1 direct/fronted WS; false for Cloudflare WS fallback.
+    is_tier1: bool,
     /// True when the leg used the fronted SNI variant.
     fronted: bool,
+    /// Cloudflare WS authority/host for RTT penalty when `!is_tier1`.
+    cf_host: Option<String>,
 }
 
 impl UpstreamLeg {
-    fn new(ws: RawWebSocket, enc: Aes256Ctr, dec: Aes256Ctr, fronted: bool) -> Self {
+    fn new(
+        ws: RawWebSocket,
+        enc: Aes256Ctr,
+        dec: Aes256Ctr,
+        is_tier1: bool,
+        fronted: bool,
+        cf_host: Option<String>,
+    ) -> Self {
         let (reader, writer) = ws.split();
         Self {
             reader,
             writer,
             enc,
             dec,
+            is_tier1,
             fronted,
+            cf_host,
         }
     }
 
@@ -446,13 +469,13 @@ impl RedialPlan {
 
     /// Picks the best transport that is currently in rotation: tier-1 WS while
     /// it is not benched, Cloudflare WS afterwards.
-    async fn dial(&self) -> Option<(RawWebSocket, bool)> {
+    async fn dial(&self) -> Option<(RawWebSocket, bool, bool, Option<String>)> {
         if !self.tm.ws_tier_benched(self.key.is_media) {
             if let Some((ws, fronted)) = self.tm.acquire_ws(self.key).await {
-                return Some((ws, fronted));
+                return Some((ws, true, fronted, None));
             }
             if let Ok((ws, fronted)) = self.tm.connect_ws_fresh(self.key).await {
-                return Some((ws, fronted));
+                return Some((ws, true, fronted, None));
             }
         }
         if self.is_test_dc {
@@ -461,7 +484,24 @@ impl RedialPlan {
         self.tm
             .connect_cf_ws(self.dc_id)
             .await
-            .map(|(ws, _)| (ws, false))
+            .map(|(ws, host)| (ws, false, false, Some(host)))
+    }
+}
+
+async fn record_leg_failure(
+    plan: &RedialPlan,
+    up: &UpstreamLeg,
+    alive: Duration,
+    metrics: &TgProxyMetrics,
+) {
+    if up.is_tier1 {
+        plan.tm
+            .note_ws_session_end(plan.key.is_media, up.fronted, alive, true, metrics)
+            .await;
+    } else if let Some(ref host) = up.cf_host {
+        if alive < Duration::from_secs(15) {
+            plan.tm.penalize_cf_domain_rtt(host);
+        }
     }
 }
 
@@ -472,9 +512,9 @@ async fn redial_upstream(
     dc_key: i16,
     metrics: &TgProxyMetrics,
 ) -> Option<UpstreamLeg> {
-    let (ws, fronted) = plan.dial().await?;
+    let (ws, is_tier1, fronted, cf_host) = plan.dial().await?;
     let (relay_init, enc, dec) = build_relay_init(proto_tag, dc_key);
-    let leg = UpstreamLeg::new(ws, enc, dec, fronted);
+    let leg = UpstreamLeg::new(ws, enc, dec, is_tier1, fronted, cf_host);
     let accepted = tokio::time::timeout(WS_SEND_INIT_TIMEOUT, async {
         let writer = leg.writer.clone();
         let mut w = writer.lock().await;
@@ -516,8 +556,11 @@ async fn bridge_ws_session<S>(
     mut splitter: Option<MsgSplitter>,
     dc_key: i16,
     metrics: Arc<TgProxyMetrics>,
+    // True when the initial leg is Tier-1 direct/fronted WS (vs CF WS fallback).
+    is_tier1: bool,
     // Dial variant of the initial leg, for session-outcome feedback.
     fronted: bool,
+    cf_host: Option<String>,
     // When present, a dying upstream is replaced in place: the client socket
     // stays open, so Telegram never sees the reconnect.
     redial: Option<RedialPlan>,
@@ -535,7 +578,7 @@ where
     } = ctx;
 
     let (mut clt_read, mut clt_write) = tokio::io::split(stream);
-    let mut up = UpstreamLeg::new(ws, tg_enc, tg_dec, fronted);
+    let mut up = UpstreamLeg::new(ws, tg_enc, tg_dec, is_tier1, fronted, cf_host);
 
     // Flush any pre-decrypted initial bytes (if caller had buffered plaintext)
     if !initial_plain.is_empty() {
@@ -553,13 +596,14 @@ where
         };
         let writer = up.writer.clone();
         let mut w = writer.lock().await;
-        for f in frames {
-            metrics.add_bytes_in(Some(dc_key), f.len() as u64);
-            if w.send_binary(&f).await.is_err() {
-                return Err(TgProxyError::WsProtocol("relay init failed".into()));
-            }
+        let total: u64 = frames.iter().map(|f| f.len() as u64).sum();
+        metrics.add_bytes_in(Some(dc_key), total);
+        if w.send_binary_batch(&frames).await.is_err() {
+            return Err(TgProxyError::WsProtocol("relay init failed".into()));
         }
     }
+
+    let dc_handle = metrics.dc_handle(dc_key);
 
     let started = Instant::now();
     let mut leg_started = Instant::now();
@@ -599,7 +643,7 @@ where
                     // then drain whatever the server still sends.
                     if let Some(ref mut sp) = splitter {
                         if let Some(tail) = sp.flush() {
-                            metrics.add_bytes_in(Some(dc_key), tail.len() as u64);
+                            metrics.add_bytes_in_handle(&dc_handle, tail.len() as u64);
                             sess_in += tail.len() as u64;
                             let writer = up.writer.clone();
                             let mut w = writer.lock().await;
@@ -615,7 +659,7 @@ where
                                 if data.is_empty() {
                                     continue;
                                 }
-                                metrics.add_bytes_out(Some(dc_key), data.len() as u64);
+                                metrics.add_bytes_out_handle(&dc_handle, data.len() as u64);
                                 sess_out += data.len() as u64;
                                 up.dec.apply_keystream(&mut data);
                                 if let Some(ref mut enc) = clt_enc {
@@ -689,7 +733,7 @@ where
                     },
                     None => {
                         let total = cipher.len() as u64;
-                        metrics.add_bytes_in(Some(dc_key), total);
+                        metrics.add_bytes_in_handle(&dc_handle, total);
                         sess_in += total;
                         leg_in += total;
                         let writer = up.writer.clone();
@@ -712,12 +756,17 @@ where
                 let mut sent_all = true;
                 if splitter.is_some() {
                     let total: u64 = frames.iter().map(|f| f.len() as u64).sum();
-                    metrics.add_bytes_in(Some(dc_key), total);
+                    metrics.add_bytes_in_handle(&dc_handle, total);
                     sess_in += total;
                     leg_in += total;
                     let writer = up.writer.clone();
                     let mut w = writer.lock().await;
-                    if w.send_binary_batch(frames).await.is_err() {
+                    if let Err(e) = w.send_binary_batch(frames).await {
+                        metrics.log(
+                            LogLevel::Info,
+                            "bridge",
+                            format!("DC{} WS write error: {e}", dc_key),
+                        );
                         sent_all = false;
                     }
                 } else {
@@ -735,15 +784,7 @@ where
                     end = reason;
                     break;
                 };
-                plan.tm
-                    .note_ws_session_end(
-                        plan.key.is_media,
-                        up.fronted,
-                        leg_started.elapsed(),
-                        true,
-                        &metrics,
-                    )
-                    .await;
+                record_leg_failure(plan, &up, leg_started.elapsed(), &metrics).await;
                 if reconnects >= MAX_UPSTREAM_REDIALS {
                     end = reason;
                     break;
@@ -797,7 +838,7 @@ where
                         if data.is_empty() {
                             continue;
                         }
-                        metrics.add_bytes_out(Some(dc_key), data.len() as u64);
+                        metrics.add_bytes_out_handle(&dc_handle, data.len() as u64);
                         sess_out += data.len() as u64;
                         leg_out += data.len() as u64;
                         leg_last_rx = Instant::now();
@@ -815,15 +856,7 @@ where
                         // Nothing is in flight, so keep the client and dial again
                         // lazily, when it actually sends something.
                         if let Some(plan) = redial.as_ref() {
-                            plan.tm
-                                .note_ws_session_end(
-                                    plan.key.is_media,
-                                    up.fronted,
-                                    leg_started.elapsed(),
-                                    true,
-                                    &metrics,
-                                )
-                                .await;
+                            record_leg_failure(plan, &up, leg_started.elapsed(), &metrics).await;
                         }
                         metrics.log(
                             LogLevel::Info,
@@ -840,23 +873,15 @@ where
                         need_redial = true;
                         continue;
                     }
-                    Ok(Err(_)) => {
+                    Ok(Err(e)) => {
                         if let Some(plan) = redial.as_ref() {
-                            plan.tm
-                                .note_ws_session_end(
-                                    plan.key.is_media,
-                                    up.fronted,
-                                    leg_started.elapsed(),
-                                    true,
-                                    &metrics,
-                                )
-                                .await;
+                            record_leg_failure(plan, &up, leg_started.elapsed(), &metrics).await;
                         }
                         metrics.log(
                             LogLevel::Info,
                             "bridge",
                             format!(
-                                "DC{} upstream errored after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialling on the next client write",
+                                "DC{} upstream errored ({e}) after {:.1}s (in={}B out={}B, idle={:.1}s); re-dialling on the next client write",
                                 dc_key,
                                 leg_started.elapsed().as_secs_f64(),
                                 leg_in,
@@ -882,15 +907,7 @@ where
                             end = reason;
                             break;
                         };
-                        plan.tm
-                            .note_ws_session_end(
-                                plan.key.is_media,
-                                up.fronted,
-                                leg_started.elapsed(),
-                                true,
-                                &metrics,
-                            )
-                            .await;
+                        record_leg_failure(plan, &up, leg_started.elapsed(), &metrics).await;
                         if reconnects >= MAX_UPSTREAM_REDIALS {
                             end = reason;
                             break;
@@ -979,16 +996,18 @@ where
     let (mut clt_read, mut clt_write) = tokio::io::split(stream);
     let (mut tg_read, mut tg_write) = tg_tcp.into_split();
 
+    let dc_handle = metrics.dc_handle(dc_key);
+
     if !initial_plain.is_empty() {
         let mut up = initial_plain;
         tg_enc.apply_keystream(&mut up);
-        metrics.add_bytes_in(Some(dc_key), up.len() as u64);
+        metrics.add_bytes_in_handle(&dc_handle, up.len() as u64);
         tg_write.write_all(&up).await?;
-        tg_write.flush().await?;
     }
 
     let m_up = metrics.clone();
-    let up_task = tokio::spawn(async move {
+    let h_up = dc_handle.clone();
+    let mut up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
         loop {
             let n = clt_read.read(&mut buf).await?;
@@ -1001,14 +1020,13 @@ where
                 dec.apply_keystream(chunk);
             }
             tg_enc.apply_keystream(chunk);
-            m_up.add_bytes_in(Some(dc_key), n as u64);
+            m_up.add_bytes_in_handle(&h_up, n as u64);
             tg_write.write_all(chunk).await?;
-            tg_write.flush().await?;
         }
     });
 
     let m_down = metrics.clone();
-    let down_task = tokio::spawn(async move {
+    let mut down_task = tokio::spawn(async move {
         let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
         loop {
             let n = tg_read.read(&mut buf).await?;
@@ -1021,20 +1039,39 @@ where
             if let Some(ref mut enc) = clt_enc {
                 enc.apply_keystream(chunk);
             }
-            m_down.add_bytes_out(Some(dc_key), n as u64);
+            m_down.add_bytes_out_handle(&dc_handle, n as u64);
             clt_write.write_all(chunk).await?;
-            clt_write.flush().await?;
         }
     });
 
-    let (r1, r2) = tokio::join!(up_task, down_task);
-    if let Ok(Err(e)) = r1 {
-        metrics.record_dc_error(dc_key);
-        metrics.inc_errors();
-        metrics.inc_session_errors();
-        return Err(e);
-    }
-    if let Ok(Err(e)) = r2 {
+    let err: Option<TgProxyError> = tokio::select! {
+        res_up = &mut up_task => {
+            match res_up {
+                Ok(Err(e)) => {
+                    down_task.abort();
+                    Some(e)
+                }
+                _ => {
+                    match tokio::time::timeout(CLIENT_EOF_DRAIN, &mut down_task).await {
+                        Ok(Ok(Err(e))) => Some(e),
+                        Ok(_) => None,
+                        Err(_) => {
+                            down_task.abort();
+                            None
+                        }
+                    }
+                }
+            }
+        }
+        res_down = &mut down_task => {
+            up_task.abort();
+            match res_down {
+                Ok(Err(e)) => Some(e),
+                _ => None,
+            }
+        }
+    };
+    if let Some(e) = err {
         metrics.record_dc_error(dc_key);
         metrics.inc_errors();
         metrics.inc_session_errors();
@@ -1069,8 +1106,8 @@ type H2TaskOutput = (u64, Bytes, String, Duration, Result<Vec<u8>>);
 struct CfH2Session<'a, S> {
     tm: &'a Arc<TransportManager>,
     metrics: &'a Arc<TgProxyMetrics>,
+    dc_handle: DcCounterHandle,
     ctx: &'a mut ClientBridgeContext<S>,
-    dc_key: i16,
     profile: MediaBoostProfile,
     lanes: Vec<H2Lane>,
     lane_cursor: usize,
@@ -1081,6 +1118,7 @@ struct CfH2Session<'a, S> {
     channel_requests: usize,
     channel_bytes: usize,
     reorder: BTreeMap<u64, Vec<u8>>,
+    reorder_blocked_since: Option<Instant>,
     next_dispatch_seq: u64,
     next_write_seq: u64,
     replay_history: HashMap<[u8; 8], VecDeque<ReplayPacket>>,
@@ -1317,30 +1355,34 @@ where
         CfH2Outcome::CompletedWithError
     }
 
-    async fn flush_ready_replies(&mut self) -> std::result::Result<(), CfH2Outcome> {
-        self.write_buf.clear();
-        while let Some(reply_bytes) = self.reorder.remove(&self.next_write_seq) {
-            self.next_write_seq += 1;
-            if !reply_bytes.is_empty() {
-                if reply_bytes.len() >= 24 {
-                    if let Ok(ak) = <[u8; 8]>::try_from(&reply_bytes[..8]) {
-                        if let Some(q) = self.replay_history.get_mut(&ak) {
-                            for item in q.iter_mut() {
-                                item.attempts = 0;
-                            }
-                        }
+    fn acknowledge_reply(&mut self, reply_bytes: &[u8]) {
+        if reply_bytes.len() >= 24 {
+            if let Ok(ak) = <[u8; 8]>::try_from(&reply_bytes[..8]) {
+                if let Some(q) = self.replay_history.get_mut(&ak) {
+                    for item in q.iter_mut() {
+                        item.attempts = 0;
                     }
                 }
-                self.metrics
-                    .add_bytes_out(Some(self.dc_key), reply_bytes.len() as u64);
-                let mut framed = encode_mtproto_reply(&reply_bytes, self.ctx.proto_tag)
-                    .map_err(|_| CfH2Outcome::CompletedWithError)?;
-                if let Some(ref mut enc) = self.ctx.clt_enc {
-                    enc.apply_keystream(&mut framed);
-                }
-                self.write_buf.extend_from_slice(&framed);
             }
         }
+    }
+
+    fn push_reply_bytes(&mut self, reply_bytes: Vec<u8>) -> std::result::Result<(), CfH2Outcome> {
+        if !reply_bytes.is_empty() {
+            self.acknowledge_reply(&reply_bytes);
+            self.metrics
+                .add_bytes_out_handle(&self.dc_handle, reply_bytes.len() as u64);
+            let mut framed = encode_mtproto_reply(&reply_bytes, self.ctx.proto_tag)
+                .map_err(|_| CfH2Outcome::CompletedWithError)?;
+            if let Some(ref mut enc) = self.ctx.clt_enc {
+                enc.apply_keystream(&mut framed);
+            }
+            self.write_buf.extend_from_slice(&framed);
+        }
+        Ok(())
+    }
+
+    async fn flush_write_buf(&mut self) -> std::result::Result<(), CfH2Outcome> {
         if !self.write_buf.is_empty() {
             if self.ctx.stream.write_all(&self.write_buf).await.is_err()
                 || self.ctx.stream.flush().await.is_err()
@@ -1354,6 +1396,44 @@ where
         Ok(())
     }
 
+    async fn deliver_reply(
+        &mut self,
+        seq: u64,
+        reply_bytes: Vec<u8>,
+    ) -> std::result::Result<(), CfH2Outcome> {
+        if !reply_bytes.is_empty() {
+            self.acknowledge_reply(&reply_bytes);
+        }
+        if seq < self.next_write_seq {
+            self.write_buf.clear();
+            self.push_reply_bytes(reply_bytes)?;
+            return self.flush_write_buf().await;
+        }
+        self.reorder.insert(seq, reply_bytes);
+        self.flush_ready_replies().await
+    }
+
+    async fn flush_ready_replies(&mut self) -> std::result::Result<(), CfH2Outcome> {
+        self.write_buf.clear();
+        while let Some(reply_bytes) = self.reorder.remove(&self.next_write_seq) {
+            self.next_write_seq += 1;
+            self.push_reply_bytes(reply_bytes)?;
+        }
+        if self.reorder.is_empty() {
+            self.reorder_blocked_since = None;
+        } else {
+            let blocked_since = *self.reorder_blocked_since.get_or_insert_with(Instant::now);
+            if blocked_since.elapsed() >= REORDER_HOL_BYPASS_TIMEOUT {
+                while let Some((seq, reply_bytes)) = self.reorder.pop_first() {
+                    self.next_write_seq = seq + 1;
+                    self.push_reply_bytes(reply_bytes)?;
+                }
+                self.reorder_blocked_since = None;
+            }
+        }
+        self.flush_write_buf().await
+    }
+
     async fn spawn_post(
         &mut self,
         set: &mut tokio::task::JoinSet<H2TaskOutput>,
@@ -1364,7 +1444,7 @@ where
         let lane = self.select_lane_for(body.len()).await?;
         if count_metrics {
             self.metrics
-                .add_bytes_in(Some(self.dc_key), body.len() as u64);
+                .add_bytes_in_handle(&self.dc_handle, body.len() as u64);
             self.channel_requests += 1;
             self.channel_bytes += body.len();
         }
@@ -1423,8 +1503,8 @@ where
     let mut session = CfH2Session {
         tm,
         metrics,
+        dc_handle: metrics.dc_handle(dc_key),
         ctx,
-        dc_key,
         profile,
         lanes,
         lane_cursor: 0,
@@ -1435,6 +1515,7 @@ where
         channel_requests: 0,
         channel_bytes: 0,
         reorder: BTreeMap::new(),
+        reorder_blocked_since: None,
         next_dispatch_seq: 0,
         next_write_seq: 0,
         replay_history: HashMap::new(),
@@ -1477,12 +1558,25 @@ where
         let now = Instant::now();
         let has_replays = session.has_pending_replays(now);
         if saw_eof && h2_tasks.is_empty() && !has_replays {
+            if !session.reorder.is_empty() {
+                session.write_buf.clear();
+                while let Some((seq, reply_bytes)) = session.reorder.pop_first() {
+                    session.next_write_seq = seq + 1;
+                    session.push_reply_bytes(reply_bytes)?;
+                }
+                session.reorder_blocked_since = None;
+                session.flush_write_buf().await?;
+            }
             let _ = session.ctx.stream.shutdown().await;
             return Ok(());
         }
 
         if saw_eof && h2_tasks.is_empty() {
             tokio::time::sleep(REPLAY_CHECK_SECONDS).await;
+            if let Err(outcome) = session.flush_ready_replies().await {
+                h2_tasks.abort_all();
+                return Err(outcome);
+            }
             if let Some((replay_body, attempt_num)) = session.next_due_replay(Instant::now()) {
                 session.metrics.log(
                     LogLevel::Debug,
@@ -1505,6 +1599,10 @@ where
             continue;
         }
 
+        let hol_deadline = session
+            .reorder_blocked_since
+            .map(|t| tokio::time::Instant::from_std(t + REORDER_HOL_BYPASS_TIMEOUT));
+
         tokio::select! {
             biased;
             Some(joined) = h2_tasks.join_next(), if !h2_tasks.is_empty() => {
@@ -1515,8 +1613,7 @@ where
                     Ok(reply_bytes) => {
                         seq_retries.remove(&seq);
                         session.tm.record_cf_domain_rtt(&host, elapsed);
-                        session.reorder.insert(seq, reply_bytes);
-                        if let Err(outcome) = session.flush_ready_replies().await {
+                        if let Err(outcome) = session.deliver_reply(seq, reply_bytes).await {
                             h2_tasks.abort_all();
                             return Err(outcome);
                         }
@@ -1528,6 +1625,16 @@ where
                     Err(e) => {
                         session.metrics.inc_h2_errors();
                         let next_attempt = seq_retries.get(&seq).copied().unwrap_or(1) + 1;
+                        session.metrics.log(
+                            LogLevel::Info,
+                            "cf_h2",
+                            format!(
+                                "DC{} H2 POST error on {host} seq={seq} (attempt {next_attempt}, {:.1}s, {}B): {e}",
+                                session.ctx.dc.dc_id,
+                                elapsed.as_secs_f64(),
+                                body.len()
+                            ),
+                        );
                         let cooldown = session.multi_domain || next_attempt > REPLAY_MAX_ATTEMPTS;
                         session.invalidate_and_remove_lane(&host, cooldown).await;
                         if next_attempt <= REPLAY_MAX_ATTEMPTS {
@@ -1544,6 +1651,16 @@ where
                             return Err(session.fail_outcome(e));
                         }
                     }
+                }
+            }
+            _ = async {
+                if let Some(dl) = hol_deadline {
+                    tokio::time::sleep_until(dl).await;
+                }
+            }, if hol_deadline.is_some() => {
+                if let Err(outcome) = session.flush_ready_replies().await {
+                    h2_tasks.abort_all();
+                    return Err(outcome);
                 }
             }
             read_event = async {

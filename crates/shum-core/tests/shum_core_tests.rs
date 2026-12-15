@@ -1348,3 +1348,47 @@ fn media_boost_mode_roundtrip_and_profiles() {
 
     assert!("turbo".parse::<MediaBoostMode>().is_err());
 }
+
+#[test]
+fn auto_hostlist_config_compiler_and_list_roundtrip() {
+    let mut cfg = ShumConfig::default();
+    assert!(!cfg.zapret.auto_hostlist);
+    assert_eq!(cfg.zapret.auto_hostlist_fail_threshold, 3);
+    assert_eq!(cfg.zapret.auto_hostlist_fail_time, 60);
+
+    let layout = PathLayout::openwrt_default();
+    let disabled_plan = PresetCompiler::compile(&cfg, &layout).unwrap();
+    assert!(disabled_plan.conf_content.contains("--hostlist=/etc/shum/lists/list-auto.txt"));
+    assert!(!disabled_plan.conf_content.contains("--hostlist-auto="));
+
+    cfg.zapret.auto_hostlist = true;
+    cfg.zapret.auto_hostlist_fail_threshold = 4;
+    cfg.zapret.auto_hostlist_fail_time = 90;
+    let uci = cfg.to_uci();
+    let reparsed = ShumConfig::from_uci_str(&uci).unwrap();
+    assert!(reparsed.zapret.auto_hostlist);
+    assert_eq!(reparsed.zapret.auto_hostlist_fail_threshold, 4);
+    assert_eq!(reparsed.zapret.auto_hostlist_fail_time, 90);
+
+    let enabled_plan = PresetCompiler::compile(&reparsed, &layout).unwrap();
+    assert!(enabled_plan.conf_content.contains("--hostlist-auto=/var/run/shum/list-auto.txt"));
+    assert!(enabled_plan.conf_content.contains("--hostlist-auto-fail-threshold=4"));
+    assert!(enabled_plan.conf_content.contains("--hostlist-auto-fail-time=90"));
+    assert!(enabled_plan.conf_content.contains("--hostlist=/var/run/shum/list-auto.txt"));
+
+    let mut invalid = cfg.clone();
+    invalid.zapret.auto_hostlist_fail_threshold = 0;
+    assert!(invalid.validate().is_err());
+    let mut invalid2 = cfg.clone();
+    invalid2.zapret.auto_hostlist_fail_time = 2;
+    assert!(invalid2.validate().is_err());
+
+    let tmp = TestDir::new("list_auto_rt");
+    let lm = ListManager::new(&tmp.path);
+    lm.ensure_defaults().unwrap();
+    assert_eq!(lm.read_list(ListKind::ListAuto).unwrap(), "");
+    lm.write_list(ListKind::ListAuto, "blocked.example\n").unwrap();
+    assert_eq!(lm.read_list(ListKind::ListAuto).unwrap(), "blocked.example\n");
+    lm.write_list(ListKind::ListAuto, "").unwrap();
+    assert_eq!(lm.read_list(ListKind::ListAuto).unwrap(), "");
+}

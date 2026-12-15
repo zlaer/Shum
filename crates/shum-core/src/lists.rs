@@ -37,6 +37,7 @@ pub const DEFAULT_TG_CIDRS_V6: &[&str] = &[
 pub enum ListKind {
     ListGeneral,
     ListGeneralUser,
+    ListAuto,
     ListGoogle,
     ListExclude,
     ListExcludeUser,
@@ -52,6 +53,7 @@ impl ListKind {
         match self {
             ListKind::ListGeneral => "list-general.txt",
             ListKind::ListGeneralUser => "list-general-user.txt",
+            ListKind::ListAuto => "list-auto.txt",
             ListKind::ListGoogle => "list-google.txt",
             ListKind::ListExclude => "list-exclude.txt",
             ListKind::ListExcludeUser => "list-exclude-user.txt",
@@ -69,6 +71,7 @@ impl ListKind {
             "list-general-user" | "list-general-user.txt" | "list_general_user" => {
                 Some(ListKind::ListGeneralUser)
             }
+            "list-auto" | "list-auto.txt" | "list_auto" => Some(ListKind::ListAuto),
             "list-google" | "list-google.txt" | "list_google" => Some(ListKind::ListGoogle),
             "list-exclude" | "list-exclude.txt" | "list_exclude" => Some(ListKind::ListExclude),
             "list-exclude-user" | "list-exclude-user.txt" | "list_exclude_user" => {
@@ -102,6 +105,7 @@ impl ListKind {
         &[
             ListKind::ListGeneral,
             ListKind::ListGeneralUser,
+            ListKind::ListAuto,
             ListKind::ListGoogle,
             ListKind::ListExclude,
             ListKind::ListExcludeUser,
@@ -147,83 +151,105 @@ impl ListManager {
     pub fn ensure_defaults(&self) -> Result<()> {
         fs::create_dir_all(&self.lists_dir)?;
 
-        let tg_default = Self::default_tg_cidrs_text();
-        let seeds: &[(ListKind, &str)] = &[
-            (ListKind::ListGeneral, DEFAULT_LIST_GENERAL),
+        let seeds: &[(ListKind, Option<&str>)] = &[
+            (ListKind::ListGeneral, Some(DEFAULT_LIST_GENERAL)),
             (
                 ListKind::ListGeneralUser,
-                "# Never leave this file empty\ndomain.example.abc\n",
+                Some("# Never leave this file empty\ndomain.example.abc\n"),
             ),
-            (ListKind::ListGoogle, DEFAULT_LIST_GOOGLE),
-            (ListKind::ListExclude, DEFAULT_LIST_EXCLUDE),
-            (ListKind::ListExcludeUser, "domain.example.abc\n"),
-            (ListKind::IpsetAll, DEFAULT_IPSET_ALL),
-            (ListKind::IpsetBackup, DEFAULT_IPSET_BACKUP),
-            (ListKind::IpsetExclude, DEFAULT_IPSET_EXCLUDE),
-            (ListKind::IpsetExcludeUser, "203.0.113.113/32\n"),
-            (ListKind::TgCidrs, &tg_default),
+            (ListKind::ListAuto, Some("")),
+            (ListKind::ListGoogle, Some(DEFAULT_LIST_GOOGLE)),
+            (ListKind::ListExclude, Some(DEFAULT_LIST_EXCLUDE)),
+            (ListKind::ListExcludeUser, Some("domain.example.abc\n")),
+            (ListKind::IpsetAll, Some(DEFAULT_IPSET_ALL)),
+            (ListKind::IpsetBackup, Some(DEFAULT_IPSET_BACKUP)),
+            (ListKind::IpsetExclude, Some(DEFAULT_IPSET_EXCLUDE)),
+            (ListKind::IpsetExcludeUser, Some("203.0.113.113/32\n")),
+            (ListKind::TgCidrs, None),
         ];
 
         for (kind, default_content) in seeds {
             let path = self.path_for(*kind);
             if !path.exists() {
-                atomic_write_bytes(&path, default_content.as_bytes())?;
+                if let Some(text) = default_content {
+                    atomic_write_bytes(&path, text.as_bytes())?;
+                } else {
+                    let tg_default = Self::default_tg_cidrs_text();
+                    atomic_write_bytes(&path, tg_default.as_bytes())?;
+                }
             }
         }
-        self.ensure_list_general_required_domains()?;
+        self.ensure_required_domains(
+            ListKind::ListGeneral,
+            &[
+                "sprinthost.ru",
+                "pclead.co.uk",
+                "offshor.co.uk",
+                "cakeisalie.co.uk",
+                "noskomnadzor.co.uk",
+                "lovetrue.co.uk",
+                "sorokdva.co.uk",
+                "pyatdesyatdva.co.uk",
+                "kartoshka.co.uk",
+                "sorokodin.co.uk",
+                "pyatdesyatodin.co.uk",
+                "notelega.co.uk",
+                "ebally.co.uk",
+                "nebally.co.uk",
+                "havegreatday.co.uk",
+                "pomogite.co.uk",
+                "fixtelega.co.uk",
+                "sadnews.co.uk",
+                "onedaychamp.co.uk",
+                "stopblocking.co.uk",
+                "nothingthere.co.uk",
+            ],
+        )?;
+        self.ensure_required_domains(
+            ListKind::ListGoogle,
+            &[
+                "content-youtube.googleapis.com",
+                "accounts.youtube.com",
+                "withyoutube.com",
+                "yt.be",
+                "yt4.googleusercontent.com",
+            ],
+        )?;
         Ok(())
     }
 
-    /// Ensures upgraded installations have `sprinthost.ru` and built-in Cloudflare relay
-    /// domains in `list-general.txt` without overwriting custom user edits.
-    fn ensure_list_general_required_domains(&self) -> Result<()> {
-        const REQUIRED_DOMAINS: &[&str] = &[
-            "sprinthost.ru",
-            "pclead.co.uk",
-            "offshor.co.uk",
-            "cakeisalie.co.uk",
-            "noskomnadzor.co.uk",
-            "lovetrue.co.uk",
-            "sorokdva.co.uk",
-            "pyatdesyatdva.co.uk",
-            "kartoshka.co.uk",
-            "sorokodin.co.uk",
-            "pyatdesyatodin.co.uk",
-            "notelega.co.uk",
-            "ebally.co.uk",
-            "nebally.co.uk",
-            "havegreatday.co.uk",
-            "pomogite.co.uk",
-            "fixtelega.co.uk",
-            "sadnews.co.uk",
-            "onedaychamp.co.uk",
-            "stopblocking.co.uk",
-            "nothingthere.co.uk",
-        ];
-        let path = self.path_for(ListKind::ListGeneral);
+    /// Ensures upgraded installations have required built-in domains appended
+    /// without overwriting custom user edits.
+    fn ensure_required_domains(&self, kind: ListKind, required: &[&str]) -> Result<()> {
+        let path = self.path_for(kind);
         let Ok(existing) = fs::read_to_string(&path) else {
             return Ok(());
         };
-        let present: std::collections::HashSet<String> = existing
-            .lines()
-            .map(|l| l.trim().to_ascii_lowercase())
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect();
-        let missing: Vec<&str> = REQUIRED_DOMAINS
-            .iter()
-            .copied()
-            .filter(|d| !present.contains(*d))
-            .collect();
-        if missing.is_empty() {
+        let mut seen = [false; 32];
+        debug_assert!(required.len() <= seen.len());
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            for (idx, req) in required.iter().enumerate() {
+                if !seen[idx] && trimmed.eq_ignore_ascii_case(req) {
+                    seen[idx] = true;
+                }
+            }
+        }
+        if required.iter().enumerate().all(|(idx, _)| seen[idx]) {
             return Ok(());
         }
         let mut updated = existing;
         if !updated.is_empty() && !updated.ends_with('\n') {
             updated.push('\n');
         }
-        for d in missing {
-            updated.push_str(d);
-            updated.push('\n');
+        for (idx, req) in required.iter().enumerate() {
+            if !seen[idx] {
+                updated.push_str(req);
+                updated.push('\n');
+            }
         }
         atomic_write_bytes(&path, updated.as_bytes())
     }
@@ -240,7 +266,6 @@ impl ListManager {
     }
 
     pub fn validate_list(kind: ListKind, content: &str) -> Result<usize> {
-        let kind_name = kind.filename().to_string();
         let mut count = 0usize;
 
         for (idx, raw_line) in content.lines().enumerate() {
@@ -255,15 +280,20 @@ impl ListManager {
             }
 
             if kind.is_ip_list() {
-                if trimmed.parse::<IpNet>().is_err() && trimmed.parse::<IpAddr>().is_err() {
+                let valid = if trimmed.contains('/') {
+                    trimmed.parse::<IpNet>().is_ok()
+                } else {
+                    trimmed.parse::<IpAddr>().is_ok()
+                };
+                if !valid {
                     return Err(ShumError::InvalidListEntry {
-                        kind: kind_name,
+                        kind: kind.filename().to_string(),
                         line: line_no,
                         message: format!("invalid IP or CIDR: '{trimmed}'"),
                     });
                 }
             } else {
-                validate_domain_entry(&kind_name, line_no, trimmed)?;
+                validate_domain_entry(kind.filename(), line_no, trimmed)?;
             }
             count += 1;
         }
@@ -281,29 +311,30 @@ impl ListManager {
         let backup_path = self.path_for(ListKind::IpsetBackup);
 
         match mode {
-            IpSetMode::None => {
-                if ipset_path.exists() {
-                    let current = fs::read_to_string(&ipset_path)?;
-                    if detect_ipset_mode_from_str(&current) == IpSetMode::Loaded {
+            IpSetMode::None | IpSetMode::Any => {
+                match fs::read_to_string(&ipset_path) {
+                    Ok(current) if detect_ipset_mode_from_str(&current) == IpSetMode::Loaded => {
                         atomic_write_bytes(&backup_path, current.as_bytes())?;
                     }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
                 }
-                atomic_write_bytes(&ipset_path, b"203.0.113.113/32\n")?;
-            }
-            IpSetMode::Any => {
-                if ipset_path.exists() {
-                    let current = fs::read_to_string(&ipset_path)?;
-                    if detect_ipset_mode_from_str(&current) == IpSetMode::Loaded {
-                        atomic_write_bytes(&backup_path, current.as_bytes())?;
-                    }
-                }
-                atomic_write_bytes(&ipset_path, b"")?;
+                let data: &[u8] = if mode == IpSetMode::None {
+                    b"203.0.113.113/32\n"
+                } else {
+                    b""
+                };
+                atomic_write_bytes(&ipset_path, data)?;
             }
             IpSetMode::Loaded => {
-                if !backup_path.exists() {
-                    return Err(ShumError::MissingIpsetBackup(backup_path));
-                }
-                let backup = fs::read_to_string(&backup_path)?;
+                let backup = match fs::read_to_string(&backup_path) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ShumError::MissingIpsetBackup(backup_path));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 Self::validate_list(ListKind::IpsetAll, &backup)?;
                 atomic_write_bytes(&ipset_path, backup.as_bytes())?;
             }
@@ -313,20 +344,13 @@ impl ListManager {
 }
 
 fn detect_ipset_mode_from_str(content: &str) -> IpSetMode {
-    let entries: Vec<&str> = content
-        .lines()
-        .map(str::trim)
-        .filter(|l| {
-            !l.is_empty() && !l.starts_with('#') && !l.starts_with(';') && !l.starts_with('/')
-        })
-        .collect();
-
-    if entries.is_empty() {
-        IpSetMode::Any
-    } else if entries.len() == 1 && entries[0] == "203.0.113.113/32" {
-        IpSetMode::None
-    } else {
-        IpSetMode::Loaded
+    let mut it = content.lines().map(str::trim).filter(|l| {
+        !l.is_empty() && !l.starts_with('#') && !l.starts_with(';') && !l.starts_with('/')
+    });
+    match (it.next(), it.next()) {
+        (None, _) => IpSetMode::Any,
+        (Some("203.0.113.113/32"), None) => IpSetMode::None,
+        _ => IpSetMode::Loaded,
     }
 }
 
@@ -385,4 +409,25 @@ fn validate_domain_entry(kind: &str, line: usize, entry: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ensure_defaults_appends_required_google_domains() {
+        let dir = std::env::temp_dir().join(format!("shum_lists_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lm = ListManager::new(&dir);
+        atomic_write_bytes(&lm.path_for(ListKind::ListGoogle), b"youtube.com\ncustom.example.com\n").unwrap();
+        lm.ensure_defaults().unwrap();
+        let content = fs::read_to_string(lm.path_for(ListKind::ListGoogle)).unwrap();
+        assert!(content.contains("custom.example.com"));
+        assert!(content.contains("content-youtube.googleapis.com"));
+        assert!(content.contains("accounts.youtube.com"));
+        assert!(content.contains("yt.be"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

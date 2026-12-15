@@ -217,11 +217,15 @@ impl PortRange {
     }
 
     pub fn format_list(ranges: &[PortRange]) -> String {
-        ranges
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
+        use std::fmt::Write;
+        let mut out = String::with_capacity(ranges.len().saturating_mul(10));
+        for (idx, r) in ranges.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{r}");
+        }
+        out
     }
 }
 
@@ -309,6 +313,9 @@ pub struct ZapretConfig {
     pub flow_offload_exempt: bool,
     pub debug: bool,
     pub block_google_quic: bool,
+    pub auto_hostlist: bool,
+    pub auto_hostlist_fail_threshold: u16,
+    pub auto_hostlist_fail_time: u64,
     pub watchdog_enabled: bool,
     pub watchdog_interval_secs: u64,
     pub nfq_packet_cutoff: u32,
@@ -334,6 +341,9 @@ impl Default for ZapretConfig {
             flow_offload_exempt: true,
             debug: false,
             block_google_quic: true,
+            auto_hostlist: false,
+            auto_hostlist_fail_threshold: 3,
+            auto_hostlist_fail_time: 60,
             watchdog_enabled: false,
             watchdog_interval_secs: 300,
             nfq_packet_cutoff: 20,
@@ -670,6 +680,18 @@ impl ShumConfig {
             }
         ));
         out.push_str(&format!(
+            "\toption auto_hostlist '{}'\n",
+            if self.zapret.auto_hostlist { "1" } else { "0" }
+        ));
+        out.push_str(&format!(
+            "\toption auto_hostlist_fail_threshold '{}'\n",
+            self.zapret.auto_hostlist_fail_threshold
+        ));
+        out.push_str(&format!(
+            "\toption auto_hostlist_fail_time '{}'\n",
+            self.zapret.auto_hostlist_fail_time
+        ));
+        out.push_str(&format!(
             "\toption watchdog_enabled '{}'\n",
             if self.zapret.watchdog_enabled {
                 "1"
@@ -839,6 +861,16 @@ impl ShumConfig {
                 "zapret.fwmark cannot be 0".to_string(),
             ));
         }
+        if !(1..=20).contains(&self.zapret.auto_hostlist_fail_threshold) {
+            return Err(ShumError::Validation(
+                "zapret.auto_hostlist_fail_threshold must be between 1 and 20".to_string(),
+            ));
+        }
+        if !(5..=600).contains(&self.zapret.auto_hostlist_fail_time) {
+            return Err(ShumError::Validation(
+                "zapret.auto_hostlist_fail_time must be between 5 and 600".to_string(),
+            ));
+        }
         if !(60..=3600).contains(&self.zapret.watchdog_interval_secs) {
             return Err(ShumError::Validation(
                 "zapret.watchdog_interval_secs must be between 60 and 3600".to_string(),
@@ -956,8 +988,19 @@ fn reject_uci_newlines(field: &str, val: &str) -> Result<()> {
     Ok(())
 }
 
-fn escape_uci(s: &str) -> String {
-    s.replace(['\r', '\n', '\0'], " ").replace('\'', "'\\''")
+fn escape_uci(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'\'')) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => out.push(' '),
+            '\'' => out.push_str("'\\''"),
+            _ => out.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn tokenize_uci_line(line: &str, line_no: usize) -> Result<Vec<String>> {
@@ -1042,13 +1085,24 @@ fn tokenize_uci_line(line: &str, line_no: usize) -> Result<Vec<String>> {
 }
 
 fn parse_bool(val: &str, line_no: usize) -> Result<bool> {
-    match val.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        other => Err(ShumError::UciParse {
+    let t = val.trim();
+    if t == "1"
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
+        || t.eq_ignore_ascii_case("on")
+    {
+        Ok(true)
+    } else if t == "0"
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("no")
+        || t.eq_ignore_ascii_case("off")
+    {
+        Ok(false)
+    } else {
+        Err(ShumError::UciParse {
             line: line_no,
-            message: format!("invalid boolean '{other}'"),
-        }),
+            message: format!("invalid boolean '{t}'"),
+        })
     }
 }
 
@@ -1128,6 +1182,23 @@ fn apply_uci_option(
         (UciSection::Zapret, "debug") => cfg.zapret.debug = parse_bool(val, line_no)?,
         (UciSection::Zapret, "block_google_quic") => {
             cfg.zapret.block_google_quic = parse_bool(val, line_no)?;
+        }
+        (UciSection::Zapret, "auto_hostlist") => {
+            cfg.zapret.auto_hostlist = parse_bool(val, line_no)?;
+        }
+        (UciSection::Zapret, "auto_hostlist_fail_threshold") => {
+            cfg.zapret.auto_hostlist_fail_threshold =
+                val.trim().parse().map_err(|_| ShumError::UciParse {
+                    line: line_no,
+                    message: format!("invalid auto_hostlist_fail_threshold '{val}'"),
+                })?;
+        }
+        (UciSection::Zapret, "auto_hostlist_fail_time") => {
+            cfg.zapret.auto_hostlist_fail_time =
+                val.trim().parse().map_err(|_| ShumError::UciParse {
+                    line: line_no,
+                    message: format!("invalid auto_hostlist_fail_time '{val}'"),
+                })?;
         }
         (UciSection::Zapret, "watchdog_enabled") => {
             cfg.zapret.watchdog_enabled = parse_bool(val, line_no)?;
@@ -1219,11 +1290,11 @@ fn is_valid_mtproto_secret(secret: &str) -> bool {
     if hex16(secret) {
         return true;
     }
-    let lower = secret.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("dd") {
-        return hex16(rest);
+    if secret.len() >= 2 && secret.as_bytes()[..2].eq_ignore_ascii_case(b"dd") {
+        return hex16(&secret[2..]);
     }
-    if let Some(rest) = lower.strip_prefix("ee") {
+    if secret.len() >= 2 && secret.as_bytes()[..2].eq_ignore_ascii_case(b"ee") {
+        let rest = &secret[2..];
         return rest.len() >= 34
             && rest.len() % 2 == 0
             && rest.bytes().all(|b| b.is_ascii_hexdigit());
@@ -1233,6 +1304,7 @@ fn is_valid_mtproto_secret(secret: &str) -> bool {
 
 const BACKUP_LISTS: &[ListKind] = &[
     ListKind::ListGeneralUser,
+    ListKind::ListAuto,
     ListKind::ListExcludeUser,
     ListKind::IpsetExcludeUser,
     ListKind::TgCidrs,
