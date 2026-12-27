@@ -1451,3 +1451,29 @@ fn client_filter_and_lists_auto_update_config_roundtrip() {
     bad_hrs.global.lists_update_interval_hours = 200;
     assert!(bad_hrs.validate().is_err());
 }
+
+#[test]
+fn auto_config_new_install_upgrade_and_limits() {
+    use shum_core::MediaBoostMode;
+    let fresh = include_str!("../../../openwrt/shum/files/shum.config");
+    let mut cfg = ShumConfig::from_uci_str(fresh).unwrap();
+    assert_eq!(cfg.tg_proxy.media_boost_mode, MediaBoostMode::Auto);
+    let old = fresh.replace("option media_boost_mode 'auto'", "");
+    assert_eq!(
+        ShumConfig::from_uci_str(&old)
+            .unwrap()
+            .tg_proxy
+            .media_boost_mode,
+        MediaBoostMode::Balanced
+    );
+    cfg.tg_proxy.auto_max_requests = 8;
+    cfg.tg_proxy.auto_reserve_mib = 24;
+    let saved = ShumConfig::from_uci_str(&cfg.to_uci()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.tg_proxy, cfg.tg_proxy);
+    cfg.tg_proxy.auto_max_requests = 21;
+    assert!(cfg.validate().is_err());
+    cfg.tg_proxy.auto_max_requests = 0;
+    cfg.tg_proxy.auto_reserve_mib = 4097;
+    assert!(cfg.validate().is_err());
+}

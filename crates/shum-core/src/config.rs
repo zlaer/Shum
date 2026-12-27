@@ -89,6 +89,7 @@ impl FromStr for IpSetMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaBoostMode {
+    Auto,
     Economy,
     #[default]
     Balanced,
@@ -110,7 +111,8 @@ pub struct MediaBoostProfile {
 impl MediaBoostMode {
     pub const fn profile(self) -> MediaBoostProfile {
         match self {
-            MediaBoostMode::Economy => MediaBoostProfile {
+            // Until the first resource sample, Auto must be safe on small devices.
+            MediaBoostMode::Auto | MediaBoostMode::Economy => MediaBoostProfile {
                 h2_lanes_per_dc: 2,
                 h2_pipeline_depth: 6,
                 h2_channel_requests: 32,
@@ -147,6 +149,7 @@ impl MediaBoostMode {
 impl fmt::Display for MediaBoostMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            MediaBoostMode::Auto => "auto",
             MediaBoostMode::Economy => "economy",
             MediaBoostMode::Balanced => "balanced",
             MediaBoostMode::Extreme => "extreme",
@@ -159,11 +162,12 @@ impl FromStr for MediaBoostMode {
 
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(MediaBoostMode::Auto),
             "economy" => Ok(MediaBoostMode::Economy),
             "balanced" => Ok(MediaBoostMode::Balanced),
             "extreme" => Ok(MediaBoostMode::Extreme),
             other => Err(ShumError::Validation(format!(
-                "invalid media_boost_mode '{other}' (expected economy|balanced|extreme)"
+                "invalid media_boost_mode '{other}' (expected auto|economy|balanced|extreme)"
             ))),
         }
     }
@@ -444,6 +448,12 @@ pub struct TgProxyConfig {
     pub tcp_fallback: bool,
     #[serde(default)]
     pub media_boost_mode: MediaBoostMode,
+    /// Zero means derive a reserve from physical memory.
+    #[serde(default)]
+    pub auto_reserve_mib: usize,
+    /// Optional upper bound, not a request to increase parallelism.
+    #[serde(default)]
+    pub auto_max_requests: usize,
     pub bypass_mark: u32,
     pub telegram_cidrs_v4: Vec<String>,
     pub telegram_cidrs_v6: Vec<String>,
@@ -492,6 +502,8 @@ impl Default for TgProxyConfig {
             fallback_cfproxy: true,
             tcp_fallback: true,
             media_boost_mode: MediaBoostMode::Balanced,
+            auto_reserve_mib: 0,
+            auto_max_requests: 0,
             bypass_mark: 0x0800_0000,
             telegram_cidrs_v4: DEFAULT_TG_CIDRS_V4
                 .iter()
@@ -891,6 +903,14 @@ impl ShumConfig {
             "\toption media_boost_mode '{}'\n",
             self.tg_proxy.media_boost_mode
         ));
+        for (key, value) in [
+            ("auto_reserve_mib", self.tg_proxy.auto_reserve_mib),
+            ("auto_max_requests", self.tg_proxy.auto_max_requests),
+        ] {
+            if value != 0 {
+                out.push_str(&format!("\toption {key} '{value}'\n"));
+            }
+        }
         out.push_str(&format!(
             "\toption bypass_mark '0x{:08x}'\n",
             self.tg_proxy.bypass_mark
@@ -1075,6 +1095,11 @@ impl ShumConfig {
             }
         }
 
+        if self.tg_proxy.auto_max_requests > 20 || self.tg_proxy.auto_reserve_mib > 4096 {
+            return Err(ShumError::Validation(
+                "auto_max_requests must be 0..20 and auto_reserve_mib 0..4096".into(),
+            ));
+        }
         if self.tg_proxy.pool_size == 0 {
             return Err(ShumError::Validation(
                 "tg_proxy.pool_size must be >= 1".to_string(),
@@ -1404,6 +1429,17 @@ fn apply_uci_option(
         }
         (UciSection::TgProxy, "tcp_fallback") => {
             cfg.tg_proxy.tcp_fallback = parse_bool(val, line_no)?;
+        }
+        (UciSection::TgProxy, "auto_reserve_mib" | "auto_max_requests") => {
+            let value = val.trim().parse().map_err(|_| ShumError::UciParse {
+                line: line_no,
+                message: format!("invalid {key} '{val}'"),
+            })?;
+            if key == "auto_reserve_mib" {
+                cfg.tg_proxy.auto_reserve_mib = value;
+            } else {
+                cfg.tg_proxy.auto_max_requests = value;
+            }
         }
         (UciSection::TgProxy, "media_boost_mode") => {
             cfg.tg_proxy.media_boost_mode =

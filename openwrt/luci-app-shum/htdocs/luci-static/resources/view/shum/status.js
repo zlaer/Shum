@@ -164,11 +164,99 @@ return view.extend({
 			E('table', { 'class': 'table', style: 'margin: 0.25rem 0 0;' }, [ dcBody ])
 		]);
 
+		// Samples live only in this tab. The daemon keeps a bounded list of decisions.
+		const graph = E('canvas', { width: 900, height: 110, 'aria-hidden': 'true',
+			style: 'width:100%;height:88px;display:block;margin:.5rem 0' });
+		const speeds = E('div', { style: 'display:flex;flex-wrap:wrap;gap:1.5rem;font-variant-numeric:tabular-nums' });
+		const mode = E('span', {});
+		const health = E('div', { style: 'display:flex;gap:.45rem 1.4rem;flex-wrap:wrap' });
+		const history = E('ol', { style:'padding-left:1.4rem;margin:.5rem 0' });
+		const details = E('details', {}, [
+			E('summary', { style:'cursor:pointer;margin-top:.6rem' }, tr('Recent adjustments')), history
+		]);
+		const performanceCard = E('section', { 'class':'shum-card', style:'margin-top:.9rem' }, [
+			E('div', { 'class':'shum-card-head' }, [
+				E('h4', { 'class':'shum-card-title' }, tr('Telegram performance')), mode
+			]), speeds, graph, health, details
+		]);
+		const colors = [ '#0d9488', '#5584db' ];
+		const reasons = {
+			normal: tr('Normal load'), memory: tr('Low memory'), cpu: tr('High CPU load'),
+			recovering: tr('Restoring speed'), manual: tr('Fixed profile'), unknown: tr('Resource data unavailable')
+		};
+		let previous = null;
+		const samples = [];
+		function updatePerformance(stats, running) {
+			const p = stats.performance || {};
+			performanceCard.style.display = running && p.mode ? '' : 'none';
+			if (!running || !p.mode) {
+				previous = null;
+				samples.length = 0;
+				return;
+			}
+			const now = Date.now();
+			const down = Number(stats.bytes_out || 0), up = Number(stats.bytes_in || 0);
+			const dt = previous && (now - previous.time) / 1000;
+			let rates = null;
+			if (previous && dt > 0 && dt < 15 && down >= previous.down && up >= previous.up) {
+				rates = [ (down - previous.down) / dt / 1000000, (up - previous.up) / dt / 1000000 ];
+				samples.push(rates);
+				if (samples.length > 60) samples.shift();
+			} else {
+				samples.length = 0;
+			}
+			previous = { time: now, down: down, up: up };
+			const labels = [ '↓ ' + tr('Download'), '↑ ' + tr('Upload') ];
+			speeds.replaceChildren(...labels.map(function(label, i) {
+				return E('strong', { style:'border-bottom:3px solid ' + colors[i] + ';padding:.5rem 0 .25rem' },
+					label + '  ' + (rates ? rates[i].toFixed(2) + ' ' + tr('MB/s') : '—'));
+			}));
+			const ctx = graph.getContext && graph.getContext('2d');
+			if (ctx) {
+				ctx.clearRect(0, 0, graph.width, graph.height);
+				const peak = samples.reduce(function(max, pair) { return Math.max(max, pair[0], pair[1]); }, 0.01);
+				colors.forEach(function(color, i) {
+					ctx.beginPath();
+					ctx.lineWidth = 3;
+					ctx.strokeStyle = color;
+					samples.forEach(function(pair, n) {
+						const x = (60 - samples.length + n) * graph.width / 59;
+						const y = graph.height - 4 - pair[i] * (graph.height - 9) / peak;
+						if (n) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+					});
+					ctx.stroke();
+				});
+			}
+			const names = { auto: tr('Automatic'), balanced: tr('Balanced'), economy: tr('Economy'), extreme: tr('Extreme') };
+			setPill(mode, ['cpu','memory','unknown'].includes(p.reason) ? 'warn' : 'ok', names[p.mode] || p.mode);
+			const summary = [
+				reasons[p.reason] || '—',
+				'CPU ' + (p.cpu_percent == null ? '—' : p.cpu_percent + '%'),
+				tr('Available RAM') + ' ' + (p.available_mib == null ? '—' : p.available_mib + ' ' + tr('MiB'))
+			];
+			if (stats.ws_bulk_sessions) {
+				summary.push(tr('Large WebSocket transfers since startup') + '  ↓ ' +
+					fmtBytes(stats.ws_bulk_download_bytes) + '  ↑ ' + fmtBytes(stats.ws_bulk_upload_bytes));
+			}
+			if (stats.h2_requests) {
+				summary.push(tr('HTTP/2 limit') + ' ' + p.pipeline + ' / ' + p.ceiling);
+				summary.push(tr('Last response / queue (ms)') + ' ' + (stats.h2_first_response_ms || 0) + ' / ' + (stats.h2_queue_ms || 0));
+			}
+			health.replaceChildren(...summary.map(function(text) { return E('span', {}, text); }));
+			const changes = (p.changes || []).slice(-10).reverse();
+			details.style.display = changes.length ? '' : 'none';
+			history.replaceChildren(...changes.map(function(item) {
+				return E('li', {}, new Date(item.timestamp * 1000).toLocaleTimeString() + ' · ' +
+					(reasons[item.reason] || '—') + ' · ' + tr('HTTP/2 limit') + ' ' + item.pipeline);
+			}));
+		}
+
 		root.replaceChildren(
 			styles,
 			E('h2', {}, tr('Shum status')),
 			errBanner,
 			warnBanner,
+			performanceCard,
 			E('div', { 'class': 'shum-status-cards' }, [ cardService, cardDpi, cardTg, cardTransports, cardDoctor ]),
 			dcCard
 		);
@@ -179,6 +267,7 @@ return view.extend({
 		const update = function(val) {
 			const value = val || {};
 			const stats = value.tg_stats || {};
+			updatePerformance(stats, value.tg_proxy_running);
 
 			setPill(svcPill, value.running ? 'ok' : 'off', value.running ? tr('Running') : tr('Stopped'));
 			svcVer.val.textContent = value.version || tr('unknown');

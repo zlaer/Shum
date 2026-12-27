@@ -1,13 +1,21 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=shum
-PKG_VERSION:=0.6.0
+PKG_VERSION:=0.7.1
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 PKG_INSTALL:=1
-RUST_TARGET:=aarch64-unknown-linux-musl
-RUST_ARCH:=aarch64
+ifeq ($(ARCH),aarch64)
+  RUST_TARGET:=aarch64-unknown-linux-musl
+  RUST_ARCH:=aarch64
+else ifeq ($(ARCH),x86_64)
+  RUST_TARGET:=x86_64-unknown-linux-musl
+  RUST_ARCH:=x86_64
+else ifeq ($(ARCH_PACKAGES),arm_cortex-a7_neon-vfpv4)
+  RUST_TARGET:=armv7-unknown-linux-musleabihf
+  RUST_ARCH:=armv7
+endif
 PROJECT_ROOT:=$(abspath $(CURDIR)/../..)
 
 include $(INCLUDE_DIR)/package.mk
@@ -24,6 +32,7 @@ Rust daemon and LuCI support for zapret2 strategies and transparent Telegram rou
 endef
 
 define Build/Prepare
+	@test -n "$(RUST_TARGET)" && test -f "$(PROJECT_ROOT)/dist/$(RUST_ARCH)/nfqws2" || { echo "Missing Shum target or native assets for $(ARCH_PACKAGES)"; exit 1; }
 	$(INSTALL_DIR) $(PKG_BUILD_DIR) $(PKG_BUILD_DIR)/dist
 	$(CP) $(PROJECT_ROOT)/VERSION $(PROJECT_ROOT)/Cargo.toml $(PROJECT_ROOT)/Cargo.lock $(PKG_BUILD_DIR)/
 	$(CP) $(PROJECT_ROOT)/crates $(PROJECT_ROOT)/vendor $(PROJECT_ROOT)/lua $(PKG_BUILD_DIR)/

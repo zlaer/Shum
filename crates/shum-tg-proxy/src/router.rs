@@ -124,7 +124,7 @@ pub async fn handle_transparent_conn(
     overrides: TgProxyRuntimeOverrides,
 ) {
     let _guard = ActiveConnGuard::new(metrics.clone());
-    crate::platform::tune_client_socket(&stream, tm.cfg().media_boost_mode.profile().socket_buffer_size);
+    crate::platform::tune_socket(&stream, tm.governor.socket_buffer());
 
     let orig_dst = match resolver.resolve(&stream) {
         Ok(Some(addr)) => addr,
@@ -427,10 +427,7 @@ async fn passthrough_stream(
         }
     };
 
-    crate::platform::tune_client_socket(
-        &upstream,
-        tm.cfg().media_boost_mode.profile().socket_buffer_size,
-    );
+    crate::platform::tune_socket(&upstream, tm.governor.socket_buffer());
     if !peeked.is_empty() {
         metrics.add_bytes_in(None, peeked.len() as u64);
         if upstream.write_all(&peeked).await.is_err() || upstream.flush().await.is_err() {
@@ -440,14 +437,52 @@ async fn passthrough_stream(
         }
     }
 
-    match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-        Ok((up, down)) => {
-            metrics.add_bytes_in(None, up);
-            metrics.add_bytes_out(None, down);
+    let mut counted = MeteredClient {
+        inner: &mut client,
+        metrics,
+    };
+    // Persist progress even when a long-lived socket is reset.
+    let _ = tokio::io::copy_bidirectional(&mut counted, &mut upstream).await;
+}
+
+struct MeteredClient<'a, S> {
+    inner: &'a mut S,
+    metrics: &'a TgProxyMetrics,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for MeteredClient<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let start = buf.filled().len();
+        let res = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) {
+            self.metrics
+                .add_bytes_in(None, (buf.filled().len() - start) as u64);
         }
-        Err(_) => {
-            // Normal reset / half-close errors can happen on passthrough TCP
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredClient<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut *self.inner).poll_write(cx, bytes);
+        if let Poll::Ready(Ok(n)) = res {
+            self.metrics.add_bytes_out(None, n as u64);
         }
+        res
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
     }
 }
 
@@ -463,10 +498,7 @@ pub struct ExplicitConnState {
 
 pub async fn handle_explicit_conn(mut stream: TcpStream, state: Arc<ExplicitConnState>) {
     let _guard = ActiveConnGuard::new(state.metrics.clone());
-    crate::platform::tune_client_socket(
-        &stream,
-        state.tm.cfg().media_boost_mode.profile().socket_buffer_size,
-    );
+    crate::platform::tune_socket(&stream, state.tm.governor.socket_buffer());
 
     let mut first = [0u8; 1];
     match tokio::time::timeout(HANDSHAKE_READ_TIMEOUT, stream.read_exact(&mut first)).await {
@@ -703,6 +735,22 @@ async fn drain_and_close<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn traffic_is_visible_before_disconnect() {
+        let (mut client, mut peer) = tokio::io::duplex(32);
+        let metrics = TgProxyMetrics::default();
+        let mut stream = MeteredClient {
+            inner: &mut client,
+            metrics: &metrics,
+        };
+        peer.write_all(b"upload").await.unwrap();
+        stream.read_exact(&mut [0; 6]).await.unwrap();
+        stream.write_all(b"download").await.unwrap();
+        let snapshot = metrics.snapshot();
+        assert_eq!((snapshot.bytes_in, snapshot.bytes_out), (6, 8));
+        stream.shutdown().await.unwrap();
+    }
 
     #[test]
     fn test_looks_like_tls_client_hello_requires_6_bytes_and_handshake_type() {

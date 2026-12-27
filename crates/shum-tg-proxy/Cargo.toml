@@ -34,6 +34,9 @@ webpki-roots = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1", features = ["fallback"] }
+
 [dev-dependencies]
 ring = "0.17"
 serde_json = { workspace = true }

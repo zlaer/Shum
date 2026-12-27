@@ -40,30 +40,28 @@ if [ -r /etc/openwrt_release ]; then
 	log "Detected ${DISTRIB_DESCRIPTION:-OpenWrt} (${DISTRIB_ARCH:-unknown})"
 	[ -n "$ARCH" ] || ARCH="${DISTRIB_ARCH:-}"
 fi
-if [ -z "$ARCH" ]; then
-	case "$(uname -m 2>/dev/null || true)" in
-		aarch64) ARCH="aarch64_cortex-a53" ;;
-		x86_64)  ARCH="x86_64" ;;
-		armv7*)  ARCH="arm_cortex-a7_neon-vfpv4" ;;
+# Keep this table identical in the standalone installer and updater.
+shum_family() {
+	case "$1" in
+		aarch64_cortex-a53|aarch64_cortex-a72|aarch64_cortex-a76|aarch64_generic) echo aarch64 ;;
+		arm_cortex-a7_neon-vfpv4) echo armv7 ;;
+		x86_64) echo x86_64 ;;
+		*) return 1 ;;
 	esac
+}
+if [ -z "$ARCH" ]; then
+	val=""
+	# A CPU family from uname does not identify the OpenWrt package ABI.
+	if command -v apk >/dev/null 2>&1; then
+		val=$(apk --print-arch 2>/dev/null || true)
+	elif command -v opkg >/dev/null 2>&1; then
+		val=$(opkg print-architecture 2>/dev/null | awk '$2 != "all" && $2 != "noarch" && $3 > rank {rank=$3; arch=$2} END {print arch}')
+	fi
+	if [ -z "$val" ] && [ "$(uname -m 2>/dev/null || true)" = x86_64 ]; then val=x86_64; fi
+	ARCH="$val"
 fi
-case "$ARCH" in
-	aarch64_cortex-a53)
-		REL_SUBDIR="aarch64"
-		log "Using target architecture: $ARCH"
-		;;
-	x86_64)
-		REL_SUBDIR="x86_64"
-		log "Using target architecture: $ARCH"
-		;;
-	arm_cortex-a7_neon-vfpv4)
-		REL_SUBDIR="armv7"
-		log "Using target architecture: $ARCH"
-		;;
-	*)
-		die "unsupported architecture '${ARCH:-unknown}' (supported: aarch64_cortex-a53, x86_64, arm_cortex-a7_neon-vfpv4)"
-		;;
-esac
+REL_SUBDIR=$(shum_family "$ARCH") || die "unsupported OpenWrt package architecture: ${ARCH:-unknown}"
+log "Using target architecture: $ARCH"
 
 PKG_MGR=""
 if command -v apk >/dev/null 2>&1; then

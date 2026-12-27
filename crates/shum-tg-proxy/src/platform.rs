@@ -81,6 +81,7 @@ const HAPPY_EYEBALLS_ADDR_STAGGER: Duration = Duration::from_millis(150);
 #[derive(Debug, Clone)]
 pub struct Socket2OutboundConnector {
     pub buffer_size: usize,
+    governor: Option<Arc<crate::performance::Governor>>,
     dns_cache: Arc<Mutex<HashMap<String, Vec<(u16, Vec<SocketAddr>, Instant)>>>>,
     dns_inflight: Arc<Mutex<HashMap<(String, u16), Arc<tokio::sync::Notify>>>>,
 }
@@ -89,6 +90,7 @@ impl Default for Socket2OutboundConnector {
     fn default() -> Self {
         Self {
             buffer_size: 256 * 1024,
+            governor: None,
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
             dns_inflight: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -99,9 +101,14 @@ impl Socket2OutboundConnector {
     pub fn with_buffer_size(buffer_size: usize) -> Self {
         Self {
             buffer_size: buffer_size.max(64 * 1024),
+            governor: None,
             dns_cache: Arc::new(Mutex::new(HashMap::new())),
             dns_inflight: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) fn adaptive(governor: Arc<crate::performance::Governor>) -> Self {
+        Self { governor: Some(governor), ..Self::default() }
     }
 
     async fn resolve_cached(&self, host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, bool)> {
@@ -223,8 +230,12 @@ impl Socket2OutboundConnector {
             IpAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
         };
         sock.set_nodelay(true)?;
-        let _ = sock.set_recv_buffer_size(self.buffer_size as u32);
-        let _ = sock.set_send_buffer_size(self.buffer_size as u32);
+        let size = self.governor.as_ref()
+            .map_or(Some(self.buffer_size), |g| g.socket_buffer());
+        if let Some(size) = size {
+            let _ = sock.set_recv_buffer_size(size as u32);
+            let _ = sock.set_send_buffer_size(size as u32);
+        }
         let _ = socket2::SockRef::from(&sock).set_keepalive(true);
 
         #[cfg(target_os = "linux")]
@@ -305,7 +316,12 @@ impl Socket2OutboundConnector {
 }
 
 pub fn tune_client_socket(stream: &TcpStream, buffer_size: usize) {
+    tune_socket(stream, Some(buffer_size));
+}
+
+pub(crate) fn tune_socket(stream: &TcpStream, buffer: Option<usize>) {
     let _ = stream.set_nodelay(true);
+    let Some(buffer_size) = buffer else { return };
     let buf = buffer_size.max(64 * 1024);
     let sock = socket2::SockRef::from(stream);
     let _ = sock.set_recv_buffer_size(buf);

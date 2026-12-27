@@ -14,22 +14,27 @@
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-TARGET=${TARGET:-aarch64-unknown-linux-musl}
 ARCH=${ARCH:-aarch64_cortex-a53}
-NFQWS_TARGET=${NFQWS_TARGET:-aarch64-linux-musl}
 VERSION=${VERSION:-$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")}
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1700000000}
 export SOURCE_DATE_EPOCH
 
-DIST="$REPO_ROOT/dist"
+DIST=${SHUM_DIST:-"$REPO_ROOT/dist"}
 # Release assets live in dist/<family>, matching the historical layout and
 # the raw.githubusercontent.com URLs used by shum-update.
 case "$ARCH" in
-    aarch64*) DIST_FAMILY="aarch64" ;;
-    x86_64*)  DIST_FAMILY="x86_64" ;;
-    arm*)     DIST_FAMILY="armv7" ;;
-    *)        DIST_FAMILY="${ARCH%%_*}" ;;
+    aarch64_cortex-a53|aarch64_cortex-a72|aarch64_cortex-a76|aarch64_generic)
+        DIST_FAMILY="aarch64"; expected=aarch64-unknown-linux-musl; native=aarch64-linux-musl ;;
+    x86_64) DIST_FAMILY="x86_64"; expected=x86_64-unknown-linux-musl; native=x86_64-linux-musl ;;
+    arm_cortex-a7_neon-vfpv4) DIST_FAMILY="armv7"; expected=armv7-unknown-linux-musleabihf; native=arm-linux-musleabihf ;;
+    *) echo "Unsupported OpenWrt architecture: $ARCH" >&2; exit 1 ;;
 esac
+TARGET=${TARGET:-$expected}
+NFQWS_TARGET=${NFQWS_TARGET:-$native}
+if [[ "$TARGET" != "$expected" || "$NFQWS_TARGET" != "$native" ]]; then
+    echo "Target mismatch for $ARCH" >&2
+    exit 1
+fi
 DIST_ARCH="$DIST/$DIST_FAMILY"
 STAGE="$REPO_ROOT/target/package-root"
 LUCI_STAGE="$REPO_ROOT/target/package-root-luci"

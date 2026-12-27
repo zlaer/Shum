@@ -3,6 +3,7 @@ pub mod error;
 pub mod fake_tls;
 pub mod metrics;
 pub mod mtproto;
+pub mod performance;
 pub mod platform;
 pub mod router;
 pub mod transport;
@@ -121,11 +122,11 @@ pub async fn start_with_overrides(
         ));
     }
 
-    let sock_buf_size = cfg.media_boost_mode.profile().socket_buffer_size;
+    let governor = Arc::new(performance::Governor::new(&cfg));
     let connector: Arc<dyn OutboundConnector> = overrides
         .outbound_connector
         .clone()
-        .unwrap_or_else(|| Arc::new(Socket2OutboundConnector::with_buffer_size(sock_buf_size)));
+        .unwrap_or_else(|| Arc::new(Socket2OutboundConnector::adaptive(governor.clone())));
 
     let resolver: Arc<dyn OriginalDstResolver> =
         if let Some(ref custom) = overrides.orig_dst_resolver {
@@ -137,12 +138,13 @@ pub async fn start_with_overrides(
         };
 
     let tls = TlsContexts::new(&overrides.custom_ca_pem)?;
-    let tm = TransportManager::new(
+    let tm = TransportManager::with_governor(
         cfg.clone(),
         overrides.clone(),
         connector.clone(),
         tls,
         metrics.clone(),
+        governor,
     );
 
     let mut addrs = BoundAddrs::default();
@@ -297,6 +299,11 @@ pub async fn start_with_overrides(
         ));
     }
 
+    let governor = tm.governor.clone();
+    let stop = cancel.clone();
+    tasks.push(tokio::spawn(async move {
+        governor.monitor(metrics, stop).await;
+    }));
     if !overrides.disable_startup_mask_probe {
         tm.prewarm_default_pools();
     }

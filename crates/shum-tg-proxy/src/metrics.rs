@@ -1,6 +1,10 @@
+#[cfg(not(target_has_atomic = "64"))]
+pub(crate) use portable_atomic::AtomicU64;
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(target_has_atomic = "64")]
+pub(crate) use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -47,9 +51,21 @@ pub struct DcStats {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TgProxyStats {
+    #[serde(default)]
+    pub performance: crate::performance::Performance,
+    #[serde(default)]
+    pub h2_first_response_ms: u64,
+    #[serde(default)]
+    pub h2_queue_ms: u64,
     pub intercepted: u64,
     pub passthrough: u64,
     pub active_connections: u64,
+    #[serde(default)]
+    pub ws_bulk_sessions: u64,
+    #[serde(default)]
+    pub ws_bulk_download_bytes: u64,
+    #[serde(default)]
+    pub ws_bulk_upload_bytes: u64,
     pub ws_connections: u64,
     pub front: u64,
     pub cf_h2: u64,
@@ -100,9 +116,15 @@ pub struct AtomicDcCounters {
 pub struct DcCounterHandle(std::sync::Arc<AtomicDcCounters>);
 
 pub struct TgProxyMetrics {
+    performance: Mutex<crate::performance::Performance>,
+    h2_first_response_ms: AtomicU64,
+    h2_queue_ms: AtomicU64,
     intercepted: AtomicU64,
     passthrough: AtomicU64,
     active_connections: AtomicU64,
+    ws_bulk_sessions: AtomicU64,
+    ws_bulk_download_bytes: AtomicU64,
+    ws_bulk_upload_bytes: AtomicU64,
     ws_connections: AtomicU64,
     front: AtomicU64,
     cf_h2: AtomicU64,
@@ -130,7 +152,7 @@ pub struct TgProxyMetrics {
     h2_errors: AtomicU64,
     per_dc: Mutex<BTreeMap<i16, std::sync::Arc<AtomicDcCounters>>>,
     top_cf_domains: Mutex<Vec<(String, u64)>>,
-    logs: Mutex<VecDeque<LogEntry>>,
+    logs: Mutex<(VecDeque<LogEntry>, usize)>,
     max_logs: usize,
     stats_seq: AtomicU64,
     log_seq: AtomicU64,
@@ -146,9 +168,15 @@ impl TgProxyMetrics {
     pub fn new(max_logs: usize) -> Self {
         let cap = max_logs.max(1);
         Self {
+            performance: Mutex::default(),
+            h2_first_response_ms: AtomicU64::new(0),
+            h2_queue_ms: AtomicU64::new(0),
             intercepted: AtomicU64::new(0),
             passthrough: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
+            ws_bulk_sessions: AtomicU64::new(0),
+            ws_bulk_download_bytes: AtomicU64::new(0),
+            ws_bulk_upload_bytes: AtomicU64::new(0),
             ws_connections: AtomicU64::new(0),
             front: AtomicU64::new(0),
             cf_h2: AtomicU64::new(0),
@@ -176,7 +204,7 @@ impl TgProxyMetrics {
             h2_errors: AtomicU64::new(0),
             per_dc: Mutex::new(BTreeMap::new()),
             top_cf_domains: Mutex::new(Vec::new()),
-            logs: Mutex::new(VecDeque::with_capacity(cap.min(1024))),
+            logs: Mutex::new((VecDeque::with_capacity(cap.min(64)), 0)),
             max_logs: cap,
             stats_seq: AtomicU64::new(1),
             log_seq: AtomicU64::new(1),
@@ -234,6 +262,14 @@ impl TgProxyMetrics {
                 Err(next) => cur = next,
             }
         }
+    }
+
+    pub(crate) fn record_bulk(&self, first: bool, upload: bool, bytes: usize) {
+        if first {
+            self.ws_bulk_sessions.fetch_add(1, Ordering::Relaxed);
+        }
+        let counter = if upload { &self.ws_bulk_upload_bytes } else { &self.ws_bulk_download_bytes };
+        counter.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     pub fn inc_ws(&self) {
@@ -428,6 +464,22 @@ impl TgProxyMetrics {
         self.bump_stats();
     }
 
+    pub(crate) fn set_performance(&self, status: &crate::performance::Performance) {
+        let mut current = self.performance.lock().unwrap_or_else(|p| p.into_inner());
+        if *current != *status {
+            current.clone_from(status);
+            self.bump_stats();
+        }
+    }
+
+    pub(crate) fn record_h2_timing(&self, first: std::time::Duration, queue: std::time::Duration) {
+        self.h2_first_response_ms
+            .store(first.as_millis() as u64, Ordering::Relaxed);
+        self.h2_queue_ms
+            .store(queue.as_millis() as u64, Ordering::Relaxed);
+        self.bump_stats();
+    }
+
     pub fn snapshot(&self) -> TgProxyStats {
         let per_dc = {
             let guard = self.per_dc.lock().unwrap_or_else(|p| p.into_inner());
@@ -448,9 +500,19 @@ impl TgProxyMetrics {
         };
 
         TgProxyStats {
+            performance: self
+                .performance
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            h2_first_response_ms: self.h2_first_response_ms.load(Ordering::Relaxed),
+            h2_queue_ms: self.h2_queue_ms.load(Ordering::Relaxed),
             intercepted: self.intercepted.load(Ordering::Relaxed),
             passthrough: self.passthrough.load(Ordering::Relaxed),
             active_connections: self.active_connections.load(Ordering::Relaxed),
+            ws_bulk_sessions: self.ws_bulk_sessions.load(Ordering::Relaxed),
+            ws_bulk_download_bytes: self.ws_bulk_download_bytes.load(Ordering::Relaxed),
+            ws_bulk_upload_bytes: self.ws_bulk_upload_bytes.load(Ordering::Relaxed),
             ws_connections: self.ws_connections.load(Ordering::Relaxed),
             front: self.front.load(Ordering::Relaxed),
             cf_h2: self.cf_h2.load(Ordering::Relaxed),
@@ -515,10 +577,22 @@ impl TgProxyMetrics {
         };
 
         let mut guard = self.logs.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= self.max_logs {
-            guard.pop_front();
+        // Bound stored text as well as entry count; the daemon also snapshots this ring.
+        let (entries, used) = &mut *guard;
+        let size = |e: &LogEntry| e.message.len() + e.target.len() + e.level.len();
+        let bytes = size(&entry);
+        const LIMIT: usize = 96 * 1024;
+        if bytes > LIMIT {
+            return;
         }
-        guard.push_back(entry);
+        while entries.len() >= self.max_logs || *used + bytes > LIMIT {
+            let Some(old) = entries.pop_front() else {
+                break;
+            };
+            *used -= size(&old);
+        }
+        *used += bytes;
+        entries.push_back(entry);
         self.log_seq.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -527,8 +601,8 @@ impl TgProxyMetrics {
         if limit == 0 {
             return Vec::new();
         }
-        let skip = guard.len().saturating_sub(limit);
-        guard.iter().skip(skip).cloned().collect()
+        let skip = guard.0.len().saturating_sub(limit);
+        guard.0.iter().skip(skip).cloned().collect()
     }
 }
 
@@ -624,6 +698,19 @@ fn write_masked_domain(token: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_over_four_gib_and_bounded_log_text() {
+        let m = TgProxyMetrics::default();
+        m.add_bytes_in(None, u32::MAX as u64);
+        m.add_bytes_in(None, 42);
+        assert_eq!(m.snapshot().bytes_in, 4_294_967_337);
+        for _ in 0..150 {
+            m.log(LogLevel::Info, "test", "x".repeat(1024));
+        }
+        let entries = m.recent_logs(1024);
+        assert!(entries.len() <= 96 && !entries.is_empty());
+    }
 
     #[test]
     fn test_ring_buffer_capacity_and_recent_limit() {

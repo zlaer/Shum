@@ -2,18 +2,29 @@
 # Router version checker and GitHub Release updater for Shum (OpenWrt apk / opkg).
 set -eu
 
+# Keep this table identical in the standalone installer and updater.
+shum_family() {
+	case "$1" in
+		aarch64_cortex-a53|aarch64_cortex-a72|aarch64_cortex-a76|aarch64_generic) echo aarch64 ;;
+		arm_cortex-a7_neon-vfpv4) echo armv7 ;;
+		x86_64) echo x86_64 ;;
+		*) return 1 ;;
+	esac
+}
+
 detect_arch() {
 	val=""
 	if [ -r /etc/openwrt_release ]; then
 		val=$(sed -n "s/^DISTRIB_ARCH=['\"]\([^'\"]*\)['\"].*/\1/p" /etc/openwrt_release | sed -n '1p')
 	fi
 	if [ -z "$val" ]; then
-		case "$(uname -m 2>/dev/null || true)" in
-			aarch64) val="aarch64_cortex-a53" ;;
-			x86_64)  val="x86_64" ;;
-			armv7*)  val="arm_cortex-a7_neon-vfpv4" ;;
-			*)       val="aarch64_cortex-a53" ;;
-		esac
+		# A CPU family from uname does not identify the OpenWrt package ABI.
+		if command -v apk >/dev/null 2>&1; then
+			val=$(apk --print-arch 2>/dev/null || true)
+		elif command -v opkg >/dev/null 2>&1; then
+			val=$(opkg print-architecture 2>/dev/null | awk '$2 != "all" && $2 != "noarch" && $3 > rank {rank=$3; arch=$2} END {print arch}')
+		fi
+		if [ -z "$val" ] && [ "$(uname -m 2>/dev/null || true)" = x86_64 ]; then val=x86_64; fi
 	fi
 	printf '%s' "$val"
 }
@@ -177,6 +188,7 @@ http_fetch() {
 }
 
 CURRENT_VERSION=$(detect_current_version)
+REL_SUBDIR=$(shum_family "$ARCH") || json_error "unsupported OpenWrt package architecture: ${ARCH:-unknown}"
 
 TMP_DIR=$(mktemp -d /tmp/shum-update.XXXXXX) || json_error "cannot create temporary directory"
 cleanup() {
@@ -308,12 +320,6 @@ fi
 # Large assets may take minutes on a throttled mobile uplink, so the caller
 # surfaces byte progress through the state channel while this runs.
 ASSET_FETCH_TIMEOUT="${SHUM_UPDATE_ASSET_TIMEOUT:-900}"
-case "$ARCH" in
-	x86_64*) REL_SUBDIR="x86_64" ;;
-	arm_*)   REL_SUBDIR="armv7" ;;
-	*)       REL_SUBDIR="aarch64" ;;
-esac
-
 fetch_release_asset() {
 	asset_name="$1"
 	dest_path="$2"

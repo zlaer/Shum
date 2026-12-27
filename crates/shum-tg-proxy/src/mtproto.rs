@@ -699,12 +699,13 @@ pub fn tg_proxy_links(host: &str, port: u16, secret: &str) -> (String, String) {
     )
 }
 
-/// Stateful MTProto packet boundary splitter keeping encrypted (`tg_enc`) and plaintext (`clt_dec`)
-/// buffers in byte-for-byte lockstep so each discrete MTProto packet becomes one WebSocket binary frame.
+/// Retain just the length header in plaintext. Move each completed ciphertext
+/// buffer to the writer instead of copying and draining two whole packets.
 pub struct MsgSplitter {
     proto_tag: ProtoTag,
     cipher_buf: Vec<u8>,
-    plain_buf: Vec<u8>,
+    header: [u8; 4],
+    packet_len: usize,
     disabled: bool,
 }
 
@@ -713,7 +714,8 @@ impl MsgSplitter {
         Self {
             proto_tag,
             cipher_buf: Vec::new(),
-            plain_buf: Vec::new(),
+            header: [0; 4],
+            packet_len: 0,
             disabled: false,
         }
     }
@@ -728,114 +730,59 @@ impl MsgSplitter {
     /// Returns an error if a malformed/zero-length/oversized MTProto frame header is observed,
     /// allowing callers to drop invalid streams without forwarding garbage upstream.
     pub fn feed(&mut self, cipher_chunk: &[u8], plain_chunk: &[u8]) -> Result<Vec<Vec<u8>>> {
-        debug_assert_eq!(cipher_chunk.len(), plain_chunk.len());
-        if cipher_chunk.is_empty() {
-            return Ok(Vec::new());
+        if cipher_chunk.len() != plain_chunk.len() {
+            return Err(TgProxyError::InvalidFrame("mismatched frame inputs".into()));
         }
-        if self.disabled {
-            if self.cipher_buf.is_empty() {
-                return Ok(vec![cipher_chunk.to_vec()]);
-            }
-            self.plain_buf.clear();
-            let mut out = std::mem::take(&mut self.cipher_buf);
-            out.extend_from_slice(cipher_chunk);
-            return Ok(vec![out]);
-        }
-
-        self.cipher_buf.extend_from_slice(cipher_chunk);
-        self.plain_buf.extend_from_slice(plain_chunk);
-
         let mut packets = Vec::new();
-        let mut offset = 0usize;
-        let total = self.plain_buf.len();
-        let mut loop_err: Option<TgProxyError> = None;
-
-        while offset < total {
-            let avail = total - offset;
-            let (header_len, payload_len) = match self.proto_tag {
-                ProtoTag::Abridged => {
-                    let first = self.plain_buf[offset];
-                    if first == 0x7F || first == 0xFF {
-                        if avail < 4 {
-                            break;
-                        }
-                        let words = u32::from_le_bytes([
-                            self.plain_buf[offset + 1],
-                            self.plain_buf[offset + 2],
-                            self.plain_buf[offset + 3],
-                            0,
-                        ]) as usize;
-                        (4usize, words.saturating_mul(4))
-                    } else {
-                        let words = (first & 0x7F) as usize;
-                        (1usize, words.saturating_mul(4))
-                    }
+        let mut pos = 0;
+        while pos < cipher_chunk.len() {
+            if self.disabled {
+                self.cipher_buf.extend_from_slice(&cipher_chunk[pos..]);
+                packets.push(std::mem::take(&mut self.cipher_buf));
+                break;
+            }
+            if self.packet_len == 0 {
+                let have = self.cipher_buf.len();
+                let first = if have == 0 { plain_chunk[pos] } else { self.header[0] };
+                let short = self.proto_tag == ProtoTag::Abridged && first & 0x7f != 0x7f;
+                let hdr = if short { 1 } else { 4 };
+                let take = (hdr - have).min(plain_chunk.len() - pos);
+                self.header[have..have + take].copy_from_slice(&plain_chunk[pos..pos + take]);
+                self.cipher_buf.extend_from_slice(&cipher_chunk[pos..pos + take]);
+                pos += take;
+                if have + take < hdr {
+                    break;
                 }
-                ProtoTag::Intermediate | ProtoTag::PaddedIntermediate => {
-                    if avail < 4 {
-                        break;
-                    }
-                    let raw_len = u32::from_le_bytes([
-                        self.plain_buf[offset],
-                        self.plain_buf[offset + 1],
-                        self.plain_buf[offset + 2],
-                        self.plain_buf[offset + 3],
-                    ]);
-                    let len = (raw_len & 0x7FFF_FFFF) as usize;
-                    if len < 4 {
-                        self.disabled = true;
-                        loop_err = Some(TgProxyError::InvalidFrame(format!(
-                            "invalid intermediate/padded frame length {len} (< 4)"
-                        )));
-                        break;
-                    }
-                    (4usize, len)
+                let raw = u32::from_le_bytes(self.header);
+                let payload = match self.proto_tag {
+                    ProtoTag::Abridged if short => usize::from(first & 0x7f) * 4,
+                    ProtoTag::Abridged => ((raw >> 8) as usize) * 4,
+                    _ => (raw & 0x7fff_ffff) as usize,
+                };
+                if !(4..=MAX_MTPROTO_FRAME_LEN).contains(&payload) {
+                    self.disabled = true;
+                    self.cipher_buf.extend_from_slice(&cipher_chunk[pos..]);
+                    return Err(TgProxyError::InvalidFrame(format!("invalid MTProto frame length {payload}")));
                 }
-            };
-
-            if payload_len == 0 {
-                self.disabled = true;
-                loop_err = Some(TgProxyError::InvalidFrame(
-                    "zero-length MTProto frame header".to_string(),
-                ));
-                break;
+                self.packet_len = hdr + payload;
+                // Limit speculative memory for a header followed by a stalled sender.
+                self.cipher_buf.reserve_exact(payload.min(16 * 1024));
             }
-            if payload_len > MAX_MTPROTO_FRAME_LEN {
-                self.disabled = true;
-                loop_err = Some(TgProxyError::InvalidFrame(format!(
-                    "oversized MTProto frame length {payload_len} > {MAX_MTPROTO_FRAME_LEN}"
-                )));
-                break;
+            let take = (self.packet_len - self.cipher_buf.len()).min(cipher_chunk.len() - pos);
+            self.cipher_buf.extend_from_slice(&cipher_chunk[pos..pos + take]);
+            pos += take;
+            if self.cipher_buf.len() == self.packet_len {
+                packets.push(std::mem::take(&mut self.cipher_buf));
+                self.packet_len = 0;
             }
-
-            let packet_len = header_len + payload_len;
-            if avail < packet_len {
-                break;
-            }
-
-            packets.push(self.cipher_buf[offset..offset + packet_len].to_vec());
-            offset += packet_len;
         }
-
-        if offset > 0 {
-            self.cipher_buf.drain(..offset);
-            self.plain_buf.drain(..offset);
-        }
-
-        if let Some(err) = loop_err {
-            return Err(err);
-        }
-
         Ok(packets)
     }
 
     /// Flushes any trailing incomplete bytes when the client closes cleanly at EOF.
     pub fn flush(&mut self) -> Option<Vec<u8>> {
-        if self.cipher_buf.is_empty() {
-            return None;
-        }
-        self.plain_buf.clear();
-        Some(std::mem::take(&mut self.cipher_buf))
+        self.packet_len = 0;
+        (!self.cipher_buf.is_empty()).then(|| std::mem::take(&mut self.cipher_buf))
     }
 
     pub fn has_pending(&self) -> bool {
@@ -847,6 +794,14 @@ impl MsgSplitter {
 /// any `PaddedIntermediate` outer padding) for `CfH2Pool` HTTP/2 `POST /api`.
 /// Returns `Ok(Some((body, consumed)))`, `Ok(None)` if incomplete, or `Err` on invalid framing.
 pub fn pop_h2_packet(plain_buf: &[u8], proto_tag: ProtoTag) -> Result<Option<(Vec<u8>, usize)>> {
+    Ok(h2_packet(plain_buf, proto_tag)?.map(|(range, n)| (plain_buf[range].to_vec(), n)))
+}
+
+/// Borrow the payload until the bridge has capacity to dispatch it.
+pub(crate) fn h2_packet(
+    plain_buf: &[u8],
+    proto_tag: ProtoTag,
+) -> Result<Option<(std::ops::Range<usize>, usize)>> {
     if plain_buf.is_empty() {
         return Ok(None);
     }
@@ -891,7 +846,7 @@ pub fn pop_h2_packet(plain_buf: &[u8], proto_tag: ProtoTag) -> Result<Option<(Ve
         return Ok(None);
     }
 
-    let mut body = plain_buf[header_len..total].to_vec();
+    let mut body = &plain_buf[header_len..total];
     if proto_tag == ProtoTag::PaddedIntermediate {
         let (packet_len, max_pad) = if body[0..8] == [0u8; 8] {
             let msg_len = u32::from_le_bytes([body[16], body[17], body[18], body[19]]) as usize;
@@ -904,7 +859,7 @@ pub fn pop_h2_packet(plain_buf: &[u8], proto_tag: ProtoTag) -> Result<Option<(Ve
                 "invalid padded MTProto packet inner length {packet_len} for outer {length}"
             )));
         }
-        body.truncate(packet_len);
+        body = &body[..packet_len];
     }
 
     if body.len() > MAX_H2_PACKET_LEN || !body.len().is_multiple_of(4) {
@@ -915,58 +870,48 @@ pub fn pop_h2_packet(plain_buf: &[u8], proto_tag: ProtoTag) -> Result<Option<(Ve
         )));
     }
 
-    Ok(Some((body, total)))
+    Ok(Some((header_len..header_len + body.len(), total)))
 }
 
 /// Frames a server reply body (or 4-byte negative MTProto transport error like `-404`)
 /// back into client transport framing prior to `clt_enc` encryption.
 pub fn encode_mtproto_reply(body: &[u8], proto_tag: ProtoTag) -> Result<Vec<u8>> {
-    if body.is_empty() || body.len() > MAX_H2_PACKET_LEN || !body.len().is_multiple_of(4) {
+    let mut packet = Vec::with_capacity(body.len() + 7);
+    packet.extend_from_slice(&[0; 4]);
+    packet.extend_from_slice(body);
+    let offset = frame_reply(&mut packet, proto_tag)?;
+    packet.drain(..offset);
+    Ok(packet)
+}
+
+/// Frame in place and return the first byte to send (short headers use the last slot).
+pub(crate) fn frame_reply(packet: &mut Vec<u8>, proto_tag: ProtoTag) -> Result<usize> {
+    let len = packet.len().saturating_sub(4);
+    if len == 0 || len > MAX_H2_PACKET_LEN || !len.is_multiple_of(4) {
         return Err(TgProxyError::InvalidFrame(format!(
-            "invalid MTProto reply body length {}",
-            body.len()
+            "invalid MTProto reply body length {len}"
         )));
     }
-
     match proto_tag {
+        ProtoTag::Abridged if len / 4 < 0x7f => {
+            packet[3] = (len / 4) as u8;
+            return Ok(3);
+        }
         ProtoTag::Abridged => {
-            let words = body.len() / 4;
-            if words < 0x7F {
-                let mut out = Vec::with_capacity(1 + body.len());
-                out.push(words as u8);
-                out.extend_from_slice(body);
-                Ok(out)
-            } else {
-                let mut out = Vec::with_capacity(4 + body.len());
-                out.push(0x7F);
-                let w_bytes = (words as u32).to_le_bytes();
-                out.extend_from_slice(&w_bytes[0..3]);
-                out.extend_from_slice(body);
-                Ok(out)
-            }
+            packet[0] = 0x7f;
+            packet[1..4].copy_from_slice(&((len / 4) as u32).to_le_bytes()[..3]);
         }
-        ProtoTag::Intermediate => {
-            let mut out = Vec::with_capacity(4 + body.len());
-            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            out.extend_from_slice(body);
-            Ok(out)
-        }
-        ProtoTag::PaddedIntermediate => {
-            let mut pad_byte = [0u8; 1];
-            rand::thread_rng().fill_bytes(&mut pad_byte);
-            let pad_len = (pad_byte[0] % 4) as usize;
-            let mut pad = vec![0u8; pad_len];
-            if pad_len > 0 {
-                rand::thread_rng().fill_bytes(&mut pad);
+        ProtoTag::Intermediate | ProtoTag::PaddedIntermediate => {
+            if proto_tag == ProtoTag::PaddedIntermediate {
+                let mut random = [0; 4];
+                rand::thread_rng().fill_bytes(&mut random);
+                packet.extend_from_slice(&random[1..1 + (random[0] % 4) as usize]);
             }
-            let total_len = (body.len() + pad_len) as u32;
-            let mut out = Vec::with_capacity(4 + body.len() + pad_len);
-            out.extend_from_slice(&total_len.to_le_bytes());
-            out.extend_from_slice(body);
-            out.extend_from_slice(&pad);
-            Ok(out)
+            let size = (packet.len() - 4) as u32;
+            packet[..4].copy_from_slice(&size.to_le_bytes());
         }
     }
+    Ok(0)
 }
 
 #[cfg(test)]

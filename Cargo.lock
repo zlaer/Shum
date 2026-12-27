@@ -393,6 +393,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -596,7 +602,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shum-core"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "ipnet",
  "miniz_oxide",
@@ -606,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "shum-tg-proxy"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "aes",
  "base64",
@@ -618,6 +624,7 @@ dependencies = [
  "httparse",
  "ipnet",
  "libc",
+ "portable-atomic",
  "rand",
  "ring",
  "rustls",
@@ -638,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "shumd"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",

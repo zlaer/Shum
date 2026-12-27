@@ -246,7 +246,7 @@ pub struct WsReader {
     inner: ReadHalf<WsStream>,
     buf: BytesMut,
     writer: Arc<Mutex<WsWriter>>,
-    fragmented: Option<Vec<u8>>,
+    fragmented: Option<BytesMut>,
     closed: bool,
 }
 
@@ -442,7 +442,7 @@ impl WsWriter {
         for frame in frames {
             self.append_masked_frame(OP_BINARY, frame);
         }
-        self.inner.write_all(&self.scratch).await?;
+        self.flush_scratch().await?;
         self.inner.flush().await?;
         Ok(())
     }
@@ -510,7 +510,16 @@ impl WsWriter {
         self.scratch.reserve(14 + payload.len());
         self.append_masked_frame(opcode, payload);
         // Write header + masked payload together so one frame becomes one record/write.
+        self.flush_scratch().await
+    }
+
+    async fn flush_scratch(&mut self) -> Result<()> {
         self.inner.write_all(&self.scratch).await?;
+        self.scratch.clear();
+        // Keep a normal frame hot but release exceptional bursts before the next idle period.
+        if self.scratch.capacity() > 256 * 1024 {
+            self.scratch.shrink_to(64 * 1024 + 14);
+        }
         Ok(())
     }
 
@@ -522,16 +531,18 @@ impl WsWriter {
 }
 
 impl WsReader {
-    /// Cancel-safe under `tokio::select!`: partial TCP segments stay inside
-    /// `self.buf` and pending fragments stay on `self.fragmented` until complete.
     pub async fn recv_message(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.recv_bytes(8192).await?.map(|data| data.to_vec()))
+    }
+
+    /// Keep incomplete frames in the reader when select cancels a read.
+    /// The bridge can consume an unfragmented payload in place.
+    pub(crate) async fn recv_bytes(&mut self, chunk: usize) -> Result<Option<BytesMut>> {
         if self.closed {
             return Ok(None);
         }
-
-        let mut payload = Vec::new();
         loop {
-            let Some((fin, opcode)) = self.read_frame_into(&mut payload).await? else {
+            let Some((fin, opcode, payload)) = self.read_frame(chunk).await? else {
                 self.fragmented = None;
                 self.closed = true;
                 return Ok(None);
@@ -570,7 +581,7 @@ impl WsReader {
                     if fin {
                         return Ok(Some(payload));
                     }
-                    self.fragmented = Some(std::mem::take(&mut payload));
+                    self.fragmented = Some(payload);
                 }
                 OP_CONT => {
                     let Some(ref mut acc) = self.fragmented else {
@@ -607,7 +618,6 @@ impl WsReader {
     /// reported as dead and dropped instead of handed to a session.
     pub async fn wait_pong(&mut self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut payload = Vec::new();
         loop {
             if self.closed {
                 return false;
@@ -616,10 +626,10 @@ impl WsReader {
             if remaining.is_zero() {
                 return false;
             }
-            let frame = tokio::time::timeout(remaining, self.read_frame_into(&mut payload)).await;
+            let frame = tokio::time::timeout(remaining, self.read_frame(4096)).await;
             match frame {
-                Ok(Ok(Some((_, OP_PONG)))) => return true,
-                Ok(Ok(Some((_, OP_PING)))) => {
+                Ok(Ok(Some((_, OP_PONG, _)))) => return true,
+                Ok(Ok(Some((_, OP_PING, payload)))) => {
                     let mut w = self.writer.lock().await;
                     let _ = w.send_pong(&payload).await;
                 }
@@ -631,12 +641,20 @@ impl WsReader {
         }
     }
 
-    async fn read_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<(bool, u8)>> {
+    async fn read_frame(&mut self, chunk: usize) -> Result<Option<(bool, u8, BytesMut)>> {
         loop {
-            if let Some((fin, opcode)) = try_take_frame(&mut self.buf, out)? {
-                return Ok(Some((fin, opcode)));
+            if let Some(frame) = try_take_frame(&mut self.buf)? {
+                return Ok(Some(frame));
             }
-            let n = self.inner.read_buf(&mut self.buf).await?;
+            // Drop oversized backing storage after a burst. Avoid preallocating
+            // an entire frame from its header before the bytes arrive.
+            if self.buf.is_empty() && self.buf.capacity() > 2 * chunk {
+                self.buf = BytesMut::new();
+            }
+            if self.buf.capacity() - self.buf.len() < 1024 {
+                self.buf.reserve(chunk);
+            }
+            let n = (&mut self.inner).take(chunk as u64).read_buf(&mut self.buf).await?;
             if n == 0 {
                 if !self.buf.is_empty() {
                     return Err(TgProxyError::WsProtocol(
@@ -649,7 +667,7 @@ impl WsReader {
     }
 }
 
-fn try_take_frame(buf: &mut BytesMut, out: &mut Vec<u8>) -> Result<Option<(bool, u8)>> {
+fn try_take_frame(buf: &mut BytesMut) -> Result<Option<(bool, u8, BytesMut)>> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -704,9 +722,8 @@ fn try_take_frame(buf: &mut BytesMut, out: &mut Vec<u8>) -> Result<Option<(bool,
             buf[mask_offset + 3],
         ]
     });
-    out.clear();
-    out.extend_from_slice(&buf[hdr_len..total_len]);
-    buf.advance(total_len);
+    let mut out = buf.split_to(total_len);
+    out.advance(hdr_len);
 
     if let Some(mk) = mask_key {
         for (i, b) in out.iter_mut().enumerate() {
@@ -714,7 +731,7 @@ fn try_take_frame(buf: &mut BytesMut, out: &mut Vec<u8>) -> Result<Option<(bool,
         }
     }
 
-    Ok(Some((fin, opcode)))
+    Ok(Some((fin, opcode, out)))
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
@@ -726,6 +743,23 @@ mod tests {
     use super::*;
     use crate::platform::Socket2OutboundConnector;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn large_frame_is_borrowed_and_trailing_data_remains_intact() {
+        let mut buf = BytesMut::from(&[0x82, 127][..]);
+        buf.extend_from_slice(&65536u64.to_be_bytes());
+        buf.resize(65545, 37);
+        assert!(try_take_frame(&mut buf).unwrap().is_none());
+        buf.extend_from_slice(&[37, 0x82, 0x81, 1, 2, 3, 4, 43]);
+        let ptr = buf[10..].as_ptr();
+        let (_, _, mut frame) = try_take_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(frame.as_ptr(), ptr);
+        assert_eq!(frame.len(), 65536);
+        frame.fill(0);
+        let (_, _, next) = try_take_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(&next[..], &[42]);
+        assert!(buf.is_empty());
+    }
 
     #[tokio::test]
     async fn test_raw_websocket_upgrade_ping_pong_and_fragmentation() {

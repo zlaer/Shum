@@ -54,7 +54,7 @@ if ($env:OS -eq "Windows_NT" -and $Target -like "*linux-musl*") {
     }
 }
 
-if ($Linker) { $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = $Linker }
+if ($Linker) { Set-Item "env:CARGO_TARGET_$($Target.ToUpperInvariant().Replace('-', '_'))_LINKER" $Linker }
 $cargoArgs = @("build", "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"), "--target", $Target, "-p", "shumd", "--bin", "shumd")
 if ($Profile -eq "release") { $cargoArgs += "--release" }
 if ($useZigbuild) {

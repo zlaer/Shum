@@ -804,6 +804,64 @@ async fn obfs2_intermediate_roundtrip(
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn ws_bulk_transfer_on_regular_dc() {
+    // Loopback only. No external transports or public data centres.
+    let (ws_addr, _records, ws_cancel) = spawn_mock_ws_server(MockWssOptions {
+        tls_acceptor: None, force_status: None, retry_after: None,
+        redirect_location: None, send_ping: true, fragment_reply: false,
+    }).await;
+    let cfg = TgProxyConfig {
+        media_boost_mode: shum_core::MediaBoostMode::Auto,
+        transparent_enabled: true,
+        transparent_listen_v4: "127.0.0.1:0".into(),
+        transparent_listen_v6: String::new(),
+        explicit_enabled: false,
+        dc_redirects: vec![DcRedirect { dc: 2, ip: IpAddr::V4(Ipv4Addr::LOCALHOST) }],
+        pool_size: 1, fallback_cfproxy: false, tcp_fallback: false, bypass_mark: 0,
+        ..Default::default()
+    };
+    let metrics = Arc::new(TgProxyMetrics::new(8));
+    let overrides = TgProxyRuntimeOverrides {
+        orig_dst_override: Some(ws_addr), wss_endpoint: Some(format!("ws://{ws_addr}")),
+        disable_startup_mask_probe: true,
+        ..Default::default()
+    };
+    let handle = start_with_overrides(cfg, metrics.clone(), CancellationToken::new(), overrides).await.unwrap();
+    let addr = handle.local_addrs().transparent_v4.unwrap();
+    let (init, mut enc, mut dec) = build_client_obfs2(ProtoTag::Intermediate, 2, None);
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream.write_all(&init).await.unwrap();
+    let start = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for i in 0..10u8 {
+            let payload = vec![i; if i == 0 || i == 9 { 40 } else { 128 * 1024 }];
+            let mut wire = encode_intermediate(&payload, false);
+            enc.apply_keystream(&mut wire);
+            stream.write_all(&wire).await.unwrap();
+            stream.read_exact(&mut wire).await.unwrap();
+            dec.apply_keystream(&mut wire);
+            assert_eq!(wire[..4], (payload.len() as u32).to_le_bytes());
+            assert!(wire[4..] == payload);
+            if i == 0 { assert_eq!(metrics.snapshot().ws_bulk_sessions, 0); }
+            tokio::time::sleep(Duration::from_millis(32)).await;
+        }
+    }).await.unwrap();
+    let st = metrics.snapshot();
+    assert_eq!(st.ws_bulk_sessions, 1);
+    assert!(st.ws_bulk_download_bytes > 512 * 1024);
+    assert!(st.ws_bulk_upload_bytes > 512 * 1024);
+    assert_eq!(st.h2_requests, 0);
+    assert_eq!(st.errors, 0);
+    assert_eq!(st.per_dc[&2].connections, 1);
+    println!("WS echo 1 MiB each way, paced: {:?}, bulk up={}, down={}", start.elapsed(), st.ws_bulk_upload_bytes, st.ws_bulk_download_bytes);
+    drop(stream);
+    handle.shutdown();
+    handle.join().await;
+    ws_cancel.cancel();
+}
+
+#[tokio::test]
 async fn test_f06_transparent_raw_obfs2_ip_to_dc_and_passthrough() {
     let (ws_addr, ws_records, ws_cancel) = spawn_mock_ws_server(MockWssOptions {
         tls_acceptor: None,
@@ -2087,6 +2145,30 @@ async fn test_mobile_plain_mtproto_workerless_cascade_and_blackhole_ip_cooldown(
 
 #[tokio::test]
 async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
+    run_local_lanes(0, 0, shum_core::MediaBoostMode::Balanced).await;
+}
+
+/// Opt in only. No public endpoints, filesystem payloads, or router reconfiguration.
+#[tokio::test]
+#[ignore = "loopback performance measurement"]
+async fn local_media_transfer() {
+    let mib = std::env::var("SHUM_TEST_MIB")
+        .unwrap_or_else(|_| "10".into())
+        .parse::<usize>()
+        .unwrap();
+    let rate = std::env::var("SHUM_TEST_MBPS")
+        .unwrap_or_else(|_| "0".into())
+        .parse::<u64>()
+        .unwrap();
+    let mode = std::env::var("SHUM_TEST_MODE")
+        .unwrap_or_else(|_| "balanced".into())
+        .parse()
+        .unwrap();
+    assert!((1..=200).contains(&mib));
+    run_local_lanes(mib, rate, mode).await;
+}
+
+async fn run_local_lanes(mib: usize, rate: u64, mode: shum_core::MediaBoostMode) {
     use shum_tg_proxy::bridge::ClientBridgeContext;
     use shum_tg_proxy::transport::{MediaRoute, PoolKey, TransportManager};
 
@@ -2115,24 +2197,27 @@ async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
                         let acc = acc.clone();
                         let hits_bg = hits_bg.clone();
                         tokio::spawn(async move {
+                            tcp.set_nodelay(true).unwrap();
                             let Ok(tls) = acc.accept(tcp).await else { return };
                             let Ok(mut conn) = h2::server::handshake(tls).await else { return };
                             while let Some(Ok((req, mut respond))) = conn.accept().await {
-                                let method = req.method().clone();
-                                let mut bs = req.into_body();
-                                let mut body = Vec::new();
-                                while let Some(Ok(c)) = bs.data().await {
-                                    let _ = bs.flow_control().release_capacity(c.len());
-                                    body.extend_from_slice(&c);
-                                }
-                                if method == http::Method::HEAD {
-                                    let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
-                                    let _ = respond.send_response(resp, true);
-                                    continue;
-                                }
-                                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
-                                let d = if n % 2 == 0 { delay_ms_even } else { delay_ms_odd };
+                                // The connection must keep polling while DATA frames arrive.
+                                let hits_bg = hits_bg.clone();
                                 tokio::spawn(async move {
+                                    let method = req.method().clone();
+                                    let mut bs = req.into_body();
+                                    let mut body = Vec::new();
+                                    while let Some(Ok(c)) = bs.data().await {
+                                        let _ = bs.flow_control().release_capacity(c.len());
+                                        body.extend_from_slice(&c);
+                                    }
+                                    if method == http::Method::HEAD {
+                                        let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                                        let _ = respond.send_response(resp, true);
+                                        return;
+                                    }
+                                    let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                                    let d = if n % 2 == 0 { delay_ms_even } else { delay_ms_odd };
                                     if d > 0 {
                                         tokio::time::sleep(Duration::from_millis(d)).await;
                                     }
@@ -2155,8 +2240,9 @@ async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
     }
 
     // Lane 1 stalls even packets (90ms) while faster on odd (5ms) so H2 replies complete out of order!
-    let (addr1, hits1, c1) = spawn_delayed_h2(h2_acc.clone(), 90, 5).await;
-    let (addr2, hits2, c2) = spawn_delayed_h2(h2_acc, 5, 90).await;
+    let (slow, fast) = if mib == 0 { (90, 5) } else { (0, 0) };
+    let (addr1, hits1, c1) = spawn_delayed_h2(h2_acc.clone(), slow, fast).await;
+    let (addr2, hits2, c2) = spawn_delayed_h2(h2_acc, fast, slow).await;
 
     struct DualHostConnector {
         a1: SocketAddr,
@@ -2176,8 +2262,16 @@ async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
             _port: u16,
             _bypass_mark: u32,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send + 'a>> {
-            let target = if host.contains("d2.") { self.a2 } else { self.a1 };
-            Box::pin(TcpStream::connect(target))
+            let target = if host.contains("d2.") {
+                self.a2
+            } else {
+                self.a1
+            };
+            Box::pin(async move {
+                let sock = TcpStream::connect(target).await?;
+                sock.set_nodelay(true)?;
+                Ok(sock)
+            })
         }
     }
 
@@ -2185,7 +2279,7 @@ async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
         cf_proxy_domain: "d1.co.uk,d2.co.uk".to_string(),
         fallback_cfproxy: true,
         tcp_fallback: false,
-        media_boost_mode: shum_core::MediaBoostMode::Balanced,
+        media_boost_mode: mode,
         ..TgProxyConfig::default()
     };
     let ov = TgProxyRuntimeOverrides {
@@ -2223,23 +2317,18 @@ async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
         MediaRoute::CfH2(lanes) => lanes,
         _ => panic!("expected MediaRoute::CfH2 directly after media early death"),
     };
-    assert_eq!(pre_lanes.len(), 2);
+    if mib == 0 {
+        assert_eq!(pre_lanes.len(), 2);
+    } else {
+        assert!(!pre_lanes.is_empty());
+    }
 
     let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let srv_addr = srv_listener.local_addr().unwrap();
     let mut client = TcpStream::connect(srv_addr).await.unwrap();
     let (server_stream, _) = srv_listener.accept().await.unwrap();
-
-    let mut plain_stream = Vec::new();
-    let mut expected_bodies = Vec::new();
-    for idx in 0..8usize {
-        let mut p = vec![0x11u8 + idx as u8; 40];
-        p[0..8].copy_from_slice(b"MEDIAKEY");
-        plain_stream.extend_from_slice(&encode_intermediate(&p, false));
-        expected_bodies.push(p);
-    }
-    client.write_all(&plain_stream).await.unwrap();
-    client.shutdown().await.unwrap();
+    client.set_nodelay(true).unwrap();
+    server_stream.set_nodelay(true).unwrap();
 
     let ctx = ClientBridgeContext {
         stream: server_stream,
@@ -2254,6 +2343,77 @@ async fn test_cf_h2_multi_lane_pipelining_preserves_seq_order_across_lanes() {
         clt_dec: None,
         clt_enc: None,
     };
+
+    if mib != 0 {
+        // Bound memory independently of the payload size. Every 16th block is
+        // followed by a small message travelling through the same stream.
+        let server = tokio::spawn(shum_tg_proxy::bridge::dispatch_and_bridge(tm, metrics, ctx));
+        let (mut reader, mut writer) = client.into_split();
+        let start = tokio::time::Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let upload = async move {
+            for i in 0..mib * 32 {
+                if rate != 0 {
+                    let when = Duration::from_micros(i as u64 * 32768 * 8 / rate);
+                    tokio::time::sleep_until(start + when).await;
+                }
+                let body = vec![(i % 250 + 1) as u8; 32768];
+                writer
+                    .write_all(&encode_intermediate(&body, false))
+                    .await
+                    .unwrap();
+                if i % 16 == 15 {
+                    tx.send(tokio::time::Instant::now()).await.unwrap();
+                    writer
+                        .write_all(&encode_intermediate(&[251; 40], false))
+                        .await
+                        .unwrap();
+                }
+            }
+            writer.shutdown().await.unwrap();
+        };
+        let download = async move {
+            let mut delays = Vec::new();
+            let mut body = vec![0; 32768];
+            for i in 0..mib * 32 {
+                assert_eq!(reader.read_u32_le().await.unwrap(), 32768);
+                reader.read_exact(&mut body).await.unwrap();
+                assert!(body.iter().all(|v| *v == (i % 250 + 1) as u8));
+                if i % 16 == 15 {
+                    assert_eq!(reader.read_u32_le().await.unwrap(), 40);
+                    reader.read_exact(&mut body[..40]).await.unwrap();
+                    assert_eq!(&body[..40], &[251; 40]);
+                    delays.push(rx.recv().await.unwrap().elapsed().as_millis());
+                }
+            }
+            delays.sort_unstable();
+            delays[(delays.len() * 95).div_ceil(100) - 1]
+        };
+        let (_, p95) = tokio::time::timeout(Duration::from_secs(180), async {
+            tokio::join!(upload, download)
+        })
+        .await
+        .unwrap();
+        let elapsed = start.elapsed().as_secs_f64();
+        server.await.unwrap().unwrap();
+        println!(
+            "transfer mib={mib} mbps={rate} mode={mode} seconds={elapsed:.4} small_p95_ms={p95}"
+        );
+        c1.cancel();
+        c2.cancel();
+        return;
+    }
+
+    let mut plain_stream = Vec::new();
+    let mut expected_bodies = Vec::new();
+    for idx in 0..8usize {
+        let mut p = vec![0x11u8 + idx as u8; 40];
+        p[0..8].copy_from_slice(b"MEDIAKEY");
+        plain_stream.extend_from_slice(&encode_intermediate(&p, false));
+        expected_bodies.push(p);
+    }
+    client.write_all(&plain_stream).await.unwrap();
+    client.shutdown().await.unwrap();
 
     shum_tg_proxy::bridge::dispatch_and_bridge(tm.clone(), metrics.clone(), ctx)
         .await

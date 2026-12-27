@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.1"
 edition = "2021"
 license = "MIT"
 authors = ["Shum Contributors"]
@@ -52,3 +52,13 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Optimise the hot I/O path for speed, keep the rest of the firmware small.
+[profile.release.package.shum-tg-proxy]
+opt-level = 3
+
+[profile.release.package.h2]
+opt-level = 3
+
+[profile.release.package.tokio]
+opt-level = 3

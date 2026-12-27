@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aes::cipher::StreamCipher;
-use bytes::{Buf, Bytes, BytesMut};
-use http::{Method, Request, StatusCode, header};
+use bytes::{Bytes, BytesMut};
+use http::{header, Method, Request, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -15,13 +15,10 @@ use shum_core::MediaBoostProfile;
 use crate::error::{Result, TgProxyError};
 use crate::metrics::{DcCounterHandle, LogLevel, TgProxyMetrics};
 use crate::mtproto::{
-    Aes256Ctr, DecodedDc, MsgSplitter, ProtoTag, build_relay_init, encode_mtproto_reply,
-    pop_h2_packet,
+    build_relay_init, encode_mtproto_reply, frame_reply, h2_packet, Aes256Ctr, DecodedDc,
+    MsgSplitter, ProtoTag, MAX_H2_PACKET_LEN,
 };
-use crate::transport::{
-    H2_MAX_LANE_REPLY_BYTES, H2_REQUEST_TIMEOUT, H2Lane, MediaRoute, PoolKey, TransportManager,
-    WsOrCf,
-};
+use crate::transport::{H2Lane, MediaRoute, PoolKey, TransportManager, WsOrCf, H2_REQUEST_TIMEOUT};
 use crate::ws_client::{RawWebSocket, WsReader, WsWriter};
 
 const BRIDGE_BUF_SIZE: usize = 65_536;
@@ -547,6 +544,57 @@ const REDIAL_QUICK_DEATH_WINDOW: Duration = Duration::from_secs(1);
 /// How long the downlink keeps draining after the client hung up.
 const CLIENT_EOF_DRAIN: Duration = Duration::from_secs(2);
 
+// A phone can download files on a regular DC socket. Detect sustained traffic
+// independently per direction. Never reinterpret the protocol DC or switch
+// transports under a live stream.
+struct TrafficWindow {
+    since: Instant,
+    bytes: usize,
+    last_burst: Option<Instant>,
+}
+
+impl TrafficWindow {
+    fn new(now: Instant) -> Self {
+        Self { since: now, bytes: 0, last_burst: None }
+    }
+
+    fn observe(&mut self, n: usize, now: Instant) -> bool {
+        if now.duration_since(self.since) >= Duration::from_secs(2) {
+            self.since = now;
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(n);
+        if self.bytes >= 256 * 1024 {
+            self.last_burst = Some(now);
+            self.since = now;
+            self.bytes = 0;
+        }
+        self.active(now)
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.last_burst.is_some_and(|t| now.duration_since(t) < Duration::from_secs(8))
+    }
+}
+
+#[cfg(test)]
+mod traffic_tests {
+    use super::*;
+    #[test]
+    fn small_messages_stay_small_and_a_burst_expires() {
+        let start = Instant::now();
+        let mut traffic = TrafficWindow::new(start);
+        for i in 0..50 {
+            assert!(!traffic.observe(8192, start + Duration::from_millis(i * 100)));
+        }
+        let now = start + Duration::from_secs(7);
+        assert!(!traffic.observe(128 * 1024, now));
+        assert!(traffic.observe(128 * 1024, now + Duration::from_millis(100)));
+        assert!(traffic.active(now + Duration::from_secs(6)));
+        assert!(!traffic.observe(50, now + Duration::from_secs(9)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn bridge_ws_session<S>(
     ctx: ClientBridgeContext<S>,
@@ -615,9 +663,15 @@ where
     let mut quick_deaths = 0usize;
     let mut sess_in = 0u64;
     let mut sess_out = 0u64;
-    let mut cbuf = vec![0u8; BRIDGE_BUF_SIZE];
-    let mut plain = Vec::with_capacity(BRIDGE_BUF_SIZE);
-    let mut cipher = Vec::with_capacity(BRIDGE_BUF_SIZE);
+    drop(initial_plain);
+    let mut upload = TrafficWindow::new(started);
+    let mut download = TrafficWindow::new(started);
+    let mut counted_bulk = false;
+    let chunk_size = |bulk: bool| {
+        redial.as_ref().map_or(BRIDGE_BUF_SIZE, |p| p.tm.governor.ws_chunk(bulk))
+    };
+    let mut cbuf = vec![0u8; chunk_size(false)];
+    let mut cipher = Vec::new();
     let keepalive_interval = ws_keepalive_interval();
     // The upstream went away while the client was silent: nothing is in flight,
     // so the re-dial is deferred until the app actually writes something. A leg
@@ -627,9 +681,17 @@ where
     let end: SessionEnd;
 
     loop {
+        // The WS reader is cancel-safe. Give replies a turn even under sustained upload.
+        let now = Instant::now();
+        let chunk = chunk_size(upload.active(now));
+        let down_chunk = chunk_size(dc_key < 0 || download.active(now));
+        if chunk != cbuf.len() {
+            cbuf.resize(chunk, 0);
+            cbuf.shrink_to_fit();
+            cipher.clear();
+            cipher.shrink_to(chunk);
+        }
         tokio::select! {
-            biased;
-
             read = clt_read.read(&mut cbuf) => {
                 let n = match read {
                     Ok(n) => n,
@@ -653,7 +715,7 @@ where
                     up.close(1000).await;
                     let deadline = tokio::time::Instant::now() + CLIENT_EOF_DRAIN;
                     loop {
-                        let next = tokio::time::timeout_at(deadline, up.reader.recv_message()).await;
+                        let next = tokio::time::timeout_at(deadline, up.reader.recv_bytes(down_chunk)).await;
                         match next {
                             Ok(Ok(Some(mut data))) => {
                                 if data.is_empty() {
@@ -710,19 +772,22 @@ where
                     need_redial = false;
                 }
 
-                plain.clear();
-                plain.extend_from_slice(&cbuf[..n]);
+                if upload.observe(n, Instant::now()) {
+                    metrics.record_bulk(!counted_bulk, true, n);
+                    counted_bulk = true;
+                }
+                let plain = &mut cbuf[..n];
                 if let Some(ref mut dec) = clt_dec {
-                    dec.apply_keystream(&mut plain);
+                    dec.apply_keystream(plain);
                 }
 
                 cipher.clear();
-                cipher.extend_from_slice(&plain);
+                cipher.extend_from_slice(plain);
                 up.enc.apply_keystream(&mut cipher);
 
                 let single_frame;
                 let frames: &[Vec<u8>] = match splitter {
-                    Some(ref mut sp) => match sp.feed(&cipher, &plain) {
+                    Some(ref mut sp) => match sp.feed(&cipher, plain) {
                         Ok(frames) => {
                             single_frame = frames;
                             &single_frame
@@ -834,7 +899,7 @@ where
                 break;
             }
 
-            msg = tokio::time::timeout(keepalive_interval, up.reader.recv_message()), if !need_redial => {
+            msg = tokio::time::timeout(keepalive_interval, up.reader.recv_bytes(down_chunk)), if !need_redial => {
                 match msg {
                     Ok(Ok(Some(mut data))) => {
                         if data.is_empty() {
@@ -844,6 +909,10 @@ where
                         sess_out += data.len() as u64;
                         leg_out += data.len() as u64;
                         leg_last_rx = Instant::now();
+                        if download.observe(data.len(), leg_last_rx) {
+                            metrics.record_bulk(!counted_bulk, false, data.len());
+                            counted_bulk = true;
+                        }
                         up.dec.apply_keystream(&mut data);
                         if let Some(ref mut enc) = clt_enc {
                             enc.apply_keystream(&mut data);
@@ -1111,7 +1180,15 @@ impl Drop for InFlightGuard {
     }
 }
 
-type H2TaskOutput = (u64, Bytes, String, Duration, Result<Vec<u8>>);
+// Keep the reservation until the response is written, including time queued
+// behind an earlier sequence number. Cancellation drops it automatically.
+struct Reply {
+    packet: Vec<u8>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    first: Duration,
+    ready: Instant,
+}
+type H2TaskOutput = (u64, Bytes, String, Duration, Result<Reply>);
 
 struct CfH2Session<'a, S> {
     tm: &'a Arc<TransportManager>,
@@ -1125,10 +1202,11 @@ struct CfH2Session<'a, S> {
     multi_domain: bool,
     sent_any_reply_to_client: bool,
     uncommitted_plain: Vec<u8>,
-    write_buf: Vec<u8>,
+    can_replay_initial: bool,
+    recycled: Vec<Vec<u8>>,
     channel_requests: usize,
     channel_bytes: usize,
-    reorder: BTreeMap<u64, Vec<u8>>,
+    reorder: BTreeMap<u64, Reply>,
     reorder_blocked_since: Option<Instant>,
     next_dispatch_seq: u64,
     next_write_seq: u64,
@@ -1144,7 +1222,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     fn fail_outcome(&mut self, e: TgProxyError) -> CfH2Outcome {
-        if self.sent_any_reply_to_client {
+        if self.sent_any_reply_to_client || !self.can_replay_initial {
             CfH2Outcome::CompletedWithError
         } else {
             self.ctx.initial_plain = std::mem::take(&mut self.uncommitted_plain);
@@ -1383,71 +1461,96 @@ where
         }
     }
 
-    fn push_reply_bytes(&mut self, reply_bytes: Vec<u8>) -> std::result::Result<(), CfH2Outcome> {
-        if !reply_bytes.is_empty() {
-            self.acknowledge_reply(&reply_bytes);
-            self.metrics
-                .add_bytes_out_handle(&self.dc_handle, reply_bytes.len() as u64);
-            let mut framed = encode_mtproto_reply(&reply_bytes, self.ctx.proto_tag)
-                .map_err(|_| CfH2Outcome::CompletedWithError)?;
-            if let Some(ref mut enc) = self.ctx.clt_enc {
-                enc.apply_keystream(&mut framed);
-            }
-            self.write_buf.extend_from_slice(&framed);
+    async fn write_reply(&mut self, mut reply: Reply) -> std::result::Result<(), CfH2Outcome> {
+        self.metrics
+            .record_h2_timing(reply.first, reply.ready.elapsed());
+        let len = reply.packet.len() - 4;
+        if len == 0 {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    async fn flush_write_buf(&mut self) -> std::result::Result<(), CfH2Outcome> {
-        if !self.write_buf.is_empty() {
-            if self.ctx.stream.write_all(&self.write_buf).await.is_err()
-                || self.ctx.stream.flush().await.is_err()
-            {
-                return Err(CfH2Outcome::CompletedWithError);
-            }
+        let start = frame_reply(&mut reply.packet, self.ctx.proto_tag)
+            .map_err(|_| CfH2Outcome::CompletedWithError)?;
+        let frame = &mut reply.packet[start..];
+        if let Some(ref mut enc) = self.ctx.clt_enc {
+            enc.apply_keystream(frame);
+        }
+        self.ctx
+            .stream
+            .write_all(frame)
+            .await
+            .map_err(|_| CfH2Outcome::CompletedWithError)?;
+        self.metrics
+            .add_bytes_out_handle(&self.dc_handle, len as u64);
+        if !self.sent_any_reply_to_client {
             self.sent_any_reply_to_client = true;
-            self.uncommitted_plain.clear();
-            self.last_reply_at = Some(Instant::now());
+            self.uncommitted_plain = Vec::new();
         }
+        // Reuse ordinary responses only. Do not retain large transfers per connection.
+        if self.recycled.len() < 2 && reply.packet.capacity() <= 65536 + 32 {
+            self.recycled.push(reply.packet);
+        }
+        self.last_reply_at = Some(Instant::now());
         Ok(())
     }
 
     async fn deliver_reply(
         &mut self,
         seq: u64,
-        reply_bytes: Vec<u8>,
+        reply: Reply,
     ) -> std::result::Result<(), CfH2Outcome> {
-        if !reply_bytes.is_empty() {
-            self.acknowledge_reply(&reply_bytes);
+        if reply.packet.len() > 4 {
+            self.acknowledge_reply(&reply.packet[4..]);
         }
-        if seq < self.next_write_seq {
-            self.write_buf.clear();
-            self.push_reply_bytes(reply_bytes)?;
-            return self.flush_write_buf().await;
+        if seq <= self.next_write_seq {
+            if seq == self.next_write_seq {
+                self.next_write_seq += 1;
+            }
+            self.write_reply(reply).await?;
+            if self.reorder.is_empty() {
+                return self
+                    .ctx
+                    .stream
+                    .flush()
+                    .await
+                    .map_err(|_| CfH2Outcome::CompletedWithError);
+            }
+            return self.flush_ready_replies(false, true).await;
         }
-        self.reorder.insert(seq, reply_bytes);
-        self.flush_ready_replies().await
+        self.reorder.insert(seq, reply);
+        self.flush_ready_replies(false, false).await
     }
 
-    async fn flush_ready_replies(&mut self) -> std::result::Result<(), CfH2Outcome> {
-        self.write_buf.clear();
-        while let Some(reply_bytes) = self.reorder.remove(&self.next_write_seq) {
+    async fn flush_ready_replies(
+        &mut self,
+        drain: bool,
+        mut wrote: bool,
+    ) -> std::result::Result<(), CfH2Outcome> {
+        while let Some(reply) = self.reorder.remove(&self.next_write_seq) {
             self.next_write_seq += 1;
-            self.push_reply_bytes(reply_bytes)?;
+            self.write_reply(reply).await?;
+            wrote = true;
         }
         if self.reorder.is_empty() {
             self.reorder_blocked_since = None;
         } else {
-            let blocked_since = *self.reorder_blocked_since.get_or_insert_with(Instant::now);
-            if blocked_since.elapsed() >= REORDER_HOL_BYPASS_TIMEOUT {
-                while let Some((seq, reply_bytes)) = self.reorder.pop_first() {
+            let since = *self.reorder_blocked_since.get_or_insert_with(Instant::now);
+            if drain || since.elapsed() >= REORDER_HOL_BYPASS_TIMEOUT {
+                while let Some((seq, reply)) = self.reorder.pop_first() {
                     self.next_write_seq = seq + 1;
-                    self.push_reply_bytes(reply_bytes)?;
+                    self.write_reply(reply).await?;
+                    wrote = true;
                 }
                 self.reorder_blocked_since = None;
             }
         }
-        self.flush_write_buf().await
+        if wrote {
+            self.ctx
+                .stream
+                .flush()
+                .await
+                .map_err(|_| CfH2Outcome::CompletedWithError)?;
+        }
+        Ok(())
     }
 
     async fn spawn_post(
@@ -1466,11 +1569,18 @@ where
         }
         self.metrics.inc_h2_requests();
         lane.in_flight.fetch_add(1, Ordering::Relaxed);
+        let buffer = self.recycled.pop().unwrap_or_default();
+        let slots = self.tm.governor.slots.clone();
         set.spawn(async move {
             let _guard = InFlightGuard(lane.in_flight.clone());
             let host = lane.host.clone();
+            // Wait in the worker, never in the loop that drains completed replies.
+            let permit = slots
+                .acquire_owned()
+                .await
+                .expect("reply budget lives with the proxy");
             let started = Instant::now();
-            let res = send_h2_post(&lane, body.clone()).await;
+            let res = send_h2_post(&lane, body.clone(), permit, buffer).await;
             (seq, body, host, started.elapsed(), res)
         });
         Ok(())
@@ -1487,7 +1597,7 @@ async fn bridge_cf_h2_with_lanes<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let profile = tm.cfg().media_boost_mode.profile();
+    let profile = tm.governor.profile();
     let lanes = match initial_lanes {
         Some(l) if !l.is_empty() => l,
         _ => tm
@@ -1510,10 +1620,8 @@ where
         ),
     );
 
-    let initial_vec = std::mem::take(&mut ctx.initial_plain);
-    let uncommitted_plain = initial_vec.clone();
-    let mut plain_buf = BytesMut::from(initial_vec.as_slice());
-    let mut read_buf = vec![0u8; BRIDGE_BUF_SIZE_MEDIA];
+    let uncommitted_plain = std::mem::take(&mut ctx.initial_plain);
+    let mut plain_buf = BytesMut::from(uncommitted_plain.as_slice());
     let mut saw_eof = false;
 
     let mut session = CfH2Session {
@@ -1528,7 +1636,8 @@ where
         multi_domain,
         sent_any_reply_to_client: false,
         uncommitted_plain,
-        write_buf: Vec::with_capacity(BRIDGE_BUF_SIZE_MEDIA),
+        can_replay_initial: true,
+        recycled: Vec::new(),
         channel_requests: 0,
         channel_bytes: 0,
         reorder: BTreeMap::new(),
@@ -1542,13 +1651,15 @@ where
         last_reply_at: None,
     };
 
-    let pipeline_depth = profile.h2_pipeline_depth.max(1);
     let mut h2_tasks: tokio::task::JoinSet<H2TaskOutput> = tokio::task::JoinSet::new();
     let mut seq_retries: HashMap<u64, usize> = HashMap::new();
 
     loop {
-        while h2_tasks.len() < pipeline_depth {
-            let Some((body, consumed)) = (match pop_h2_packet(&plain_buf, session.ctx.proto_tag) {
+        let pipeline_depth = tm.governor.depth();
+        let capacity =
+            pipeline_depth.min((h2_tasks.len() + tm.governor.slots.available_permits()).max(1));
+        while h2_tasks.len() + session.reorder.len() < capacity {
+            let Some((body, consumed)) = (match h2_packet(&plain_buf, session.ctx.proto_tag) {
                 Ok(v) => v,
                 Err(e) => {
                     h2_tasks.abort_all();
@@ -1557,16 +1668,13 @@ where
             }) else {
                 break;
             };
-            plain_buf.advance(consumed);
+            let body = plain_buf.split_to(consumed).freeze().slice(body);
             let now = Instant::now();
             session.last_client_activity = now;
             session.record_replay_packet(&body, now);
             let seq = session.next_dispatch_seq;
             session.next_dispatch_seq += 1;
-            if let Err(outcome) = session
-                .spawn_post(&mut h2_tasks, seq, Bytes::from(body), true)
-                .await
-            {
+            if let Err(outcome) = session.spawn_post(&mut h2_tasks, seq, body, true).await {
                 h2_tasks.abort_all();
                 return Err(outcome);
             }
@@ -1575,22 +1683,14 @@ where
         let now = Instant::now();
         let has_replays = session.has_pending_replays(now);
         if saw_eof && h2_tasks.is_empty() && !has_replays {
-            if !session.reorder.is_empty() {
-                session.write_buf.clear();
-                while let Some((seq, reply_bytes)) = session.reorder.pop_first() {
-                    session.next_write_seq = seq + 1;
-                    session.push_reply_bytes(reply_bytes)?;
-                }
-                session.reorder_blocked_since = None;
-                session.flush_write_buf().await?;
-            }
+            session.flush_ready_replies(true, false).await?;
             let _ = session.ctx.stream.shutdown().await;
             return Ok(());
         }
 
         if saw_eof && h2_tasks.is_empty() {
             tokio::time::sleep(REPLAY_CHECK_SECONDS).await;
-            if let Err(outcome) = session.flush_ready_replies().await {
+            if let Err(outcome) = session.flush_ready_replies(false, false).await {
                 h2_tasks.abort_all();
                 return Err(outcome);
             }
@@ -1620,6 +1720,7 @@ where
             .reorder_blocked_since
             .map(|t| tokio::time::Instant::from_std(t + REORDER_HOL_BYPASS_TIMEOUT));
 
+        let old_len = plain_buf.len();
         tokio::select! {
             biased;
             Some(joined) = h2_tasks.join_next(), if !h2_tasks.is_empty() => {
@@ -1675,33 +1776,42 @@ where
                     tokio::time::sleep_until(dl).await;
                 }
             }, if hol_deadline.is_some() => {
-                if let Err(outcome) = session.flush_ready_replies().await {
+                if let Err(outcome) = session.flush_ready_replies(false, false).await {
                     h2_tasks.abort_all();
                     return Err(outcome);
                 }
             }
             read_event = async {
-                if has_replays {
-                    tokio::time::timeout(REPLAY_CHECK_SECONDS, session.ctx.stream.read(&mut read_buf))
-                        .await
-                        .ok()
-                } else {
-                    Some(session.ctx.stream.read(&mut read_buf).await)
+                // Read directly into the packet assembler. Leave incomplete frames in place.
+                if plain_buf.capacity() == old_len {
+                    plain_buf.reserve(if old_len == 0 { BRIDGE_BUF_SIZE } else { BRIDGE_BUF_SIZE_MEDIA });
                 }
-            }, if !saw_eof && h2_tasks.len() < pipeline_depth => {
+                let mut stream = (&mut session.ctx.stream).take(BRIDGE_BUF_SIZE_MEDIA as u64);
+                let read = stream.read_buf(&mut plain_buf);
+                if has_replays {
+                    tokio::time::timeout(REPLAY_CHECK_SECONDS, read).await.ok()
+                } else {
+                    Some(read.await)
+                }
+            }, if !saw_eof && h2_tasks.len() + session.reorder.len() < capacity => {
                 match read_event {
                     Some(Ok(0)) => {
                         saw_eof = true;
                     }
                     Some(Ok(n)) => {
-                        let chunk = &mut read_buf[..n];
+                        let chunk = &mut plain_buf[old_len..old_len+n];
                         if let Some(ref mut dec) = session.ctx.clt_dec {
                             dec.apply_keystream(chunk);
                         }
-                        if !session.sent_any_reply_to_client {
-                            session.uncommitted_plain.extend_from_slice(chunk);
+                        if !session.sent_any_reply_to_client && session.can_replay_initial {
+                            if session.uncommitted_plain.len() + n <= MAX_H2_PACKET_LEN + 1024 {
+                                session.uncommitted_plain.extend_from_slice(chunk);
+                            } else {
+                                // A fallback must never send a partial prefix.
+                                session.uncommitted_plain = Vec::new();
+                                session.can_replay_initial = false;
+                            }
                         }
-                        plain_buf.extend_from_slice(chunk);
                         session.last_client_activity = Instant::now();
                     }
                     Some(Err(_)) => {
@@ -1737,7 +1847,12 @@ where
     }
 }
 
-async fn send_h2_post(lane: &H2Lane, payload: Bytes) -> Result<Vec<u8>> {
+async fn send_h2_post(
+    lane: &H2Lane,
+    payload: Bytes,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    mut out: Vec<u8>,
+) -> Result<Reply> {
     let start = Instant::now();
     let sender = lane.sender.clone();
     tokio::time::timeout(H2_REQUEST_TIMEOUT, async {
@@ -1772,6 +1887,7 @@ async fn send_h2_post(lane: &H2Lane, payload: Bytes) -> Result<Vec<u8>> {
         let resp = resp_fut
             .await
             .map_err(|e| TgProxyError::H2(format!("h2 response await failed: {e}")))?;
+        let first = start.elapsed();
         let status = resp.status();
 
         if matches!(status.as_u16(), 403 | 404 | 429 | 444) {
@@ -1790,21 +1906,31 @@ async fn send_h2_post(lane: &H2Lane, payload: Bytes) -> Result<Vec<u8>> {
         }
 
         let mut body_stream = resp.into_body();
-        let mut out = Vec::new();
+        // Keep space for the transport header. Larger replies cannot be framed.
+        out.clear();
+        out.resize(4, 0);
         while let Some(chunk_res) = body_stream.data().await {
             let chunk =
                 chunk_res.map_err(|e| TgProxyError::H2(format!("h2 body read failed: {e}")))?;
             let _ = body_stream.flow_control().release_capacity(chunk.len());
-            if out.len().saturating_add(chunk.len()) > H2_MAX_LANE_REPLY_BYTES {
+            if (out.len() - 4).saturating_add(chunk.len()) > MAX_H2_PACKET_LEN {
                 return Err(TgProxyError::H2(
                     "CF H2 response exceeded max reply bytes".into(),
                 ));
+            }
+            let needed = out.len() + chunk.len() + 3;
+            if needed > out.capacity() {
+                let cap = needed
+                    .max(out.capacity() * 2)
+                    .max(32768 + 7)
+                    .min(MAX_H2_PACKET_LEN + 7);
+                out.reserve_exact(cap - out.len());
             }
             out.extend_from_slice(&chunk);
         }
 
         lane.bytes_recv
-            .fetch_add(out.len() as u64, Ordering::Relaxed);
+            .fetch_add((out.len() - 4) as u64, Ordering::Relaxed);
 
         if status != StatusCode::OK {
             return Err(TgProxyError::H2(format!(
@@ -1813,8 +1939,8 @@ async fn send_h2_post(lane: &H2Lane, payload: Bytes) -> Result<Vec<u8>> {
             )));
         }
 
-        if out.len() == 4 {
-            let code = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+        if out.len() == 8 {
+            let code = i32::from_le_bytes([out[4], out[5], out[6], out[7]]);
             if code < 0 {
                 return Err(TgProxyError::MtprotoCode(code));
             }
@@ -1827,8 +1953,12 @@ async fn send_h2_post(lane: &H2Lane, payload: Bytes) -> Result<Vec<u8>> {
             )));
         }
 
-        let _ = start;
-        Ok(out)
+        Ok(Reply {
+            packet: out,
+            _permit: permit,
+            first,
+            ready: Instant::now(),
+        })
     })
     .await
     .map_err(|_| TgProxyError::Timeout)?

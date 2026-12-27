@@ -1,6 +1,7 @@
+use crate::metrics::AtomicU64;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -259,6 +260,7 @@ struct TcpBackoffState {
 }
 
 pub struct TransportManager {
+    pub(crate) governor: Arc<crate::performance::Governor>,
     cfg: TgProxyConfig,
     overrides: TgProxyRuntimeOverrides,
     connector: Arc<dyn OutboundConnector>,
@@ -328,6 +330,18 @@ impl TransportManager {
         tls: TlsContexts,
         metrics: Arc<TgProxyMetrics>,
     ) -> Arc<Self> {
+        let governor = Arc::new(crate::performance::Governor::new(&cfg));
+        Self::with_governor(cfg, overrides, connector, tls, metrics, governor)
+    }
+
+    pub(crate) fn with_governor(
+        cfg: TgProxyConfig,
+        overrides: TgProxyRuntimeOverrides,
+        connector: Arc<dyn OutboundConnector>,
+        tls: TlsContexts,
+        metrics: Arc<TgProxyMetrics>,
+        governor: Arc<crate::performance::Governor>,
+    ) -> Arc<Self> {
         let user_cf = coerce_domain_list(&cfg.cf_proxy_domain);
         let pinned_cf_domain = (user_cf.len() == 1).then(|| user_cf[0].clone());
         let cf_domains = if !user_cf.is_empty() {
@@ -349,6 +363,7 @@ impl TransportManager {
         }
 
         Arc::new(Self {
+            governor,
             cfg,
             overrides,
             connector,
@@ -430,7 +445,7 @@ impl TransportManager {
         if self.overrides.outbound_connector.is_some() || self.overrides.wss_endpoint.is_some() {
             return;
         }
-        let profile = self.cfg.media_boost_mode.profile();
+        let profile = self.governor.profile();
         if self.cfg.pool_size > 0 {
             for dc in [2u16, 4u16] {
                 if self.redirect_ip_for_dc(dc).is_some() {
@@ -753,7 +768,7 @@ impl TransportManager {
                 let mut guard = this.ws_pool.lock().await;
                 let entry = guard.entry(key).or_default();
                 if entry.refilling
-                    || entry.idle.len() >= this.cfg.pool_size
+                    || entry.idle.len() >= this.governor.pool_size(this.cfg.pool_size)
                     || entry
                         .backoff_until
                         .map(|t| Instant::now() < t)
@@ -768,7 +783,7 @@ impl TransportManager {
                 let need = {
                     let guard = this.ws_pool.lock().await;
                     let entry = guard.get(&key);
-                    matches!(entry, Some(e) if e.idle.len() < this.cfg.pool_size)
+                    matches!(entry, Some(e) if e.idle.len() < this.governor.pool_size(this.cfg.pool_size))
                 };
                 if !need {
                     break;
@@ -779,7 +794,7 @@ impl TransportManager {
                         let entry = guard.entry(key).or_default();
                         entry.failures = 0;
                         entry.backoff_until = None;
-                        if entry.idle.len() < this.cfg.pool_size {
+                        if entry.idle.len() < this.governor.pool_size(this.cfg.pool_size) {
                             entry.idle.push_back((ws, Instant::now(), fronted));
                         } else {
                             tokio::spawn(async move {
@@ -977,7 +992,7 @@ impl TransportManager {
             };
         }
 
-        let target_lanes = self.cfg.media_boost_mode.profile().h2_lanes_per_dc;
+        let target_lanes = self.governor.profile().h2_lanes_per_dc;
         if self.overrides.cf_h2_endpoint.is_some() {
             return match self.acquire_h2_lanes(key.dc, target_lanes).await {
                 Ok(lanes) => MediaRoute::CfH2(lanes),
@@ -1510,7 +1525,7 @@ impl TransportManager {
             .overrides
             .connect_timeout_override
             .unwrap_or(H2_SETUP_TIMEOUT);
-        let profile = self.cfg.media_boost_mode.profile();
+        let profile = self.governor.profile();
         let started = Instant::now();
 
         tokio::time::timeout(timeout, async {

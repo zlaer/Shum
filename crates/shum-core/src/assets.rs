@@ -2,12 +2,12 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use crate::error::{Result, ShumError};
 
-static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+static TMP_WRITE_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Debug, Clone, Copy)]
 pub struct FakeBlobInfo {

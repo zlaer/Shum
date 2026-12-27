@@ -148,6 +148,7 @@ return view.extend({
 		const tg = map.section(form.NamedSection, 'tg_proxy', tr('Telegram proxy'));
 		if (typeof tg.tab === 'function') {
 			tg.tab('general', tr('General'));
+			tg.tab('advanced', tr('Advanced'));
 			tg.tab('explicit', tr('Explicit & Secrets'));
 		}
 		tabOpt(tg, 'general', form.Flag, 'transparent_enabled', tr('Transparent LAN interception'));
@@ -159,14 +160,28 @@ return view.extend({
 		tabOpt(tg, 'general', form.Value, 'max_age_secs', tr('Pool max age (seconds)'));
 		tabOpt(tg, 'general', form.Flag, 'fallback_cfproxy', tr('Cloudflare WS/H2 fallback'));
 		tabOpt(tg, 'general', form.Flag, 'tcp_fallback', tr('Direct TCP fallback'));
-		const mediaBoost = tabOpt(tg, 'general', form.ListValue, 'media_boost_mode', tr('Media boost mode'), tr('Controls parallel HTTP/2 media lanes, pipelining depth, and socket buffers for Telegram downloads.'));
+		const mediaBoost = tabOpt(tg, 'general', form.ListValue, 'media_boost_mode', tr('Media boost mode'), tr('Auto adjusts transfer limits as router load changes. Existing profiles are preserved on upgrade.'));
 		if (mediaBoost && typeof mediaBoost.value === 'function') {
+			mediaBoost.value('auto', tr('Auto (adaptive)'));
 			mediaBoost.value('economy', tr('Economy (low RAM)'));
-			mediaBoost.value('balanced', tr('Balanced (recommended)'));
-			mediaBoost.value('extreme', tr('Extreme (max speed)'));
+			mediaBoost.value('balanced', tr('Balanced'));
+			mediaBoost.value('extreme', tr('Extreme (higher memory use)'));
 			mediaBoost.default = 'balanced';
 			mediaBoost.rmempty = false;
 		}
+		[
+			[ 'auto_reserve_mib', tr('Available memory reserve (MiB)'), 4096 ],
+			[ 'auto_max_requests', tr('Concurrent HTTP/2 requests per session'), 20 ]
+		].forEach(function(spec) {
+			const opt = tabOpt(tg, 'advanced', form.Value, spec[0], spec[1], tr('Auto mode only. Leave blank or enter 0 for automatic limits.'));
+			if (opt) {
+				opt.placeholder = tr('Automatic');
+				opt.datatype = 'range(0,' + spec[2] + ')';
+				opt.rmempty = true;
+				opt.retain = true;
+				if (typeof opt.depends === 'function') opt.depends('media_boost_mode', 'auto');
+			}
+		});
 		tabOpt(tg, 'explicit', form.Flag, 'explicit_enabled', tr('Explicit MTProto proxy'));
 		tabOpt(tg, 'explicit', form.Value, 'explicit_listen', tr('Explicit listen address'));
 		tabOpt(tg, 'explicit', form.Value, 'secret_hex', tr('MTProto secret'));
@@ -180,7 +195,6 @@ return view.extend({
 			Promise.resolve().then(function() {
 				uci.set('shum', 'tg_proxy', 'pool_size', '4');
 				uci.set('shum', 'tg_proxy', 'cf_proxy_domain', '');
-				uci.set('shum', 'tg_proxy', 'media_boost_mode', 'balanced');
 				return uci.save();
 			}).then(function() {
 				return uci.apply();
