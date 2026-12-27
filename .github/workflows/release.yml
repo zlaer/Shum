@@ -187,7 +187,7 @@ jobs:
           TARGET: ${{ matrix.rust_target }}
           ARCH: ${{ matrix.arch }}
           NFQWS_TARGET: ${{ matrix.zig_target }}
-          LINKER: /tmp/zigbin/${{ matrix.rust_target }}-gcc
+          LINKER: rust-lld
           CC: /tmp/zigbin/${{ matrix.zig_target }}-gcc
           AR: /tmp/zigbin/${{ matrix.zig_target }}-ar
           REBUILD_NFQWS2: "1"

@@ -53,7 +53,7 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
         export "CARGO_TARGET_${TARGET_ENV}_LINKER=$LINKER"
         # A foreign linker already provides musl crt objects and libc; letting
         # rustc add its self-contained copies duplicates crt1.o/_start_c.
-        if [[ -z "${RUSTFLAGS:-}" && "$TARGET" == *musl* ]]; then
+        if [[ -z "${RUSTFLAGS:-}" && "$TARGET" == *musl* && "${LINKER##*/}" != rust-lld ]]; then
             export RUSTFLAGS="-C link-self-contained=no"
         fi
     fi
