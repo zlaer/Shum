@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" width="1200" height="260" role="img" aria-labelledby="name">
+  <title id="name">Shum · OpenWrt / LuCI</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35">
+      <stop stop-color="#081424"/><stop offset="1" stop-color="#102c40"/>
+    </linearGradient>
+    <linearGradient id="sea"><stop stop-color="#349dea" stop-opacity="0"/><stop offset=".45" stop-color="#43d7fa"/><stop offset="1" stop-color="#67ffcb"/></linearGradient>
+    <linearGradient id="sky"><stop stop-color="#65fadb" stop-opacity="0"/><stop offset=".4" stop-color="#4ef4cb"/><stop offset="1" stop-color="#408afb"/></linearGradient>
+    <pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="13" cy="13" r="1" fill="#b3eefc" opacity=".14"/></pattern>
+    <clipPath id="frame"><rect width="1200" height="260" rx="26"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#bg)" d="M0 0h1200v260H0z"/>
+    <path fill="url(#grid)" d="M472 0h728v260H472z"/>
+    <g fill="none" stroke-width="1.7">
+    <path stroke="url(#sea)" opacity="0.90" d="M398 75 C550 75 570 243 704 243 S885 20 1030 20 S1190 52 1260 52"/>
+    <path stroke="url(#sea)" opacity="0.89" d="M398 79 C550 79 570 235 704 235 S885 27 1030 27 S1190 57 1260 57"/>
+    <path stroke="url(#sea)" opacity="0.87" d="M398 83 C550 83 570 227 704 227 S885 33 1030 33 S1190 61 1260 61"/>
+    <path stroke="url(#sea)" opacity="0.83" d="M398 86 C550 86 570 220 704 220 S885 40 1030 40 S1190 66 1260 66"/>
+    <path stroke="url(#sea)" opacity="0.77" d="M398 90 C550 90 570 212 704 212 S885 47 1030 47 S1190 70 1260 70"/>
+    <path stroke="url(#sea)" opacity="0.71" d="M398 94 C550 94 570 204 704 204 S885 53 1030 53 S1190 75 1260 75"/>
+    <path stroke="url(#sea)" opacity="0.64" d="M398 98 C550 98 570 196 704 196 S885 60 1030 60 S1190 79 1260 79"/>
+    <path stroke="url(#sea)" opacity="0.56" d="M398 102 C550 102 570 189 704 189 S885 66 1030 66 S1190 84 1260 84"/>
+    <path stroke="url(#sea)" opacity="0.48" d="M398 105 C550 105 570 181 704 181 S885 73 1030 73 S1190 88 1260 88"/>
+    <path stroke="url(#sea)" opacity="0.40" d="M398 109 C550 109 570 173 704 173 S885 80 1030 80 S1190 93 1260 93"/>
+    <path stroke="url(#sea)" opacity="0.33" d="M398 113 C550 113 570 165 704 165 S885 86 1030 86 S1190 97 1260 97"/>
+    <path stroke="url(#sea)" opacity="0.27" d="M398 117 C550 117 570 158 704 158 S885 93 1030 93 S1190 102 1260 102"/>
+    <path stroke="url(#sea)" opacity="0.21" d="M398 121 C550 121 570 150 704 150 S885 100 1030 100 S1190 106 1260 106"/>
+    <path stroke="url(#sea)" opacity="0.17" d="M398 124 C550 124 570 142 704 142 S885 106 1030 106 S1190 111 1260 111"/>
+    <path stroke="url(#sea)" opacity="0.15" d="M398 128 C550 128 570 134 704 134 S885 113 1030 113 S1190 115 1260 115"/>
+    <path stroke="url(#sea)" opacity="0.14" d="M398 132 C550 132 570 127 704 127 S885 120 1030 120 S1190 120 1260 120"/>
+    <path stroke="url(#sky)" opacity="0.15" d="M398 136 C550 136 570 119 704 119 S885 126 1030 126 S1190 125 1260 125"/>
+    <path stroke="url(#sky)" opacity="0.17" d="M398 140 C550 140 570 111 704 111 S885 133 1030 133 S1190 129 1260 129"/>
+    <path stroke="url(#sky)" opacity="0.21" d="M398 143 C550 143 570 103 704 103 S885 139 1030 139 S1190 134 1260 134"/>
+    <path stroke="url(#sky)" opacity="0.27" d="M398 147 C550 147 570 95 704 95 S885 146 1030 146 S1190 138 1260 138"/>
+    <path stroke="url(#sky)" opacity="0.33" d="M398 151 C550 151 570 88 704 88 S885 153 1030 153 S1190 143 1260 143"/>
+    <path stroke="url(#sky)" opacity="0.40" d="M398 155 C550 155 570 80 704 80 S885 159 1030 159 S1190 147 1260 147"/>
+    <path stroke="url(#sky)" opacity="0.48" d="M398 159 C550 159 570 72 704 72 S885 166 1030 166 S1190 152 1260 152"/>
+    <path stroke="url(#sky)" opacity="0.56" d="M398 162 C550 162 570 64 704 64 S885 173 1030 173 S1190 156 1260 156"/>
+    <path stroke="url(#sky)" opacity="0.64" d="M398 166 C550 166 570 57 704 57 S885 179 1030 179 S1190 161 1260 161"/>
+    <path stroke="url(#sky)" opacity="0.71" d="M398 170 C550 170 570 49 704 49 S885 186 1030 186 S1190 165 1260 165"/>
+    <path stroke="url(#sky)" opacity="0.77" d="M398 174 C550 174 570 41 704 41 S885 192 1030 192 S1190 170 1260 170"/>
+    <path stroke="url(#sky)" opacity="0.83" d="M398 178 C550 178 570 33 704 33 S885 199 1030 199 S1190 174 1260 174"/>
+    <path stroke="url(#sky)" opacity="0.87" d="M398 181 C550 181 570 26 704 26 S885 206 1030 206 S1190 179 1260 179"/>
+    <path stroke="url(#sky)" opacity="0.89" d="M398 185 C550 185 570 18 704 18 S885 212 1030 212 S1190 183 1260 183"/>
+    <path stroke="url(#sky)" opacity="0.90" d="M398 189 C550 189 570 10 704 10 S885 219 1030 219 S1190 188 1260 188"/>
+    </g>
+    <path d="M69 114v22m19-51v80m19-107v134m19-96v58m19-40v22" stroke="#52efcc" stroke-width="11" stroke-linecap="round"/>
+    <text x="179" y="146" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="108" letter-spacing="-5" fill="#f3faff">Shum</text>
+    <text x="185" y="193" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="600" letter-spacing="4" fill="#91d9ed">OPENWRT / LUCI</text>
+  </g>
+</svg>
